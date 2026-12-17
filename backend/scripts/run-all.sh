@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 mkdir -p bin logs
 echo "[1/3] 编译所有模块..."
 go build -o bin/ ./services/... ./gateway
+(cd ../kcloude-auth && go build -o ../backend/bin/auth ./cmd/server)
 
 PIDS=()
 cleanup() {
@@ -20,10 +21,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "[2/3] 启动业务服务..."
-for mod in cluster workload network storage config security observability ops delivery operation system; do
+for mod in cluster workload network storage config observability ops delivery operation system; do
   "./bin/$mod" > "logs/$mod.log" 2>&1 &
   PIDS+=($!)
 done
+
+echo "[2.5/3] 启动安全服务..."
+"./bin/auth" > "logs/auth.log" 2>&1 &
+PIDS+=($!)
+sleep 1
 
 echo "[3/3] 启动网关..."
 "./bin/gateway" > logs/gateway.log 2>&1 &

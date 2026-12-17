@@ -3,7 +3,7 @@ package securityservice
 
 import (
 	server "github.com/cloudwego/kitex/server"
-	security "kcloudde/kitex_gen/security"
+	security "kcloude/kcloude-api/kitex_gen/security"
 )
 
 // NewServer creates a server.Server with the given handler and options.

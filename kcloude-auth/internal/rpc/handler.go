@@ -10,8 +10,8 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"kcloudde/kitex_gen/common"
-	"kcloudde/kitex_gen/security"
+	"kcloude/kcloude-api/kitex_gen/common"
+	"kcloude/kcloude-api/kitex_gen/security"
 	"kcloude/kcloude-common/auth"
 	"kcloude/kcloude-common/errcode"
 	"kcloude/kcloude-common/logger"

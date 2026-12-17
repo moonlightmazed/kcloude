@@ -12,8 +12,8 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
-	"kcloudde/kitex_gen/common"
-	"kcloudde/kitex_gen/security"
+	"kcloude/kcloude-api/kitex_gen/common"
+	"kcloude/kcloude-api/kitex_gen/security"
 	"kcloude/kcloude-common/errcode"
 	"kcloude/kcloude-common/logger"
 	"kcloude/kcloude-common/middleware"

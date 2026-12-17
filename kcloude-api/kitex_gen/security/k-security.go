@@ -10,7 +10,7 @@ import (
 
 	"github.com/cloudwego/gopkg/protocol/thrift"
 
-	"kcloudde/kitex_gen/common"
+	"kcloude/kcloude-api/kitex_gen/common"
 )
 
 var (

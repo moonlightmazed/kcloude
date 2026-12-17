@@ -5,7 +5,7 @@ package security
 import (
 	"context"
 	"fmt"
-	"kcloudde/kitex_gen/common"
+	"kcloude/kcloude-api/kitex_gen/common"
 )
 
 type LoginRequest struct {

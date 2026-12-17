@@ -7,7 +7,7 @@ import (
 	"errors"
 	client "github.com/cloudwego/kitex/client"
 	kitex "github.com/cloudwego/kitex/pkg/serviceinfo"
-	security "kcloudde/kitex_gen/security"
+	security "kcloude/kcloude-api/kitex_gen/security"
 )
 
 var errInvalidMessageType = errors.New("invalid message type for service method handler")

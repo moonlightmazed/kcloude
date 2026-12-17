@@ -10,7 +10,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 
 	"kcloudde/common/rpc"
-	"kcloudde/kitex_gen/security/securityservice"
+	"kcloude/kcloude-api/kitex_gen/security/securityservice"
 	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/logger"
 	"kcloude/kcloude-common/middleware"
