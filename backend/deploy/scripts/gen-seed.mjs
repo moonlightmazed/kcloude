@@ -1,4 +1,4 @@
-// 从 kcloudde-web/src/mock/data.js 生成 MySQL 建表脚本与初始化数据脚本。
+// 从 kcloude-web/src/mock/data.js 生成 MySQL 建表脚本与初始化数据脚本。
 // 用法（在仓库根目录执行）：node backend/deploy/scripts/gen-seed.mjs
 import fs from 'node:fs'
 import path from 'node:path'
@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(here, '../../..')
-const mock = await import(pathToFileURL(path.join(repoRoot, 'kcloudde-web/src/mock/data.js')).href)
+const mock = await import(pathToFileURL(path.join(repoRoot, 'kcloude-web/src/mock/data.js')).href)
 const initDir = path.resolve(here, '../mysql/init')
 fs.mkdirSync(initDir, { recursive: true })
 
@@ -94,7 +94,7 @@ const schema = [
 ].join('\n')
 
 const seed = [
-  '-- 由 backend/deploy/scripts/gen-seed.mjs 自动生成，数据来源：kcloudde-web/src/mock/data.js',
+  '-- 由 backend/deploy/scripts/gen-seed.mjs 自动生成，数据来源：kcloude-web/src/mock/data.js',
   'USE `kcloudde`;',
   'SET NAMES utf8mb4;',
   '',

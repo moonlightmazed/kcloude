@@ -1,0 +1,2 @@
+// Package model 属于 kcloude-config 模块的骨架，阶段 3 迁入具体实现。
+package model

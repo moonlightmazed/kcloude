@@ -1,0 +1,2 @@
+// Package service 属于 kcloude-billing 模块的骨架，阶段 3 迁入具体实现。
+package service

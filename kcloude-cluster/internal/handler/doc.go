@@ -1,0 +1,2 @@
+// Package handler 属于 kcloude-cluster 模块的骨架，阶段 3 迁入具体实现。
+package handler
