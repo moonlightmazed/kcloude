@@ -1,9 +1,8 @@
 package main
 
 import (
-	"log"
-
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 // 系统模块：平台设置项。默认端口 9011。
@@ -20,6 +19,6 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("system", "127.0.0.1:9011", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

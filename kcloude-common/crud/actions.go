@@ -12,7 +12,7 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
-	"kcloudde/common/response"
+	"kcloude/kcloude-common/response"
 )
 
 // ActionFunc 是资源动作的处理函数，例如扩缩容、重启、回滚、立即备份。

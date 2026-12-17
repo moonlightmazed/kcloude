@@ -3,11 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 func targetName(v any) string {
@@ -137,7 +137,7 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("cluster", "127.0.0.1:9001", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }
 

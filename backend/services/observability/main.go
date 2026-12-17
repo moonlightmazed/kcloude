@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
-	"log"
 
-	"kcloudde/common/config"
-	"kcloudde/common/crud"
-	"kcloudde/common/search"
+	"kcloude/kcloude-common/config"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/search"
 )
 
 // 可观测性模块：告警规则、告警事件、日志。默认端口 9007。
@@ -79,6 +79,6 @@ func main() {
 	}
 
 	if err := crud.Serve("observability", "127.0.0.1:9007", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

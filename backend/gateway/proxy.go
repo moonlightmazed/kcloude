@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,47 +12,21 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
-	"kcloudde/common/response"
 	"kcloudde/kitex_gen/common"
 	"kcloudde/kitex_gen/security"
+	"kcloude/kcloude-common/errcode"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
+	"kcloude/kcloude-common/response"
 )
 
-func (gw *Gateway) authMiddleware(ctx context.Context, c *app.RequestContext) {
-	path := string(c.Request.URI().Path())
-	if path == "/api/auth/login" || path == "/healthz" {
-		c.Next(ctx)
-		return
-	}
-	header := string(c.GetHeader("Authorization"))
-	token := ""
-	if strings.HasPrefix(strings.ToLower(header), "bearer ") {
-		token = strings.TrimSpace(header[7:])
-	}
-	if token == "" {
-		response.Fail(c, http.StatusUnauthorized, "缺少访问令牌")
-		c.Abort()
-		return
-	}
-	verifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	res, err := gw.Security.VerifyToken(verifyCtx, &security.VerifyRequest{Token: token})
+// verifyToken 通过安全服务 RPC 校验令牌，供公共鉴权中间件调用。
+func (gw *Gateway) verifyToken(ctx context.Context, token string) (*middleware.VerifyResult, error) {
+	res, err := gw.Security.VerifyToken(ctx, &security.VerifyRequest{Token: token})
 	if err != nil {
-		log.Printf("[gateway] VerifyToken RPC 失败: %v", err)
-		response.Fail(c, http.StatusServiceUnavailable, "安全服务暂不可用")
-		c.Abort()
-		return
+		return nil, err
 	}
-	if res.Code != 0 || res.User == nil {
-		msg := res.Message
-		if msg == "" {
-			msg = "令牌无效或已过期"
-		}
-		response.Fail(c, http.StatusUnauthorized, msg)
-		c.Abort()
-		return
-	}
-	c.Set("user", res.User)
-	c.Next(ctx)
+	return &middleware.VerifyResult{User: res.User, Code: int(res.Code), Message: res.Message}, nil
 }
 
 func (gw *Gateway) login(ctx context.Context, c *app.RequestContext) {
@@ -70,17 +43,17 @@ func (gw *Gateway) login(ctx context.Context, c *app.RequestContext) {
 	defer cancel()
 	res, err := gw.Security.Login(rpcCtx, &security.LoginRequest{Username: body.Username, Password: body.Password})
 	if err != nil {
-		log.Printf("[gateway] Login RPC 失败: %v", err)
+		logger.Printf("[gateway] Login RPC 失败: %v", err)
 		response.Fail(c, http.StatusServiceUnavailable, "安全服务暂不可用")
 		return
 	}
-	if res.Code != 0 {
+	if res.Code != errcode.OK {
 		status := http.StatusUnauthorized
-		if res.Code == 403 {
+		if res.Code == errcode.Forbidden {
 			status = http.StatusForbidden
-		} else if res.Code >= 500 {
+		} else if res.Code >= errcode.InternalError {
 			status = http.StatusInternalServerError
-		} else if res.Code == 400 {
+		} else if res.Code == errcode.BadRequest {
 			status = http.StatusBadRequest
 		}
 		response.Fail(c, status, res.Message)
@@ -144,7 +117,7 @@ func (gw *Gateway) proxy(ctx context.Context, c *app.RequestContext) {
 
 	resp, err := gw.HTTP.Do(req)
 	if err != nil {
-		log.Printf("[gateway] 转发 %s %s 失败: %v", method, targetURL, err)
+		logger.Printf("[gateway] 转发 %s %s 失败: %v", method, targetURL, err)
 		response.Fail(c, http.StatusBadGateway, "后端服务暂不可用")
 		return
 	}
@@ -186,7 +159,7 @@ func (gw *Gateway) recordAudit(c *app.RequestContext, method, path string) {
 		auditCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if _, err := gw.Security.WriteAudit(auditCtx, event); err != nil {
-			log.Printf("[gateway] WriteAudit RPC 失败: %v", err)
+			logger.Printf("[gateway] WriteAudit RPC 失败: %v", err)
 		}
 	}()
 }
@@ -246,4 +219,3 @@ func (gw *Gateway) overview(ctx context.Context, c *app.RequestContext) {
 	wg.Wait()
 	response.OK(c, out)
 }
-

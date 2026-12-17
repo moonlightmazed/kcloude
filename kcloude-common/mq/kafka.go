@@ -2,9 +2,10 @@ package mq
 
 import (
 	"encoding/json"
-	"log"
 
 	"github.com/IBM/sarama"
+
+	"kcloude/kcloude-common/logger"
 )
 
 // Producer 是可选的 Kafka 异步生产者。brokers 为空时返回 nil。
@@ -24,7 +25,7 @@ func New(brokers []string, topic string) *Producer {
 	cfg.Producer.Retry.Max = 1
 	p, err := sarama.NewAsyncProducer(brokers, cfg)
 	if err != nil {
-		log.Printf("[mq] kafka %v 不可用，已跳过消息发送: %v", brokers, err)
+		logger.Printf("[mq] kafka %v 不可用，已跳过消息发送: %v", brokers, err)
 		return nil
 	}
 	prod := &Producer{producer: p, topic: topic}
@@ -34,7 +35,7 @@ func New(brokers []string, topic string) *Producer {
 
 func (p *Producer) drainErrors() {
 	for err := range p.producer.Errors() {
-		log.Printf("[mq] kafka 发送失败 topic=%s: %v", err.Msg.Topic, err.Err)
+		logger.Printf("[mq] kafka 发送失败 topic=%s: %v", err.Msg.Topic, err.Err)
 	}
 }
 
@@ -45,7 +46,7 @@ func (p *Producer) Publish(key string, payload any) {
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		log.Printf("[mq] 序列化消息失败: %v", err)
+		logger.Printf("[mq] 序列化消息失败: %v", err)
 		return
 	}
 	msg := &sarama.ProducerMessage{
@@ -61,6 +62,6 @@ func (p *Producer) Close() {
 		return
 	}
 	if err := p.producer.Close(); err != nil {
-		log.Printf("[mq] 关闭 kafka 失败: %v", err)
+		logger.Printf("[mq] 关闭 kafka 失败: %v", err)
 	}
 }

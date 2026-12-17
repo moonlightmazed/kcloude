@@ -8,7 +8,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 
-	"kcloudde/common/config"
+	"kcloude/kcloude-common/config"
 )
 
 // Open 打开 MySQL 连接池并检查连通性。

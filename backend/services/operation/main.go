@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"log"
 
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 // 运营模块：成本分摊、账单与发票、工单。默认端口 9010。
@@ -52,6 +52,6 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("operation", "127.0.0.1:9010", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

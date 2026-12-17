@@ -6,15 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
-	"kcloudde/common/auth"
-	"kcloudde/common/mq"
 	"kcloudde/kitex_gen/common"
 	"kcloudde/kitex_gen/security"
+	"kcloude/kcloude-common/auth"
+	"kcloude/kcloude-common/errcode"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/mq"
 )
 
 // Handler 实现 Kitex 生成的 SecurityService 接口。
@@ -68,7 +69,7 @@ func asBool(v any) bool {
 // Login 校验用户名密码并签发 JWT。
 func (h *Handler) Login(ctx context.Context, req *security.LoginRequest) (*security.LoginResponse, error) {
 	if req == nil || req.Username == "" || req.Password == "" {
-		return &security.LoginResponse{Code: 400, Message: "用户名和密码不能为空"}, nil
+		return &security.LoginResponse{Code: errcode.BadRequest, Message: "用户名和密码不能为空"}, nil
 	}
 	var raw []byte
 	err := h.DB.QueryRowContext(ctx,
@@ -76,22 +77,22 @@ func (h *Handler) Login(ctx context.Context, req *security.LoginRequest) (*secur
 		req.Username,
 	).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return &security.LoginResponse{Code: 401, Message: "用户名或密码错误"}, nil
+		return &security.LoginResponse{Code: errcode.Unauthorized, Message: "用户名或密码错误"}, nil
 	}
 	if err != nil {
-		log.Printf("[security] login query: %v", err)
-		return &security.LoginResponse{Code: 500, Message: "登录服务暂不可用"}, nil
+		logger.Printf("[security] login query: %v", err)
+		return &security.LoginResponse{Code: errcode.InternalError, Message: "登录服务暂不可用"}, nil
 	}
 	user := map[string]any{}
 	if err := json.Unmarshal(raw, &user); err != nil {
-		return &security.LoginResponse{Code: 500, Message: "用户数据异常"}, nil
+		return &security.LoginResponse{Code: errcode.InternalError, Message: "用户数据异常"}, nil
 	}
 	if asString(user["status"]) != "Active" {
-		return &security.LoginResponse{Code: 403, Message: "账号已被禁用"}, nil
+		return &security.LoginResponse{Code: errcode.Forbidden, Message: "账号已被禁用"}, nil
 	}
 	hash := asString(user["passwordHash"])
 	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
-		return &security.LoginResponse{Code: 401, Message: "用户名或密码错误"}, nil
+		return &security.LoginResponse{Code: errcode.Unauthorized, Message: "用户名或密码错误"}, nil
 	}
 
 	roles := toStrings(user["roles"])
@@ -109,19 +110,19 @@ func (h *Handler) Login(ctx context.Context, req *security.LoginRequest) (*secur
 		Status:   info.Status,
 	}, 8*time.Hour)
 	if err != nil {
-		return &security.LoginResponse{Code: 500, Message: "签发令牌失败"}, nil
+		return &security.LoginResponse{Code: errcode.InternalError, Message: "签发令牌失败"}, nil
 	}
-	return &security.LoginResponse{Code: 0, Message: "ok", Token: token, User: info}, nil
+	return &security.LoginResponse{Code: errcode.OK, Message: "ok", Token: token, User: info}, nil
 }
 
 // VerifyToken 校验令牌并返回用户信息。
 func (h *Handler) VerifyToken(ctx context.Context, req *security.VerifyRequest) (*security.VerifyResponse, error) {
 	if req == nil || req.Token == "" {
-		return &security.VerifyResponse{Code: 401, Message: "缺少令牌"}, nil
+		return &security.VerifyResponse{Code: errcode.Unauthorized, Message: "缺少令牌"}, nil
 	}
 	claims, err := auth.Parse(h.Secret, req.Token)
 	if err != nil {
-		return &security.VerifyResponse{Code: 401, Message: "令牌无效或已过期"}, nil
+		return &security.VerifyResponse{Code: errcode.Unauthorized, Message: "令牌无效或已过期"}, nil
 	}
 	return &security.VerifyResponse{
 		Code:    0,
@@ -133,7 +134,7 @@ func (h *Handler) VerifyToken(ctx context.Context, req *security.VerifyRequest) 
 // WriteAudit 写入审计日志，并在配置了 Kafka 时异步发布审计事件。
 func (h *Handler) WriteAudit(ctx context.Context, event *security.AuditEvent) (*security.CommonResponse, error) {
 	if event == nil {
-		return &security.CommonResponse{Code: 400, Message: "审计事件为空"}, nil
+		return &security.CommonResponse{Code: errcode.BadRequest, Message: "审计事件为空"}, nil
 	}
 	now := time.Now()
 	entry := map[string]any{
@@ -151,8 +152,8 @@ func (h *Handler) WriteAudit(ctx context.Context, event *security.AuditEvent) (*
 	if _, err := h.DB.ExecContext(ctx,
 		"INSERT INTO `security_audit_logs` (name, data) VALUES (?, ?)", name, raw,
 	); err != nil {
-		log.Printf("[security] write audit: %v", err)
-		return &security.CommonResponse{Code: 500, Message: "写入审计日志失败"}, nil
+		logger.Printf("[security] write audit: %v", err)
+		return &security.CommonResponse{Code: errcode.InternalError, Message: "写入审计日志失败"}, nil
 	}
 	h.Producer.Publish(event.Actor, map[string]any{
 		"type":      "audit",
@@ -165,5 +166,5 @@ func (h *Handler) WriteAudit(ctx context.Context, event *security.AuditEvent) (*
 		"result":    event.Result_,
 		"timestamp": now.UnixMilli(),
 	})
-	return &security.CommonResponse{Code: 0, Message: "ok"}, nil
+	return &security.CommonResponse{Code: errcode.OK, Message: "ok"}, nil
 }

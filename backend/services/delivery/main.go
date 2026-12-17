@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"log"
 
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 // 应用交付模块：GitOps 应用、发布记录。默认端口 9009。
@@ -65,6 +65,6 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("delivery", "127.0.0.1:9009", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

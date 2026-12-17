@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"log"
 
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 // 运维模块：备份策略、巡检任务。默认端口 9008。
@@ -64,6 +64,6 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("ops", "127.0.0.1:9008", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

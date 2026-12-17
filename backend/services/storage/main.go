@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 // 存储模块：存储卷、StorageClass、卷快照。默认端口 9004。
@@ -67,6 +67,6 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("storage", "127.0.0.1:9004", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

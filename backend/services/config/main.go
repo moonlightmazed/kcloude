@@ -1,9 +1,8 @@
 package main
 
 import (
-	"log"
-
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 // 配置模块：ConfigMap、Secret、HPA。默认端口 9005。
@@ -37,6 +36,6 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("config", "127.0.0.1:9005", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

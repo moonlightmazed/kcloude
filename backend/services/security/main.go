@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"log"
 	"net"
 	"net/http"
 	"time"
@@ -15,12 +14,13 @@ import (
 	kitexserver "github.com/cloudwego/kitex/server"
 	"golang.org/x/crypto/bcrypt"
 
-	"kcloudde/common/config"
-	"kcloudde/common/crud"
-	"kcloudde/common/mq"
-	"kcloudde/common/response"
 	"kcloudde/kitex_gen/security/securityservice"
 	"kcloudde/services/security/internal/rpc"
+	"kcloude/kcloude-common/config"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/mq"
+	"kcloude/kcloude-common/response"
 )
 
 // 安全模块：用户、角色、租户、审计日志、安全检查（HTTP 端口 9006），
@@ -107,7 +107,7 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("security", "127.0.0.1:9006", resources, startRPC); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }
 
@@ -166,7 +166,7 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		res, err := scanChecks(ctx, conn)
 		if err != nil {
 			response.Fail(c, http.StatusInternalServerError, "安全扫描失败")
-			log.Printf("[security] scan: %v", err)
+			logger.Printf("[security] scan: %v", err)
 			return
 		}
 		response.OK(c, res)
@@ -188,9 +188,9 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		kitexserver.WithServerBasicInfo(&rpcinfo.EndpointBasicInfo{ServiceName: "SecurityService"}),
 	)
 	go func() {
-		log.Printf("[security] Kitex RPC 启动: %s", addr)
+		logger.Printf("[security] Kitex RPC 启动: %s", addr)
 		if err := svr.Run(); err != nil {
-			log.Printf("[security] Kitex RPC 退出: %v", err)
+			logger.Printf("[security] Kitex RPC 退出: %v", err)
 		}
 	}()
 	return nil

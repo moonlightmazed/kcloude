@@ -4,6 +4,8 @@ import (
 	"net/http"
 
 	"github.com/cloudwego/hertz/pkg/app"
+
+	"kcloude/kcloude-common/errcode"
 )
 
 type Envelope struct {
@@ -23,11 +25,11 @@ type ListEnvelope struct {
 }
 
 func OK(c *app.RequestContext, data any) {
-	c.JSON(http.StatusOK, Envelope{Code: 0, Message: "ok", Data: data})
+	c.JSON(http.StatusOK, Envelope{Code: errcode.OK, Message: "ok", Data: data})
 }
 
 func Created(c *app.RequestContext, data any) {
-	c.JSON(http.StatusCreated, Envelope{Code: 0, Message: "ok", Data: data})
+	c.JSON(http.StatusCreated, Envelope{Code: errcode.OK, Message: "ok", Data: data})
 }
 
 func List(c *app.RequestContext, rows []map[string]any, total int64, page, pageSize int) {
@@ -35,7 +37,7 @@ func List(c *app.RequestContext, rows []map[string]any, total int64, page, pageS
 		rows = []map[string]any{}
 	}
 	c.JSON(http.StatusOK, ListEnvelope{
-		Code: 0, Message: "ok", Data: rows, Total: total, Page: page, PageSize: pageSize,
+		Code: errcode.OK, Message: "ok", Data: rows, Total: total, Page: page, PageSize: pageSize,
 	})
 }
 

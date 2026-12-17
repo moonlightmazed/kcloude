@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"log"
 	"net/http"
 	"time"
 
@@ -10,9 +9,11 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/middlewares/server/recovery"
 	"github.com/cloudwego/hertz/pkg/app/server"
 
-	"kcloudde/common/config"
 	"kcloudde/common/rpc"
 	"kcloudde/kitex_gen/security/securityservice"
+	"kcloude/kcloude-common/config"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 )
 
 // Gateway 对外提供 Hertz HTTP 入口：
@@ -29,7 +30,7 @@ func main() {
 
 	secClient, err := rpc.NewSecurityClient(config.SecurityRPCAddr())
 	if err != nil {
-		log.Fatalf("创建安全服务 Kitex 客户端失败: %v", err)
+		logger.Fatalf("创建安全服务 Kitex 客户端失败: %v", err)
 	}
 
 	gw := &Gateway{
@@ -56,10 +57,9 @@ func main() {
 		c.String(http.StatusOK, "gateway ok")
 	})
 	h.POST("/api/auth/login", gw.login)
-	h.GET("/api/overview", gw.authMiddleware, gw.overview)
-	h.NoRoute(gw.authMiddleware, gw.proxy)
+	h.GET("/api/overview", middleware.Auth(gw.verifyToken), gw.overview)
+	h.NoRoute(middleware.Auth(gw.verifyToken), gw.proxy)
 
-	log.Printf("[gateway] HTTP 网关启动: %s", addr)
+	logger.Printf("[gateway] HTTP 网关启动: %s", addr)
 	h.Spin()
 }
-

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,10 +16,11 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
 
-	"kcloudde/common/cache"
-	"kcloudde/common/config"
-	"kcloudde/common/db"
-	"kcloudde/common/response"
+	"kcloude/kcloude-common/cache"
+	"kcloude/kcloude-common/config"
+	"kcloude/kcloude-common/db"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/response"
 )
 
 const cacheTTL = 15 * time.Second
@@ -132,7 +132,7 @@ func Serve(module, defaultAddr string, resources []*Resource, setup func(h *serv
 			return err
 		}
 	}
-	log.Printf("[%s] HTTP 服务启动: %s", module, addr)
+	logger.Printf("[%s] HTTP 服务启动: %s", module, addr)
 	h.Spin()
 	return nil
 }
@@ -232,7 +232,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 	if r.ExternalList != nil {
 		res, handled, err := r.ExternalList(ctx, q)
 		if err != nil {
-			log.Printf("[%s] 外置检索失败，回退 MySQL: %v", rg.module, err)
+			logger.Printf("[%s] 外置检索失败，回退 MySQL: %v", rg.module, err)
 		} else if handled {
 			response.List(c, res.Rows, res.Total, q.Page, q.PageSize)
 			return
@@ -270,7 +270,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 	var total int64
 	if err := rg.db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM `%s` WHERE %s", r.table(), whereSQL), args...).Scan(&total); err != nil {
 		response.Fail(c, http.StatusInternalServerError, "查询总数失败")
-		log.Printf("[%s] count %s: %v", rg.module, r.table(), err)
+		logger.Printf("[%s] count %s: %v", rg.module, r.table(), err)
 		return
 	}
 
@@ -292,7 +292,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 	sqlRows, err := rg.db.QueryContext(ctx, querySQL, queryArgs...)
 	if err != nil {
 		response.Fail(c, http.StatusInternalServerError, "查询失败")
-		log.Printf("[%s] list %s: %v", rg.module, r.table(), err)
+		logger.Printf("[%s] list %s: %v", rg.module, r.table(), err)
 		return
 	}
 	defer sqlRows.Close()
@@ -303,7 +303,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 		var raw []byte
 		if err := sqlRows.Scan(&id, &raw); err != nil {
 			response.Fail(c, http.StatusInternalServerError, "读取数据失败")
-			log.Printf("[%s] scan %s: %v", rg.module, r.table(), err)
+			logger.Printf("[%s] scan %s: %v", rg.module, r.table(), err)
 			return
 		}
 		item, err := decodeRow(id, raw, r.Hidden)
@@ -314,7 +314,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 	}
 	if err := sqlRows.Err(); err != nil {
 		response.Fail(c, http.StatusInternalServerError, "读取数据失败")
-		log.Printf("[%s] rows %s: %v", rg.module, r.table(), err)
+		logger.Printf("[%s] rows %s: %v", rg.module, r.table(), err)
 		return
 	}
 
@@ -345,7 +345,7 @@ func (rg *Registry) Get(ctx context.Context, c *app.RequestContext) {
 	}
 	if err != nil {
 		response.Fail(c, http.StatusInternalServerError, "查询失败")
-		log.Printf("[%s] get %s: %v", rg.module, r.table(), err)
+		logger.Printf("[%s] get %s: %v", rg.module, r.table(), err)
 		return
 	}
 	item, err := decodeRow(id, raw, r.Hidden)
@@ -389,7 +389,7 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 	res, err := rg.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO `%s` (name, data) VALUES (?, ?)", r.table()), name, raw)
 	if err != nil {
 		response.Fail(c, http.StatusInternalServerError, "创建失败")
-		log.Printf("[%s] create %s: %v", rg.module, r.table(), err)
+		logger.Printf("[%s] create %s: %v", rg.module, r.table(), err)
 		return
 	}
 	id, _ := res.LastInsertId()
@@ -449,7 +449,7 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 	}
 	if _, err := rg.db.ExecContext(ctx, fmt.Sprintf("UPDATE `%s` SET name = ?, data = ? WHERE id = ?", r.table()), name, merged, id); err != nil {
 		response.Fail(c, http.StatusInternalServerError, "更新失败")
-		log.Printf("[%s] update %s: %v", rg.module, r.table(), err)
+		logger.Printf("[%s] update %s: %v", rg.module, r.table(), err)
 		return
 	}
 	rg.invalidate(ctx, r.table())
@@ -471,7 +471,7 @@ func (rg *Registry) Delete(ctx context.Context, c *app.RequestContext) {
 	res, err := rg.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM `%s` WHERE id = ?", r.table()), id)
 	if err != nil {
 		response.Fail(c, http.StatusInternalServerError, "删除失败")
-		log.Printf("[%s] delete %s: %v", rg.module, r.table(), err)
+		logger.Printf("[%s] delete %s: %v", rg.module, r.table(), err)
 		return
 	}
 	affected, _ := res.RowsAffected()

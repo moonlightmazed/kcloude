@@ -1,9 +1,8 @@
 package main
 
 import (
-	"log"
-
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 // 网络模块：Service、Ingress、NetworkPolicy。默认端口 9003。
@@ -36,6 +35,6 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("network", "127.0.0.1:9003", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

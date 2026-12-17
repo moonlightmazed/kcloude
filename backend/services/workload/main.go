@@ -3,10 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"strconv"
 
-	"kcloudde/common/crud"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
 func intOf(v any) int {
@@ -253,6 +253,6 @@ var resources = []*crud.Resource{
 
 func main() {
 	if err := crud.Serve("workload", "127.0.0.1:9002", resources, nil); err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 }

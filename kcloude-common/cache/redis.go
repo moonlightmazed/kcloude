@@ -2,10 +2,11 @@ package cache
 
 import (
 	"context"
-	"log"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"kcloude/kcloude-common/logger"
 )
 
 // Client 是基于 Redis 的可选缓存。addr 为空时返回 nil，调用方应降级为直接查库。
@@ -28,7 +29,7 @@ func New(addr, password string, db int) *Client {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := rdb.Ping(ctx).Err(); err != nil {
-		log.Printf("[cache] redis %s 不可用，已降级为直连 MySQL: %v", addr, err)
+		logger.Printf("[cache] redis %s 不可用，已降级为直连 MySQL: %v", addr, err)
 		_ = rdb.Close()
 		return nil
 	}
