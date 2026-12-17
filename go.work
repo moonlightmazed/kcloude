@@ -15,6 +15,7 @@ use (
 	./kcloude-observability
 	./kcloude-ops
 	./kcloude-delivery
+	./kcloude-operation
 	./kcloude-billing
 	./kcloude-system
 )
