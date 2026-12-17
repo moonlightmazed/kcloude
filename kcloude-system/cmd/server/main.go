@@ -1,12 +1,24 @@
 package main
 
 import (
-	"log"
-
-	"kcloude/kcloude-system/internal/conf"
+	"kcloude/kcloude-common/crud"
+	"kcloude/kcloude-common/logger"
 )
 
+// 系统模块：平台设置项。默认端口 9011。
+var resources = []*crud.Resource{
+	{
+		Name:      "settings",
+		Table:     "system_settings",
+		NameField: "key",
+		Search:    []string{"key", "value", "category"},
+		Filter:    []string{"category"},
+		Sort:      []string{"key", "category"},
+	},
+}
+
 func main() {
-	cfg := conf.Load()
-	log.Printf("[%s] 骨架已就绪，业务代码将在阶段 3/4 迁入（监听配置：%s）", cfg.Name, cfg.Listen)
+	if err := crud.Serve("system", "127.0.0.1:9011", resources, nil); err != nil {
+		logger.Fatal(err)
+	}
 }
