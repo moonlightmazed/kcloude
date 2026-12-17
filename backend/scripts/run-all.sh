@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# 一键编译并启动全部后端模块（11 个业务服务 + 1 个网关），Ctrl+C 全部停止。
+# 用法：在 backend 目录执行 bash scripts/run-all.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mkdir -p bin logs
+echo "[1/3] 编译所有模块..."
+go build -o bin/ ./services/... ./gateway
+
+PIDS=()
+cleanup() {
+  echo ""
+  echo "停止后端进程..."
+  for pid in "${PIDS[@]:-}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+echo "[2/3] 启动业务服务..."
+for mod in cluster workload network storage config security observability ops delivery operation system; do
+  "./bin/$mod" > "logs/$mod.log" 2>&1 &
+  PIDS+=($!)
+done
+
+echo "[3/3] 启动网关..."
+"./bin/gateway" > logs/gateway.log 2>&1 &
+PIDS+=($!)
+
+echo "已启动。日志目录: $(pwd)/logs"
+echo "网关: http://127.0.0.1:8080  健康检查: curl http://127.0.0.1:8080/healthz"
+wait
