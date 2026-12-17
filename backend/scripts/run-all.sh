@@ -6,7 +6,6 @@ cd "$(dirname "$0")/.."
 
 mkdir -p bin logs
 echo "[1/3] 编译所有模块..."
-go build -o bin/ ./gateway
 (cd ../kcloude-auth && go build -o ../backend/bin/auth ./cmd/server)
 (cd ../kcloude-config && go build -o ../backend/bin/config ./cmd/server)
 (cd ../kcloude-cluster && go build -o ../backend/bin/cluster ./cmd/server)
@@ -18,6 +17,7 @@ go build -o bin/ ./gateway
 (cd ../kcloude-delivery && go build -o ../backend/bin/delivery ./cmd/server)
 (cd ../kcloude-operation && go build -o ../backend/bin/operation ./cmd/server)
 (cd ../kcloude-system && go build -o ../backend/bin/system ./cmd/server)
+(cd ../kcloude-gateway && go build -o ../backend/bin/gateway ./cmd/server)
 
 PIDS=()
 cleanup() {
