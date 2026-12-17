@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 逐个模块执行 go build ./... 和 go test ./...
+# 逐个模块执行 go build ./...（根目录构建入口）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

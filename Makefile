@@ -1,16 +1,15 @@
 .PHONY: build build-modules test tidy run-legacy
 
-# 工作区模式：go build all 编译 go.work 内全部模块（含 backend 旧模块，迁移期使用）
+# 根目录构建入口：逐个模块执行 go build ./...
 build:
-	go build all
+	bash scripts/build-all.sh
 
-# 逐个模块执行 go build ./...（每个模块内 ./... 才匹配该模块包）
 build-modules:
 	bash scripts/build-all.sh
 
-# 逐个模块执行 go test ./...
+# 根目录测试入口：逐个模块执行 go test ./...
 test:
-	@set -e; for d in kcloude-* backend; do [ -f "$$d/go.mod" ] || continue; echo "==> $$d: go test ./..."; (cd "$$d" && go test ./...); done
+	bash scripts/test-all.sh
 
 tidy:
 	go work sync
