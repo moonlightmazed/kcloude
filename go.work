@@ -5,7 +5,6 @@ use (
 	./kcloude-gateway
 	./kcloude-common
 	./kcloude-api
-	./kcloude-overview
 	./kcloude-cluster
 	./kcloude-workload
 	./kcloude-network
@@ -16,6 +15,5 @@ use (
 	./kcloude-ops
 	./kcloude-delivery
 	./kcloude-operation
-	./kcloude-billing
 	./kcloude-system
 )
