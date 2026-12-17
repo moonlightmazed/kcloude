@@ -10,6 +10,7 @@ go build -o bin/ ./services/... ./gateway
 (cd ../kcloude-auth && go build -o ../backend/bin/auth ./cmd/server)
 (cd ../kcloude-config && go build -o ../backend/bin/config ./cmd/server)
 (cd ../kcloude-cluster && go build -o ../backend/bin/cluster ./cmd/server)
+(cd ../kcloude-workload && go build -o ../backend/bin/workload ./cmd/server)
 
 PIDS=()
 cleanup() {
@@ -23,13 +24,18 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "[2/3] 启动业务服务..."
-for mod in workload network storage observability ops delivery operation system; do
+for mod in network storage observability ops delivery operation system; do
   "./bin/$mod" > "logs/$mod.log" 2>&1 &
   PIDS+=($!)
 done
 
 echo "[2.4/3] 启动集群服务..."
 "./bin/cluster" > "logs/cluster.log" 2>&1 &
+PIDS+=($!)
+sleep 1
+
+echo "[2.35/3] 启动工作负载服务..."
+"./bin/workload" > "logs/workload.log" 2>&1 &
 PIDS+=($!)
 sleep 1
 
