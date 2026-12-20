@@ -2,9 +2,10 @@ import { useEffect, useState } from 'react'
 import { Button, message, Progress, Modal, Form, Input, Select } from 'antd'
 import { UserAddOutlined, SafetyCertificateOutlined, PlusOutlined, CloudDownloadOutlined, KeyOutlined } from '@ant-design/icons'
 import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable } from '../components/ui.jsx'
-import { createResource, downloadCsv, fetchAll, listResource, postJson, runResourceAction } from '../api/client'
+import { createResource, downloadCsv, fetchAll, postJson, runResourceAction } from '../api/client'
 import { loadSettings, saveSettings } from '../api/settings.js'
 import { resourceFetcher } from '../api/client'
+import { useAppStore } from '../store/useAppStore'
 
 const fetchUsers = resourceFetcher('security', 'users')
 const fetchTenants = resourceFetcher('security', 'tenants')
@@ -19,6 +20,35 @@ export function Users() {
   const [resetRow, setResetRow] = useState(null)
   const [resetPwd, setResetPwd] = useState('')
   const [resetting, setResetting] = useState(false)
+  const [roleCreateOpen, setRoleCreateOpen] = useState(false)
+  const [roleForm] = Form.useForm()
+  const [savingRole, setSavingRole] = useState(false)
+
+  const submitRole = async () => {
+    let v
+    try {
+      v = await roleForm.validateFields()
+    } catch {
+      return
+    }
+    setSavingRole(true)
+    try {
+      await createResource('security', 'roles', {
+        role: v.role.trim(),
+        desc: v.desc || '',
+        permissions: v.permissions || '',
+        users: v.users ?? 0,
+        builtin: false,
+      })
+      message.success('角色已创建')
+      setRoleCreateOpen(false)
+      roleForm.resetFields()
+    } catch (err) {
+      message.error(err.message || '创建角色失败')
+    } finally {
+      setSavingRole(false)
+    }
+  }
 
   const submitReset = async () => {
     if (resetPwd.length < 6) {
@@ -50,10 +80,10 @@ export function Users() {
       await createResource('security', 'users', {
         username: v.username,
         name: v.name,
-        email: v.email || `${v.username}@example.com`,
+        email: v.email || '',
         roles: String(v.roles || 'developer').split(',').map((x) => x.trim()).filter(Boolean),
         clusters: v.clusters || '全部',
-        mfa: Boolean(v.mfa),
+        mfa: false,
         status: 'Active',
         lastLogin: '-',
         password: v.password,
@@ -75,7 +105,7 @@ export function Users() {
         oidc: map.oidc?.value ?? true,
         ldap: map.ldap?.value ?? false,
         saml: map.saml?.value ?? false,
-        oidcIssuer: map.oidcIssuer?.value || 'https://sso.example.com/realms/main',
+        oidcIssuer: map.oidcIssuer?.value || '',
       })
     } catch {
       // ignore
@@ -130,7 +160,10 @@ export function Users() {
           </>
         }
       />
-      <Modal title="RBAC 角色" open={roleModal} footer={null} onCancel={() => setRoleModal(false)} width={720}>
+      <Modal title="RBAC 角色" open={roleModal} footer={null} onCancel={() => setRoleModal(false)} width={820}>
+        <div className="toolbar">
+          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => setRoleCreateOpen(true)}>新增角色</Button>
+        </div>
         <ServerTable
           module="security"
           resource="roles"
@@ -141,8 +174,17 @@ export function Users() {
             { title: '说明', dataIndex: 'desc' },
             { title: '权限范围', dataIndex: 'permissions' },
             { title: '绑定用户', dataIndex: 'users' },
+            { title: '操作', key: 'op', render: (_, r) => <RowActions items={['编辑', '删除']} resource={{ module: 'security', resource: 'roles', row: r }} /> },
           ]}
         />
+      </Modal>
+      <Modal title="新增角色" open={roleCreateOpen} onCancel={() => setRoleCreateOpen(false)} onOk={submitRole} confirmLoading={savingRole} okText="创建" cancelText="取消" destroyOnClose>
+        <Form form={roleForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ users: 0 }}>
+          <Form.Item label="角色名称" name="role" rules={[{ required: true, message: '请输入角色名称' }]}><Input placeholder="例如 developer" /></Form.Item>
+          <Form.Item label="说明" name="desc"><Input /></Form.Item>
+          <Form.Item label="权限范围" name="permissions" rules={[{ required: true, message: '请输入权限范围' }]}><Input placeholder="例如 工作负载 / 读写" /></Form.Item>
+          <Form.Item label="绑定用户数" name="users"><Input type="number" min={0} /></Form.Item>
+        </Form>
       </Modal>
       <Modal title="添加用户" open={addOpen} onCancel={() => setAddOpen(false)} onOk={submitAddUser} confirmLoading={submitting} okText="创建" cancelText="取消" destroyOnClose>
         <Form form={addForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ roles: 'developer', clusters: '全部', mfa: false }}>
@@ -152,7 +194,6 @@ export function Users() {
           <Form.Item label="密码" name="password" rules={[{ required: true, message: '请输入密码' }]}><Input.Password /></Form.Item>
           <Form.Item label="角色（逗号分隔）" name="roles"><Input placeholder="developer, viewer" /></Form.Item>
           <Form.Item label="可访问集群" name="clusters"><Input /></Form.Item>
-          <Form.Item label="MFA" name="mfa"><Select options={[{ label: '开启', value: true }, { label: '关闭', value: false }]} /></Form.Item>
         </Form>
       </Modal>
       <Modal title="身份源配置" open={idpOpen} onCancel={() => setIdpOpen(false)} onOk={submitIdp} confirmLoading={submitting} okText="保存" cancelText="取消" destroyOnClose>
@@ -208,7 +249,7 @@ export function Tenants() {
         { name: 'code', label: '编码', required: true },
         { name: 'owner', label: '负责人' },
         { name: 'namespaces', label: '命名空间', initialValue: 'default' },
-        { name: 'clusters', label: '集群', initialValue: 'prod-sh' },
+        { name: 'clusters', label: '集群', initialValue: useAppStore.getState().clusterId || '全部' },
         { name: 'cpuQuota', label: 'CPU 配额', initialValue: '40 核' },
         { name: 'memQuota', label: '内存配额', initialValue: '80 GiB' },
         { name: 'cpuUsed', label: 'CPU 使用（%）', type: 'number', initialValue: 0 },
@@ -227,23 +268,19 @@ export function AuditLogs() {
   const [stats, setStats] = useState({ total: 0, sensitive: 0, denied: 0, retention: '365 天' })
 
   useEffect(() => {
-    let alive = true
-    const load = async () => {
-      try {
-        const [rows, map] = await Promise.all([fetchAll('security', 'audit-logs'), loadSettings().catch(() => ({}))])
-        if (!alive) return
-        setStats({
-          total: rows.length,
-          sensitive: rows.filter((r) => /删除|重置|禁用|启用|扩容|重启|回滚|升级|恢复|卸载|关闭|申请|创建/.test(String(r.action || ''))).length,
-          denied: rows.filter((r) => r.result === '拒绝').length,
-          retention: map.auditRetention?.value || '365 天',
-        })
-      } catch { /* ignore */ }
-    }
-    load()
-    window.addEventListener('kcloudde:data-changed', load)
-    return () => { alive = false; window.removeEventListener('kcloudde:data-changed', load) }
+    loadSettings()
+      .then((map) => setStats((s) => ({ ...s, retention: map.auditRetention?.value || '365 天' })))
+      .catch(() => {})
   }, [])
+
+  const computeAuditStats = (rows) => {
+    setStats((s) => ({
+      ...s,
+      total: rows.length,
+      sensitive: rows.filter((r) => /删除|重置|禁用|启用|扩容|重启|回滚|升级|恢复|卸载|关闭|申请|创建/.test(String(r.action || ''))).length,
+      denied: rows.filter((r) => r.result === '拒绝').length,
+    }))
+  }
 
   const exportLogs = async () => {
     setExporting(true)
@@ -324,7 +361,7 @@ export function AuditLogs() {
         <section className="panel mini-card"><div className="label">日志留存</div><div className="value">{stats.retention}</div><div className="foot">来自系统设置</div></section>
       </div>
       <div className="panel table-panel">
-        <ServerTable module="security" resource="audit-logs" columns={columns} rowKey={(r) => r._id ?? r.id} pageSize={8} />
+        <ServerTable module="security" resource="audit-logs" columns={columns} rowKey={(r) => r._id ?? r.id} pageSize={10} onData={computeAuditStats} />
       </div>
       <Modal title="审计日志转发设置" open={forwardOpen} onCancel={() => setForwardOpen(false)} onOk={submitForward} confirmLoading={submitting} okText="保存" cancelText="取消" destroyOnClose>
         <Form form={forwardForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ auditForward: false, auditForwardType: 'SIEM' }}>
@@ -341,25 +378,14 @@ export function SecurityChecks() {
   const [scanning, setScanning] = useState(false)
   const [stats, setStats] = useState({ total: 0, pass: 0, warn: 0, fail: 0, high: 0, mid: 0, score: 0 })
 
-  useEffect(() => {
-    let alive = true
-    const load = async () => {
-      try {
-        const res = await listResource('security', 'checks', { page: 1, pageSize: 100 })
-        if (!alive) return
-        const rows = res.data
-        const pass = rows.filter((r) => r.status === 'Pass').length
-        const warn = rows.filter((r) => r.status === 'Warn').length
-        const fail = rows.filter((r) => r.status === 'Fail').length
-        const high = rows.filter((r) => r.severity === '高危' && r.status !== 'Pass').length
-        const mid = rows.filter((r) => r.severity === '中危' && r.status !== 'Pass').length
-        setStats({ total: rows.length, pass, warn, fail, high, mid, score: rows.length ? Math.round(((pass + warn * 0.5) / rows.length) * 100) : 0 })
-      } catch { /* ignore */ }
-    }
-    load()
-    window.addEventListener('kcloudde:data-changed', load)
-    return () => { alive = false; window.removeEventListener('kcloudde:data-changed', load) }
-  }, [])
+  const computeStats = (rows) => {
+    const pass = rows.filter((r) => r.status === 'Pass').length
+    const warn = rows.filter((r) => r.status === 'Warn').length
+    const fail = rows.filter((r) => r.status === 'Fail').length
+    const high = rows.filter((r) => r.severity === '高危' && r.status !== 'Pass').length
+    const mid = rows.filter((r) => r.severity === '中危' && r.status !== 'Pass').length
+    setStats({ total: rows.length, pass, warn, fail, high, mid, score: rows.length ? Math.round(((pass + warn * 0.5) / rows.length) * 100) : 0 })
+  }
   const rescan = async () => {
     setScanning(true)
     try {
@@ -387,7 +413,7 @@ export function SecurityChecks() {
     <>
       <PageHead
         title="安全检查"
-        desc="覆盖 Pod 安全、镜像漏洞、RBAC 权限、TLS 证书与合规基线的持续检查。"
+        desc="当前覆盖特权容器、Root 用户、资源 limits、镜像标签和 NetworkPolicy 覆盖率检查。"
         extra={
           <Button type="primary" icon={<PlusOutlined />} loading={scanning} onClick={rescan}>重新扫描</Button>
         }
@@ -399,7 +425,7 @@ export function SecurityChecks() {
         <section className="panel mini-card"><div className="label">检查项总数</div><div className="value">{stats.total}</div><div className="foot">来自安全检查表</div></section>
       </div>
       <div className="panel table-panel">
-        <ServerTable module="security" resource="checks" columns={columns} rowKey={(r) => r._id ?? (r.item + r.target)} pagination={false} />
+        <ServerTable module="security" resource="checks" columns={columns} rowKey={(r) => r._id ?? (r.item + r.target)} pagination={false} onData={computeStats} />
       </div>
     </>
   )

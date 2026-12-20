@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -13,10 +14,12 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
+	"kcloude/kcloude-common/config"
+	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/response"
 )
 
-const metricMinutes = 15
+const metricMinutes = 1440
 
 type metricBucket struct {
 	minute    int64
@@ -49,17 +52,23 @@ func (m *MetricsTracker) Record(d time.Duration) {
 	}
 }
 
-func (m *MetricsTracker) Snapshot() (float64, float64, []float64, []float64) {
+func (m *MetricsTracker) Snapshot(minutes int) (float64, float64, []float64, []float64) {
+	if minutes < 1 {
+		minutes = 15
+	}
+	if minutes > metricMinutes {
+		minutes = metricMinutes
+	}
 	nowMinute := time.Now().Unix() / 60
-	qpsSeries := make([]float64, metricMinutes)
-	p99Series := make([]float64, metricMinutes)
+	qpsSeries := make([]float64, minutes)
+	p99Series := make([]float64, minutes)
 	var allDurations []float64
 
 	m.mu.Lock()
-	for i := metricMinutes - 1; i >= 0; i-- {
+	for i := minutes - 1; i >= 0; i-- {
 		minute := nowMinute - int64(i)
 		b := m.buckets[minute%metricMinutes]
-		idx := metricMinutes - 1 - i
+		idx := minutes - 1 - i
 		if b.minute != minute {
 			continue
 		}
@@ -69,7 +78,10 @@ func (m *MetricsTracker) Snapshot() (float64, float64, []float64, []float64) {
 	}
 	m.mu.Unlock()
 
-	return qpsSeries[metricMinutes-1], percentile(allDurations, 0.99), qpsSeries, p99Series
+	if minutes == 0 {
+		return 0, 0, qpsSeries, p99Series
+	}
+	return qpsSeries[minutes-1], percentile(allDurations, 0.99), qpsSeries, p99Series
 }
 
 func percentile(values []float64, p float64) float64 {
@@ -97,29 +109,47 @@ func (gw *Gateway) observeMetrics(ctx context.Context, c *app.RequestContext) {
 }
 
 func (gw *Gateway) metrics(ctx context.Context, c *app.RequestContext) {
-	qps, p99, qpsSeries, p99Series := gw.Metrics.Snapshot()
+	cluster := strings.TrimSpace(string(c.Query("cluster")))
+	minutes := 15
+	switch string(c.Query("range")) {
+	case "1h":
+		minutes = 60
+	case "6h":
+		minutes = 360
+	case "24h":
+		minutes = 1440
+	}
+	qps, p99, qpsSeries, p99Series := gw.Metrics.Snapshot(minutes)
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	alertQuery := "&status=Firing"
+	if cluster != "" {
+		alertQuery += "&cluster=" + url.QueryEscape(cluster)
+	}
 	response.OK(c, map[string]any{
 		"qps":          qps,
 		"p99":          p99,
 		"qpsSeries":    qpsSeries,
 		"p99Series":    p99Series,
-		"firingAlerts": gw.count(callCtx, "observability", "alert-events", "&status=Firing"),
-		"namespaces":   gw.namespaceUsage(callCtx),
+		"firingAlerts": gw.count(callCtx, "observability", "alert-events", alertQuery),
+		"namespaces":   gw.namespaceUsage(callCtx, cluster),
 	})
 }
 
-func (gw *Gateway) listRows(ctx context.Context, module, resource string) ([]map[string]any, error) {
+func (gw *Gateway) listRows(ctx context.Context, module, resource, cluster string) ([]map[string]any, error) {
 	target := gw.Services[module]
 	if target == "" {
 		return nil, fmt.Errorf("unknown module %s", module)
 	}
-	url := target + "/api/" + module + "/" + resource + "?page=1&pageSize=100"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	rowURL := target + "/api/" + module + "/" + resource + "?page=1&pageSize=100"
+	if cluster != "" {
+		rowURL += "&cluster=" + url.QueryEscape(cluster)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rowURL, nil)
 	if err != nil {
 		return nil, err
 	}
+	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
 	resp, err := gw.HTTP.Do(req)
 	if err != nil {
 		return nil, err
@@ -146,8 +176,8 @@ type namespaceMetric struct {
 	Mem  int    `json:"mem"`
 }
 
-func (gw *Gateway) namespaceUsage(ctx context.Context) []namespaceMetric {
-	rows, err := gw.listRows(ctx, "workload", "deployments")
+func (gw *Gateway) namespaceUsage(ctx context.Context, cluster string) []namespaceMetric {
+	rows, err := gw.listRows(ctx, "workload", "deployments", cluster)
 	if err != nil || len(rows) == 0 {
 		return []namespaceMetric{}
 	}

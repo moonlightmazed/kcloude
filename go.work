@@ -2,18 +2,18 @@ go 1.26.0
 
 use (
 	./backend
-	./kcloude-gateway
-	./kcloude-common
 	./kcloude-api
-	./kcloude-cluster
-	./kcloude-workload
-	./kcloude-network
-	./kcloude-storage
-	./kcloude-config
 	./kcloude-auth
-	./kcloude-observability
-	./kcloude-ops
+	./kcloude-cluster
+	./kcloude-common
+	./kcloude-config
 	./kcloude-delivery
+	./kcloude-gateway
+	./kcloude-network
+	./kcloude-observability
 	./kcloude-operation
+	./kcloude-ops
+	./kcloude-storage
 	./kcloude-system
+	./kcloude-workload
 )

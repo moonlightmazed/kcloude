@@ -9,16 +9,14 @@ import {
   LineChartOutlined,
   ApiOutlined,
   DeploymentUnitOutlined,
-  GlobalOutlined,
   ReloadOutlined,
   ClockCircleOutlined,
   SyncOutlined,
   SafetyCertificateOutlined,
 } from '@ant-design/icons'
 import { Panel, Ring, StatusTag } from '../components/ui.jsx'
-import { clusters as mockClusters, clusterStatusRows, alertEvents as mockEvents } from '../mock/data'
 import { useAppStore } from '../store/useAppStore'
-import { listResource, runResourceAction } from '../api/client'
+import { fetchMetrics, fetchOverview, listResource, runResourceAction } from '../api/client'
 
 function StatCard({ icon, title, percent, children, color }) {
   return (
@@ -47,22 +45,43 @@ function KV({ k, v }) {
 export default function Dashboard() {
   const navigate = useNavigate()
   const { clusterId } = useAppStore()
-  const [clusters, setClusters] = useState(mockClusters)
-  const [alertEvents, setAlertEvents] = useState(mockEvents)
+  const [clusters, setClusters] = useState([])
+  const [alertEvents, setAlertEvents] = useState([])
+  const [services, setServices] = useState([])
+  const [overview, setOverview] = useState({})
+  const [metrics, setMetrics] = useState({ qps: 0, p99: 0 })
+  const [loaded, setLoaded] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const [refreshTick, setRefreshTick] = useState(0)
+
+  useEffect(() => {
+    const onChanged = () => setRefreshTick((t) => t + 1)
+    window.addEventListener('kcloudde:data-changed', onChanged)
+    return () => window.removeEventListener('kcloudde:data-changed', onChanged)
+  }, [])
 
   useEffect(() => {
     let alive = true
     listResource('cluster', 'clusters', { page: 1, pageSize: 100 })
-      .then((r) => { if (alive && r.data.length) setClusters(r.data) })
+      .then((r) => { if (alive) setClusters(r.data) })
       .catch(() => {})
+      .finally(() => { if (alive) setLoaded(true) })
     listResource('observability', 'alert-events', { page: 1, pageSize: 4 })
-      .then((r) => { if (alive && r.data.length) setAlertEvents(r.data) })
+      .then((r) => { if (alive) setAlertEvents(r.data) })
+      .catch(() => {})
+    listResource('network', 'services', { page: 1, pageSize: 100 })
+      .then((r) => { if (alive) setServices(r.data) })
+      .catch(() => {})
+    fetchOverview()
+      .then((d) => { if (alive) setOverview(d || {}) })
+      .catch(() => {})
+    fetchMetrics()
+      .then((d) => { if (alive) setMetrics(d || { qps: 0, p99: 0 }) })
       .catch(() => {})
     return () => { alive = false }
-  }, [])
+  }, [clusterId, refreshTick])
 
   const cluster = clusters.find((c) => c.id === clusterId || c.name === clusterId) || clusters[0]
-  const [checking, setChecking] = useState(false)
 
   const selfCheck = async () => {
     if (!cluster?._id) {
@@ -72,6 +91,8 @@ export default function Dashboard() {
     setChecking(true)
     try {
       const res = await runResourceAction('cluster', 'clusters', cluster, 'selfcheck')
+      const refreshed = await listResource('cluster', 'clusters', { page: 1, pageSize: 100 })
+      setClusters(refreshed.data)
       if (res.issues?.length) {
         Modal.warning({ title: `集群自检 · ${res.cluster}`, content: `结果：${res.result}。需要关注：${res.issues.join('；')}（${res.checkedAt}）` })
       } else {
@@ -83,6 +104,30 @@ export default function Dashboard() {
       setChecking(false)
     }
   }
+
+  if (!cluster) {
+    return (
+      <Panel title="集群概览">
+        <span className="muted">{loaded ? '暂无集群数据' : '正在加载集群数据...'}</span>
+      </Panel>
+    )
+  }
+
+  const firing = Number(overview.firingAlerts ?? metrics.firingAlerts ?? 0)
+  const degradedDeployments = Number(overview.degradedDeployments ?? 0)
+  const unhealthyPods = Number(overview.unhealthyPods ?? 0)
+  const unhealthyServices = overview.unhealthyServices != null
+    ? Number(overview.unhealthyServices)
+    : services.filter((s) => !s.endpoints || String(s.endpoints).startsWith('0')).length
+  const serviceTotal = Number(overview.services ?? services.length)
+  const workloadOk = degradedDeployments === 0 && unhealthyPods === 0
+  const networkOk = unhealthyServices === 0
+  const statusRows = [
+    { name: '节点就绪', ok: Number(cluster.readyNodes) === Number(cluster.nodes), state: `${cluster.readyNodes ?? '-'} / ${cluster.nodes ?? '-'}`, detail: '来自集群数据' },
+    { name: '工作负载', ok: workloadOk, state: `${overview.deployments ?? '-'} 个 Deployment`, detail: workloadOk ? `${overview.pods ?? '-'} 个 Pod 运行正常` : `Degraded ${degradedDeployments} 个 · 异常 Pod ${unhealthyPods} 个` },
+    { name: '网络服务', ok: networkOk, state: `${overview.services ?? services.length} 个 Service`, detail: serviceTotal === 0 ? '当前没有 Service 数据' : networkOk ? '全部 Service 端点正常' : `异常端点 Service ${unhealthyServices} 个` },
+    { name: '触发告警', ok: firing === 0, state: `${firing} 条`, detail: '来自可观测性模块' },
+  ]
 
   return (
     <>
@@ -97,27 +142,26 @@ export default function Dashboard() {
               Kubernetes {cluster.version} LTS · {cluster.provider} · {cluster.region}
             </div>
             <div className="hero-meta-row">
-              <span><ClockCircleOutlined /> 集群已运行 128 天 9 小时</span>
-              <span>时钟 CST UTC+08:00</span>
-              <span><SyncOutlined /> 更新于 {String(cluster.updatedAt || '').slice(11)}</span>
+              <span><DeploymentUnitOutlined /> 环境 {cluster.env || '-'}</span>
+              <span><SyncOutlined /> 更新于 {String(cluster.updatedAt || '-')}</span>
             </div>
           </div>
         </div>
         <div className="hero-stats">
           <div>
-            <div className="hero-stat-label">KubeMan</div>
-            <div className="hero-stat-value">v1.0.0</div>
-          </div>
-          <div>
             <div className="hero-stat-label">节点就绪</div>
             <div className="hero-stat-value">{cluster.readyNodes} / {cluster.nodes}</div>
+          </div>
+          <div>
+            <div className="hero-stat-label">Pod 数</div>
+            <div className="hero-stat-value">{cluster.pods}</div>
           </div>
           <div>
             <div className="hero-stat-label">集群状态</div>
             <div className="hero-stat-value" style={{ fontSize: 14 }}>
               <span className={`dot ${cluster.status === 'Healthy' ? 'green' : 'orange'}`} />
               <span style={{ color: cluster.status === 'Healthy' ? '#1f8a5b' : '#c5821e', fontSize: 13 }}>
-                {cluster.status === 'Healthy' ? '运行正常' : '1 项需关注'}
+                {cluster.status || '-'}
               </span>
             </div>
           </div>
@@ -128,49 +172,43 @@ export default function Dashboard() {
       </section>
 
       <div className="grid stat-grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', marginBottom: 14 }}>
-        <StatCard icon={<ThunderboltOutlined />} title="CPU" percent={cluster.cpu} color="#1f8a5b">
+        <StatCard icon={<ThunderboltOutlined />} title="CPU" percent={Number(cluster.cpu) || 0} color="#1f8a5b">
           <div className="stat-title">处理器</div>
           <div className="kv-list">
-            <KV k="核心" v={`${cluster.nodes} 核 / ${cluster.nodes * 4} 线程`} />
-            <KV k="可分配" v={`${cluster.nodes * 4 - 12} 核`} />
-            <KV k="峰值 / 均值" v={`${cluster.cpu + 14}% / ${cluster.cpu}%`} />
+            <KV k="使用率" v={`${cluster.cpu ?? 0}%`} />
+            <KV k="节点" v={`${cluster.readyNodes ?? '-'} / ${cluster.nodes ?? '-'}`} />
+            <KV k="Pod" v={cluster.pods ?? '-'} />
           </div>
         </StatCard>
-        <StatCard icon={<DatabaseOutlined />} title="内存" percent={cluster.mem} color="#1f8a5b">
-          <div className="stat-title">{Math.round((cluster.nodes * 16 * cluster.mem) / 100)} GB / {cluster.nodes * 16} GB</div>
+        <StatCard icon={<DatabaseOutlined />} title="内存" percent={Number(cluster.mem) || 0} color="#1f8a5b">
+          <div className="stat-title">内存使用率 {cluster.mem ?? 0}%</div>
           <div className="kv-list">
-            <KV k="可用" v={`${Math.round((cluster.nodes * 16 * (100 - cluster.mem)) / 100)} GB`} />
-            <KV k="Swap" v="未启用" />
-            <KV k="峰值 / 均值" v={`${cluster.mem + 6}% / ${cluster.mem}%`} />
+            <KV k="已使用" v={`${cluster.mem ?? 0}%`} />
+            <KV k="可用" v={`${Math.max(0, 100 - (Number(cluster.mem) || 0))}%`} />
+            <KV k="来源" v="集群资源监控" />
           </div>
         </StatCard>
-        <StatCard icon={<HddOutlined />} title="磁盘" percent={cluster.disk} color="#1f8a5b">
-          <div className="stat-title">{cluster.nodes * 2} GB / {cluster.nodes * 4} GB</div>
+        <StatCard icon={<HddOutlined />} title="磁盘" percent={Number(cluster.disk) || 0} color="#1f8a5b">
+          <div className="stat-title">磁盘使用率 {cluster.disk ?? 0}%</div>
           <div className="kv-list">
-            <KV k="剩余" v={`${cluster.nodes * 2} GB`} />
-            <KV k="存储类" v="ceph-rbd-ssd（默认）" />
-            <KV k="使用卷" v="32 个 PVC" />
+            <KV k="已使用" v={`${cluster.disk ?? 0}%`} />
+            <KV k="剩余" v={`${Math.max(0, 100 - (Number(cluster.disk) || 0))}%`} />
+            <KV k="集群" v={cluster.name} />
           </div>
-          <div className="bar"><i style={{ width: `${cluster.disk}%` }} /></div>
+          <div className="bar"><i style={{ width: `${Number(cluster.disk) || 0}%` }} /></div>
         </StatCard>
         <section className="panel stat-card">
-          <div className="stat-card-head"><LineChartOutlined /> 网络</div>
+          <div className="stat-card-head"><LineChartOutlined /> 网关指标</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1, justifyContent: 'center' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span className="dot green" />
-              <div>
-                <div className="net-num">↓ 312 B/s</div>
-                <div className="net-sub">累计 87.2 MB</div>
-              </div>
+            <div>
+              <div className="net-num">{Number(metrics.qps || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} QPS</div>
+              <div className="net-sub">实时请求速率</div>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span className="dot blue" />
-              <div>
-                <div className="net-num">↑ 791 B/s</div>
-                <div className="net-sub">累计 52.1 MB</div>
-              </div>
+            <div>
+              <div className="net-num">{Math.round(Number(metrics.p99) || 0)} ms</div>
+              <div className="net-sub">P99 延迟</div>
             </div>
-            <div className="net-sub">峰值 ↓ 312 B/s ↑ 791 B/s</div>
+            <div className="net-sub">触发告警 {firing} 条</div>
           </div>
         </section>
       </div>
@@ -178,65 +216,47 @@ export default function Dashboard() {
       <div className="grid two-col" style={{ gridTemplateColumns: '1.55fr 1fr' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
           <Panel
-            title="集群网络"
+            title="网络服务"
             icon={<ApiOutlined />}
-            extra={<span className="muted" style={{ fontSize: 12 }}>{cluster.nodes} 个节点</span>}
+            extra={<span className="muted" style={{ fontSize: 12 }}>{services.length} 个服务</span>}
           >
-            <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', fontSize: 12.5, color: '#5b6875', paddingBottom: 10 }}>
-              <span><GlobalOutlined /> API Server 入口 <span className="mono" style={{ color: '#1f8a5b', marginLeft: 6 }}>https://10.20.1.11:6443</span></span>
-              <span>Pod CIDR <span className="mono" style={{ color: '#1f8a5b', marginLeft: 6 }}>10.244.0.0/16</span></span>
-              <span>Service CIDR <span className="mono" style={{ color: '#1f8a5b', marginLeft: 6 }}>10.96.0.0/12</span></span>
-            </div>
-            <div className="iface">
-              <div>
-                <div>
-                  <b className="mono">eth0</b>
-                  <span className="muted mono" style={{ marginLeft: 10 }}>52:55:55:df:ed:e5</span>
+            {services.length === 0 && <span className="muted">暂无服务数据</span>}
+            <div className="status-rows">
+              {services.slice(0, 6).map((s) => (
+                <div className="status-row" key={s._id ?? s.name}>
+                  <span className="dot green" />
+                  <span className="name mono">{s.name}</span>
+                  <span className="state">
+                    <b>{s.type}</b>
+                    <span className="muted" style={{ marginLeft: 8 }}>{s.namespace} · {s.clusterIP}:{s.ports}</span>
+                  </span>
                 </div>
-                <div className="iface-tags">
-                  <span className="tag-soft mono">10.20.1.0/24</span>
-                  <span className="tag-soft mono">192.168.5.1/24</span>
-                  <span className="tag-soft">+ 1 个 IPv6</span>
-                </div>
-                <div className="muted" style={{ fontSize: 11.5, marginTop: 8 }}>MTU 1500 · 接收 87.2 MB · 发送 52.1 MB</div>
-              </div>
-              <div style={{ textAlign: 'right', fontSize: 12.5 }}>
-                <div>↓ 312 B/s &nbsp; ↑ 791 B/s</div>
-                <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>CNI Calico v3.29.1</div>
-              </div>
+              ))}
             </div>
           </Panel>
 
           <Panel
-            title="KubeMan 控制面"
+            title="集群详情"
             icon={<DeploymentUnitOutlined />}
-            extra={<span className="muted mono" style={{ fontSize: 12 }}>linux/amd64 · go1.24.0</span>}
+            extra={<span className="muted mono" style={{ fontSize: 12 }}>{cluster.id}</span>}
           >
             <div className="proc-grid">
-              <div className="proc-item"><div className="k">版本</div><div className="v">v1.0.0</div></div>
-              <div className="proc-item"><div className="k">提交</div><div className="v">6d63ce2</div></div>
-              <div className="proc-item"><div className="k">构建时间</div><div className="v" style={{ fontSize: 12.5 }}>2026/11/1 08:00:00</div></div>
-              <div className="proc-item"><div className="k">启动时间</div><div className="v" style={{ fontSize: 12.5 }}>2026/11/1 22:45:02</div></div>
-              <div className="proc-item"><div className="k">进程 PID</div><div className="v">766002</div></div>
-              <div className="proc-item"><div className="k">进程 CPU</div><div className="v">1.4%</div></div>
-              <div className="proc-item"><div className="k">常驻内存</div><div className="v">135.4 MB</div></div>
-              <div className="proc-item"><div className="k">Go 堆 / 申请</div><div className="v">90.5 / 120.4 MB</div></div>
+              <div className="proc-item"><div className="k">名称</div><div className="v">{cluster.name}</div></div>
+              <div className="proc-item"><div className="k">环境</div><div className="v">{cluster.env || '-'}</div></div>
+              <div className="proc-item"><div className="k">来源</div><div className="v">{cluster.provider || '-'}</div></div>
+              <div className="proc-item"><div className="k">地域</div><div className="v">{cluster.region || '-'}</div></div>
+              <div className="proc-item"><div className="k">版本</div><div className="v">{cluster.version || '-'}</div></div>
+              <div className="proc-item"><div className="k">节点</div><div className="v">{cluster.readyNodes} / {cluster.nodes}</div></div>
+              <div className="proc-item"><div className="k">Pod</div><div className="v">{cluster.pods ?? '-'}</div></div>
+              <div className="proc-item"><div className="k">最近同步</div><div className="v" style={{ fontSize: 12.5 }}>{cluster.updatedAt || '-'}</div></div>
             </div>
           </Panel>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
-          <Panel
-            title="组件状态"
-            icon={<ReloadOutlined />}
-            extra={
-              <span style={{ fontSize: 12, color: '#c5821e', background: '#fdf5e6', padding: '2px 8px', borderRadius: 6 }}>
-                ● 1 项需关注
-              </span>
-            }
-          >
+          <Panel title="资源状态" icon={<ReloadOutlined />}>
             <div className="status-rows">
-              {clusterStatusRows.map((r) => (
+              {statusRows.map((r) => (
                 <div className="status-row" key={r.name}>
                   <span className={`dot ${r.ok ? 'green' : 'orange'}`} />
                   <span className="name">{r.name}</span>
@@ -258,10 +278,11 @@ export default function Dashboard() {
               </a>
             }
           >
+            {alertEvents.length === 0 && <span className="muted">暂无告警事件</span>}
             <div className="timeline-list">
               {alertEvents.slice(0, 4).map((e) => (
                 <div className="timeline-item" key={e.id}>
-                  <span className="timeline-time">{e.time.slice(5, 16)}</span>
+                  <span className="timeline-time">{String(e.time || '').slice(5, 16)}</span>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontWeight: 500 }}>{e.rule}</div>
                     <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>{e.cluster} · {e.target}</div>

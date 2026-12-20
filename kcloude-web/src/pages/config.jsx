@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { Button, message, Tabs, Modal, Form, Input, InputNumber, Select } from 'antd'
 import { PlusOutlined, LockOutlined } from '@ant-design/icons'
-import { PageHead, StatusTag, RowActions, ServerTable } from '../components/ui.jsx'
-import { createResource } from '../api/client'
+import { PageHead, StatusTag, RowActions, ServerTable, showActionOutput } from '../components/ui.jsx'
+import { createResource, runResourceAction, updateResource } from '../api/client'
+import { useAppStore } from '../store/useAppStore'
 
 const nowStr = () => new Date().toLocaleString('sv-SE')
 
@@ -10,6 +11,7 @@ export function Configs() {
   const [tab, setTab] = useState('cm')
   const [open, setOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [configData, setConfigData] = useState('{}')
   const [form] = Form.useForm()
 
   const submit = async () => {
@@ -22,18 +24,22 @@ export function Configs() {
     setSubmitting(true)
     try {
       if (tab === 'cm') {
+        let data = {}
+        try { data = JSON.parse(configData || '{}') } catch { message.error('配置内容必须是合法 JSON 对象'); return }
         await createResource('config', 'configmaps', {
-          name: v.name, namespace: v.namespace, cluster: v.cluster, keys: v.keys ?? 0, usedBy: v.usedBy || '-', updated: nowStr(),
+          name: v.name, namespace: v.namespace, cluster: v.cluster, data, usedBy: v.usedBy || '-', updated: nowStr(),
         })
       } else {
+        let data = {}
+        try { data = JSON.parse(configData || '{}') } catch { message.error('密钥内容必须是合法 JSON 对象'); return }
         await createResource('config', 'secrets', {
-          name: v.name, namespace: v.namespace, cluster: v.cluster, type: v.type || 'Opaque', keys: v.keys ?? 0, expires: v.expires || '-', updated: nowStr(),
+          name: v.name, namespace: v.namespace, cluster: v.cluster, type: v.type || 'Opaque', data, expires: v.expires || '-', updated: nowStr(),
         })
       }
-      window.dispatchEvent(new CustomEvent('kcloudde:data-changed'))
       message.success(tab === 'cm' ? 'ConfigMap 已创建' : 'Secret 已创建')
       setOpen(false)
       form.resetFields()
+      setConfigData('{}')
     } catch (err) {
       message.error(err.message || '创建失败')
     } finally {
@@ -46,7 +52,7 @@ export function Configs() {
     { title: '键数量', dataIndex: 'keys' },
     { title: '被引用', dataIndex: 'usedBy', render: (v) => <span className="tag-soft">{v}</span> },
     { title: '更新时间', dataIndex: 'updated', render: (v) => <span className="muted">{v}</span> },
-    { title: '操作', key: 'op', render: (_, r) => <RowActions items={['查看 YAML', '编辑', '版本对比', '删除']} resource={{ module: 'config', resource: 'configmaps', row: r }} /> },
+    { title: '操作', key: 'op', render: (_, r) => <RowActions items={['查看 YAML', '编辑', '版本对比', '删除']} resource={{ module: 'config', resource: 'configmaps', row: r }} onAction={async (label) => { if (label === '版本对比') { await showActionOutput('config', 'configmaps', r, 'diff', '版本对比'); return true } return false }} /> },
   ]
   const secCols = [
     { title: '名称', dataIndex: 'name', render: (v, r) => <div><div style={{ fontWeight: 600 }}><LockOutlined style={{ color: '#8a96a3', marginRight: 6 }} />{v}</div><div className="muted" style={{ fontSize: 12 }}>{r.namespace} · {r.cluster}</div></div> },
@@ -83,7 +89,7 @@ export function Configs() {
         cancelText="取消"
         destroyOnClose
       >
-        <Form form={form} layout="vertical" style={{ marginTop: 12 }} initialValues={{ namespace: 'default', cluster: 'prod-sh', keys: 1, type: 'Opaque', expires: '-' }}>
+        <Form form={form} layout="vertical" style={{ marginTop: 12 }} initialValues={{ namespace: 'default', keys: 1, type: 'Opaque', expires: '-' }}>
           <Form.Item label="名称" name="name" rules={[{ required: true, message: '请输入名称' }]}><Input /></Form.Item>
           <Form.Item label="命名空间" name="namespace" rules={[{ required: true, message: '请输入命名空间' }]}><Input /></Form.Item>
           <Form.Item label="集群" name="cluster" rules={[{ required: true, message: '请输入集群' }]}><Input /></Form.Item>
@@ -96,16 +102,109 @@ export function Configs() {
             <Form.Item label="被引用" name="usedBy"><Input placeholder="例如 gateway-api" /></Form.Item>
           )}
           <Form.Item label="键数量" name="keys"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
+          <Form.Item label={tab === 'cm' ? '配置内容（JSON 键值）' : '密钥内容（JSON 键值，将写入 Secret）'}>
+            <Input.TextArea rows={4} className="mono" value={configData} onChange={(e) => setConfigData(e.target.value)} placeholder='{"key":"value"}' />
+          </Form.Item>
         </Form>
       </Modal>
     </>
   )
 }
 
+// 自动扩缩容统一指标：CPU占用率、内存占用率、IO读取占用（单位均为 %）。
+const METRIC_TYPES = ['CPU占用率', '内存占用率', 'IO读取占用']
+const metricUnit = () => '%'
+const summarizeMetrics = (metrics = []) =>
+  metrics
+    .map((m) => `${m.type} ${m.current}${metricUnit(m.type)}/${m.threshold}${metricUnit(m.type)}→${m.target}副本`)
+    .join('；')
+
+function defaultMetric() {
+  return { type: 'CPU占用率', current: 80, threshold: 70, target: 5, enabled: true }
+}
+
 export function Autoscaling() {
   const [open, setOpen] = useState(false)
+  const [editing, setEditing] = useState(null)
   const [submitting, setSubmitting] = useState(false)
+  const [evaluatingId, setEvaluatingId] = useState(null)
+  const [stats, setStats] = useState({ count: 0, scaling: 0, clusters: 0 })
   const [form] = Form.useForm()
+
+  const computeStats = (rows) => {
+    setStats({
+      count: rows.length,
+      scaling: rows.filter((r) => r.status === 'Scaling').length,
+      clusters: new Set(rows.map((r) => r.cluster).filter(Boolean)).size,
+    })
+  }
+
+  const openCreate = () => {
+    setEditing(null)
+    form.setFieldsValue({
+      name: '', namespace: 'default', cluster: useAppStore.getState().clusterId || '', target: 'Deployment/',
+      min: 2, max: 10, current: 2, metrics: [defaultMetric()],
+    })
+    setOpen(true)
+  }
+
+  const openEdit = (row) => {
+    setEditing(row)
+    const metrics = Array.isArray(row.metrics) && row.metrics.length
+      ? row.metrics.map((m) => ({
+          type: m.type || 'CPU占用率',
+          current: Number(m.current) || 0,
+          threshold: Number(m.threshold) || 0,
+          target: Number(m.target) || 1,
+          enabled: m.enabled !== false,
+        }))
+      : [defaultMetric()]
+    form.setFieldsValue({
+      name: row.name || '',
+      namespace: row.namespace || 'default',
+      cluster: row.cluster || useAppStore.getState().clusterId || '',
+      target: row.target || '',
+      min: Number(row.min) || 1,
+      max: Number(row.max) || 10,
+      current: Number(row.current) || 1,
+      metrics,
+    })
+    setOpen(true)
+  }
+
+  const normalizeMetrics = (metrics) =>
+    (metrics || []).map((m) => ({
+      type: m.type || 'CPU占用率',
+      current: Number(m.current) || 0,
+      threshold: Number(m.threshold) || 0,
+      target: Number(m.target) || 1,
+      enabled: m.enabled !== false,
+    }))
+
+  const evaluateHpa = async (row, { silent = false } = {}) => {
+    try {
+      const res = await runResourceAction('config', 'hpas', row, 'evaluate')
+      if (!silent) {
+        if (res.scaled) {
+          message.success(`评估完成：已从 ${res.from} 副本扩缩至 ${res.to} 副本`)
+        } else if (res.triggered) {
+          message.info(`指标超过阈值，当前保持 ${res.current} 副本`)
+        } else {
+          message.success('评估完成：所有指标未超过阈值')
+        }
+      }
+      return res
+    } catch (err) {
+      if (!silent) message.error(err.message || '评估失败')
+      return null
+    }
+  }
+
+  const handleEvaluate = async (row) => {
+    setEvaluatingId(row._id)
+    await evaluateHpa(row)
+    setEvaluatingId(null)
+  }
 
   const submit = async () => {
     let v
@@ -116,16 +215,36 @@ export function Autoscaling() {
     }
     setSubmitting(true)
     try {
-      await createResource('config', 'hpas', {
-        name: v.name, namespace: v.namespace, cluster: v.cluster, target: v.target,
-        min: v.min ?? 1, max: v.max ?? 1, current: v.current ?? 1, metric: v.metric || 'CPU 70%', status: 'Stable',
-      })
-      window.dispatchEvent(new CustomEvent('kcloudde:data-changed'))
-      message.success('HPA 已创建')
+      const metrics = normalizeMetrics(v.metrics)
+      const payload = {
+        name: v.name,
+        namespace: v.namespace,
+        cluster: v.cluster,
+        target: v.target,
+        min: Number(v.min) || 1,
+        max: Number(v.max) || 1,
+        current: Number(v.current) || 0,
+        metrics,
+        metric: summarizeMetrics(metrics),
+      }
+      if (editing) {
+        const updated = await updateResource('config', 'hpas', editing, payload)
+        const res = await evaluateHpa(updated, { silent: true })
+        if (res?.scaled) message.success(`HPA 策略已更新，已自动扩缩至 ${res.to} 副本`)
+        else if (res?.triggered) message.success(`HPA 策略已更新，保持 ${res.current} 副本`)
+        else message.success('HPA 策略已更新，当前指标未超过阈值')
+      } else {
+        const created = await createResource('config', 'hpas', { ...payload, status: 'Stable' })
+        const res = await evaluateHpa(created, { silent: true })
+        if (res?.scaled) message.success(`HPA 已创建，已按指标自动扩缩至 ${res.to} 副本`)
+        else if (res?.triggered) message.success(`HPA 已创建，保持 ${res.current} 副本`)
+        else message.success('HPA 已创建，当前指标未超过阈值')
+      }
       setOpen(false)
       form.resetFields()
+      setEditing(null)
     } catch (err) {
-      message.error(err.message || '创建失败')
+      message.error(err.message || (editing ? '更新失败' : '创建失败'))
     } finally {
       setSubmitting(false)
     }
@@ -134,47 +253,146 @@ export function Autoscaling() {
   const columns = [
     { title: 'HPA 名称', dataIndex: 'name', render: (v, r) => <div><div style={{ fontWeight: 600 }}>{v}</div><div className="muted" style={{ fontSize: 12 }}>{r.namespace} · {r.cluster}</div></div> },
     { title: '目标负载', dataIndex: 'target', render: (v) => <span className="mono">{v}</span> },
-    { title: '最小副本', dataIndex: 'min' },
-    { title: '最大副本', dataIndex: 'max' },
-    { title: '当前副本', dataIndex: 'current', render: (v) => <b>{v}</b> },
-    { title: '触发指标', dataIndex: 'metric' },
+    { title: '副本范围', key: 'range', render: (_, r) => <span>{r.min} ~ {r.max}</span> },
+    { title: '当前副本', dataIndex: 'current', render: (v) => <b style={{ fontSize: 15 }}>{v}</b> },
+    {
+      title: '指标策略',
+      dataIndex: 'metrics',
+      render: (v, r) => {
+        const metrics = Array.isArray(v) ? v : []
+        if (!metrics.length) return <span>{r.metric || '-'}</span>
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {metrics.map((m, idx) => {
+              const exceeded = Number(m.current) > Number(m.threshold)
+              return (
+                <span
+                  key={idx}
+                  className="tag-soft mono"
+                  style={{
+                    fontSize: 12,
+                    whiteSpace: 'nowrap',
+                    color: exceeded ? '#d9534f' : undefined,
+                    borderColor: exceeded ? '#f3c2c2' : undefined,
+                    background: exceeded ? '#fdf1f1' : undefined,
+                  }}
+                >
+                  {m.type} {m.current}{metricUnit(m.type)} / 阈值 {m.threshold}{metricUnit(m.type)} → {m.target} 副本
+                </span>
+              )
+            })}
+          </div>
+        )
+      },
+    },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
-    { title: '操作', key: 'op', render: (_, r) => <RowActions items={['查看 YAML', '调整副本范围', '删除']} resource={{ module: 'config', resource: 'hpas', row: r }} /> },
+    {
+      title: '最近扩缩',
+      dataIndex: 'lastScaleReason',
+      width: 230,
+      render: (v, r) => (v ? (
+        <div>
+          <div style={{ fontSize: 12 }}>{v}</div>
+          <div className="muted" style={{ fontSize: 12 }}>{r.lastScaleAt || r.evaluatedAt || '-'}</div>
+        </div>
+      ) : <span className="muted">-</span>),
+    },
+    {
+      title: '操作',
+      key: 'op',
+      fixed: 'right',
+      render: (_, r) => (
+        <div style={{ display: 'flex' }}>
+          <Button type="link" size="small" loading={evaluatingId === r._id} onClick={() => handleEvaluate(r)}>立即评估</Button>
+          <RowActions
+            items={['查看 YAML', '编辑策略', '删除']}
+            resource={{ module: 'config', resource: 'hpas', row: r }}
+            onAction={(label) => {
+              if (label === '编辑策略') {
+                openEdit(r)
+                return true
+              }
+              return false
+            }}
+          />
+        </div>
+      ),
+    },
   ]
   return (
     <>
       <PageHead
         title="弹性伸缩"
-        desc="通过 HPA 按 CPU、内存或自定义指标自动扩缩容工作负载，并可配置 VPA 与节点自动伸缩。"
-        extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => setOpen(true)}>创建 HPA</Button>}
+        desc="通过 HPA 按 CPU占用率、内存占用率、IO读取占用自动扩缩容：指标超过阈值时调整到策略指定的目标副本数。"
+        extra={<Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>创建 HPA</Button>}
       />
       <div className="grid stat-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', marginBottom: 14 }}>
-        <section className="panel mini-card"><div className="label">HPA 策略</div><div className="value">3</div><div className="foot">1 个正在扩容</div></section>
-        <section className="panel mini-card"><div className="label">节点自动伸缩</div><div className="value">已启用</div><div className="foot">prod-sh 节点池 16 ~ 32 节点</div></section>
-        <section className="panel mini-card"><div className="label">PDB 中断预算</div><div className="value">4</div><div className="foot">保障维护期间最小可用副本</div></section>
+        <section className="panel mini-card"><div className="label">HPA 策略</div><div className="value">{stats.count}</div><div className="foot">来自 HPA 配置表</div></section>
+        <section className="panel mini-card"><div className="label">正在扩容</div><div className="value">{stats.scaling}</div><div className="foot">状态为 Scaling 的策略</div></section>
+        <section className="panel mini-card"><div className="label">覆盖集群</div><div className="value">{stats.clusters}</div><div className="foot">配置了 HPA 的集群数</div></section>
       </div>
       <div className="panel table-panel">
-        <ServerTable module="config" resource="hpas" columns={columns} pagination={false} />
+        <ServerTable module="config" resource="hpas" columns={columns} pagination={false} onData={computeStats} />
       </div>
       <Modal
-        title="创建 HPA"
+        title={editing ? '编辑扩缩容策略' : '创建 HPA'}
         open={open}
-        onCancel={() => setOpen(false)}
+        onCancel={() => { setOpen(false); setEditing(null) }}
         onOk={submit}
         confirmLoading={submitting}
-        okText="创建"
+        okText={editing ? '保存' : '创建'}
         cancelText="取消"
-        destroyOnClose
+        width={720}
+        forceRender
       >
-        <Form form={form} layout="vertical" style={{ marginTop: 12 }} initialValues={{ namespace: 'default', cluster: 'prod-sh', target: 'Deployment/', min: 2, max: 10, current: 2, metric: 'CPU 70%' }}>
-          <Form.Item label="HPA 名称" name="name" rules={[{ required: true, message: '请输入名称' }]}><Input /></Form.Item>
-          <Form.Item label="命名空间" name="namespace" rules={[{ required: true, message: '请输入命名空间' }]}><Input /></Form.Item>
-          <Form.Item label="集群" name="cluster" rules={[{ required: true, message: '请输入集群' }]}><Input /></Form.Item>
-          <Form.Item label="目标负载" name="target" rules={[{ required: true, message: '请输入目标负载' }]}><Input placeholder="Deployment/app" /></Form.Item>
-          <Form.Item label="最小副本" name="min"><InputNumber style={{ width: '100%' }} min={1} /></Form.Item>
-          <Form.Item label="最大副本" name="max"><InputNumber style={{ width: '100%' }} min={1} /></Form.Item>
-          <Form.Item label="当前副本" name="current"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
-          <Form.Item label="触发指标" name="metric"><Input /></Form.Item>
+        <Form form={form} layout="vertical" style={{ marginTop: 12, maxHeight: 560, overflow: 'auto', paddingRight: 6 }}>
+          <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr', marginBottom: 0 }}>
+            <Form.Item label="HPA 名称" name="name" rules={[{ required: true, message: '请输入名称' }]}><Input /></Form.Item>
+            <Form.Item label="目标负载" name="target" rules={[{ required: true, message: '请输入目标负载' }]}><Input placeholder="Deployment/app" /></Form.Item>
+            <Form.Item label="命名空间" name="namespace" rules={[{ required: true, message: '请输入命名空间' }]}><Input /></Form.Item>
+            <Form.Item label="集群" name="cluster" rules={[{ required: true, message: '请输入集群' }]}><Input /></Form.Item>
+          </div>
+          <div className="grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
+            <Form.Item label="最小副本" name="min"><InputNumber style={{ width: '100%' }} min={1} /></Form.Item>
+            <Form.Item label="最大副本" name="max"><InputNumber style={{ width: '100%' }} min={1} /></Form.Item>
+            <Form.Item label="当前副本" name="current"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
+          </div>
+          <Form.List name="metrics">
+            {(fields, { add, remove }) => (
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <b>扩缩容指标规则</b>
+                  <Button size="small" icon={<PlusOutlined />} onClick={() => add(defaultMetric())}>添加指标</Button>
+                </div>
+                <div style={{ display: 'flex', gap: 8, fontSize: 12, color: '#5b6875', marginBottom: 4 }}>
+                  <span style={{ width: 120 }}>指标</span>
+                  <span style={{ width: 95 }}>当前值(%)</span>
+                  <span style={{ width: 95 }}>阈值(%)</span>
+                  <span style={{ width: 105 }}>目标副本</span>
+                </div>
+                {fields.map((field) => (
+                  <div key={field.key} className="hpa-metric-row" style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
+                    <Form.Item name={[field.name, 'type']} rules={[{ required: true, message: '选择指标' }]} style={{ marginBottom: 0, width: 120 }}>
+                      <Select options={METRIC_TYPES.map((t) => ({ label: t, value: t }))} />
+                    </Form.Item>
+                    <Form.Item name={[field.name, 'current']} rules={[{ required: true, message: '当前值' }]} style={{ marginBottom: 0, width: 95 }}>
+                      <InputNumber style={{ width: '100%' }} min={0} placeholder="当前值" />
+                    </Form.Item>
+                    <Form.Item name={[field.name, 'threshold']} rules={[{ required: true, message: '阈值' }]} style={{ marginBottom: 0, width: 95 }}>
+                      <InputNumber style={{ width: '100%' }} min={0} placeholder="阈值" />
+                    </Form.Item>
+                    <Form.Item name={[field.name, 'target']} rules={[{ required: true, message: '目标副本' }]} style={{ marginBottom: 0, width: 105 }}>
+                      <InputNumber style={{ width: '100%' }} min={1} placeholder="目标副本" />
+                    </Form.Item>
+                    <Button type="text" danger disabled={fields.length <= 1} onClick={() => remove(field.name)}>删除</Button>
+                  </div>
+                ))}
+                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                  统一自动扩缩容指标：CPU占用率、内存占用率、IO读取占用。指标当前值超过阈值时，自动调整到该规则指定的目标副本数；多条规则命中取最大目标，且受最小/最大副本限制。
+                </div>
+              </div>
+            )}
+          </Form.List>
         </Form>
       </Modal>
     </>

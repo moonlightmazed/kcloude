@@ -61,7 +61,13 @@ func Auth(verifier Verifier) app.HandlerFunc {
 			if msg == "" {
 				msg = "令牌无效或已过期"
 			}
-			response.Fail(c, http.StatusUnauthorized, msg)
+			status := http.StatusUnauthorized
+			if res.Code == errcode.Forbidden {
+				status = http.StatusForbidden
+			} else if res.Code >= errcode.InternalError {
+				status = http.StatusServiceUnavailable
+			}
+			response.Fail(c, status, msg)
 			c.Abort()
 			return
 		}

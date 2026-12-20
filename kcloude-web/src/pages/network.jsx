@@ -1,7 +1,8 @@
 import { Button, message, Modal } from 'antd'
 import { PlusOutlined } from '@ant-design/icons'
-import { DataTablePage, RowActions } from '../components/ui.jsx'
-import { listResource, resourceFetcher } from '../api/client'
+import { DataTablePage, RowActions, showActionOutput } from '../components/ui.jsx'
+import { request, resourceFetcher } from '../api/client'
+import { useAppStore } from '../store/useAppStore'
 
 const fetchServices = resourceFetcher('network', 'services')
 const fetchIngresses = resourceFetcher('network', 'ingresses')
@@ -31,12 +32,12 @@ export function Services() {
       createFields={[
         { name: 'name', label: '名称', required: true },
         { name: 'namespace', label: '命名空间', required: true, initialValue: 'default' },
-        { name: 'cluster', label: '集群', required: true, initialValue: 'prod-sh' },
+        { name: 'cluster', label: '集群', required: true, initialValue: useAppStore.getState().clusterId || '' },
         { name: 'type', label: '类型', type: 'select', options: ['ClusterIP', 'NodePort', 'LoadBalancer', 'Headless'], initialValue: 'ClusterIP' },
-        { name: 'clusterIP', label: 'ClusterIP', initialValue: '10.96.0.0' },
-        { name: 'ports', label: '端口', initialValue: '80/TCP' },
-        { name: 'selector', label: '选择器', initialValue: 'app=' },
-        { name: 'endpoints', label: '端点', initialValue: '0/0' },
+        { name: 'clusterIP', label: 'ClusterIP', placeholder: '如 10.96.0.10' },
+        { name: 'ports', label: '端口', placeholder: '如 80/TCP' },
+        { name: 'selector', label: '选择器', placeholder: '如 app=my-app' },
+        { name: 'endpoints', label: '端点', placeholder: '如 1/1' },
       ]}
     />
   )
@@ -45,17 +46,21 @@ export function Services() {
 export function Ingresses() {
   const showControllers = async () => {
     try {
-      const res = await listResource('network', 'ingresses', { page: 1, pageSize: 100 })
-      const classes = [...new Set(res.data.map((r) => r.class).filter(Boolean))]
+      const cluster = useAppStore.getState().clusterId || ''
+      const res = await request('/network/controllers', { params: cluster ? { cluster } : undefined })
+      const controllers = res.data || []
       Modal.info({
         title: '网关与控制器',
         okText: '关闭',
         content: (
           <div style={{ marginTop: 8 }}>
-            {classes.map((c) => (
-              <div key={c} className="status-row">
-                <span className="dot green" /><span className="name">{c}</span>
-                <span className="muted">IngressClass · 控制器运行正常</span>
+            {controllers.length === 0 && <span className="muted">暂无 IngressClass 数据</span>}
+            {controllers.map((ctrl) => (
+              <div key={ctrl.name} className="status-row">
+                <span className="dot green" /><span className="name">{ctrl.name}</span>
+                <span className="muted">
+                  {ctrl.ingresses} 个 Ingress · 集群 {(ctrl.clusters || []).join('、') || '-'} · 入口 {(ctrl.addresses || []).join('、') || '-'}
+                </span>
               </div>
             ))}
           </div>
@@ -73,7 +78,7 @@ export function Ingresses() {
     { title: '后端', dataIndex: 'backend', render: (v) => <span className="mono">{v}</span> },
     { title: '入口地址', dataIndex: 'addresses', render: (v) => <span className="mono">{v}</span> },
     { title: '创建时长', dataIndex: 'age' },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => Modal.info({ title: 'TLS 证书 · ' + r.name, okText: '关闭', content: `域名：${r.hosts}；证书状态：${r.tls}；入口地址：${r.addresses}` })}>TLS 证书</Button><RowActions items={['查看 YAML', '编辑路由', '删除']} resource={{ module: 'network', resource: 'ingresses', row: r }} /></div> },
+    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => showActionOutput('network', 'ingresses', r, 'tls', 'TLS 证书')}>TLS 证书</Button><RowActions items={['查看 YAML', '编辑路由', '删除']} resource={{ module: 'network', resource: 'ingresses', row: r }} /></div> },
   ]
   return (
     <DataTablePage
@@ -90,9 +95,9 @@ export function Ingresses() {
       createFields={[
         { name: 'name', label: '名称', required: true },
         { name: 'namespace', label: '命名空间', required: true, initialValue: 'default' },
-        { name: 'cluster', label: '集群', required: true, initialValue: 'prod-sh' },
+        { name: 'cluster', label: '集群', required: true, initialValue: useAppStore.getState().clusterId || '' },
         { name: 'hosts', label: '域名', required: true, placeholder: 'app.example.com' },
-        { name: 'class', label: 'IngressClass', initialValue: 'nginx' },
+        { name: 'class', label: 'IngressClass', placeholder: '输入 IngressClass' },
         { name: 'tls', label: 'TLS', initialValue: '未启用' },
         { name: 'backend', label: '后端', placeholder: 'service:80' },
         { name: 'addresses', label: '入口地址', initialValue: '-' },
@@ -125,7 +130,7 @@ export function NetworkPolicies() {
       createFields={[
         { name: 'name', label: '名称', required: true },
         { name: 'namespace', label: '命名空间', required: true, initialValue: 'default' },
-        { name: 'cluster', label: '集群', required: true, initialValue: 'prod-sh' },
+        { name: 'cluster', label: '集群', required: true, initialValue: useAppStore.getState().clusterId || '' },
         { name: 'podSelector', label: 'Pod 选择器', initialValue: '全部 Pod' },
         { name: 'policyTypes', label: '策略类型', type: 'select', options: ['Ingress', 'Egress', 'Ingress, Egress'], initialValue: 'Ingress' },
         { name: 'rules', label: '规则数', initialValue: '0 条规则' },

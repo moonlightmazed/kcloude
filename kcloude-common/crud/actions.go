@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -21,14 +22,15 @@ type ActionFunc func(ctx context.Context, a *ActionContext) (map[string]any, err
 
 // ActionContext 提供动作执行时的当前记录、请求参数与同模块数据库访问。
 type ActionContext struct {
-	DB        *sql.DB
-	Module    string
-	Resource  string
-	Table     string
-	NameField string
-	ID        uint64
-	Body      map[string]any
-	Current   map[string]any
+	DB         *sql.DB
+	Module     string
+	Resource   string
+	Table      string
+	NameField  string
+	ID         uint64
+	Body       map[string]any
+	Current    map[string]any
+	Invalidate func(ctx context.Context, table string)
 }
 
 // Save 把修改后的 Current 写回当前记录并返回它。
@@ -52,15 +54,36 @@ func (a *ActionContext) Save(ctx context.Context) (map[string]any, error) {
 	return a.Current, nil
 }
 
-// Delete 删除当前记录。
+// Delete 删除当前记录；系统命名空间组件禁止删除。
 func (a *ActionContext) Delete(ctx context.Context) error {
+	if isSystemNamespace(a.Current["namespace"]) {
+		return fmt.Errorf("系统组件不允许删除")
+	}
 	_, err := a.DB.ExecContext(ctx, fmt.Sprintf("DELETE FROM `%s` WHERE id = ?", a.Table), a.ID)
 	return err
 }
 
+func isSystemNamespace(v any) bool {
+	if v == nil {
+		return false
+	}
+	ns := strings.TrimSpace(fmt.Sprint(v))
+	if ns == "" || ns == "<nil>" {
+		return false
+	}
+	return ns == "local-path-storage" || strings.HasPrefix(ns, "kube-")
+}
+
+func isProtectedRow(raw []byte) bool {
+	data := map[string]any{}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return false
+	}
+	return isSystemNamespace(data["namespace"])
+}
+
 // Insert 向同模块的其他表插入一条记录（name, data），返回新记录 id。
 func (a *ActionContext) Insert(ctx context.Context, table, nameField string, body map[string]any) (uint64, error) {
-	nameField = nameField
 	if nameField == "" {
 		nameField = "name"
 	}
@@ -121,6 +144,22 @@ func decodeOptionalBody(c *app.RequestContext) (map[string]any, error) {
 	return body, nil
 }
 
+// readOnlyActions 是不修改资源状态的只读动作，系统命名空间组件允许调用。
+var readOnlyActions = map[string]bool{
+	"yaml":         true,
+	"logs":         true,
+	"events":       true,
+	"terminal":     true,
+	"diff":         true,
+	"values":       true,
+	"history":      true,
+	"test":         true,
+	"report":       true,
+	"related-logs": true,
+	"tls":          true,
+	"selfcheck":    true,
+}
+
 // Action 执行资源动作：POST /api/<module>/<resource>/:id/:action。
 func (rg *Registry) Action(ctx context.Context, c *app.RequestContext) {
 	r := rg.resourceOf(c)
@@ -135,6 +174,9 @@ func (rg *Registry) Action(ctx context.Context, c *app.RequestContext) {
 	}
 	action := string(c.Param("action"))
 	fn := r.Actions[action]
+	if fn == nil && action == "yaml" {
+		fn = yamlAction(rg.module, r.Name, r.Hidden)
+	}
 	if fn == nil {
 		response.Fail(c, http.StatusNotFound, "不支持的操作: "+action)
 		return
@@ -159,19 +201,39 @@ func (rg *Registry) Action(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusInternalServerError, "数据格式错误")
 		return
 	}
+	if r.ClusterScoped {
+		field := clusterField(r)
+		clusterValue := valueString(current[field])
+		if field == "name" {
+			clusterValue = valueString(current["name"])
+		}
+		if err := requireClusterAccess(c, r, map[string]string{field: clusterValue}, current, false); err != nil {
+			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+	if isSystemNamespace(current["namespace"]) && !readOnlyActions[action] {
+		response.Fail(c, http.StatusForbidden, "系统组件只允许只读访问")
+		return
+	}
 	actx := &ActionContext{
-		DB:        rg.db,
-		Module:    rg.module,
-		Resource:  r.Name,
-		Table:     r.table(),
-		NameField: r.NameField,
-		ID:        id,
-		Body:      body,
-		Current:   current,
+		DB:         rg.db,
+		Module:     rg.module,
+		Resource:   r.Name,
+		Table:      r.table(),
+		NameField:  r.NameField,
+		ID:         id,
+		Body:       body,
+		Current:    current,
+		Invalidate: rg.invalidate,
 	}
 	out, err := fn(ctx, actx)
 	if err != nil {
-		response.Fail(c, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "不可用") || strings.Contains(err.Error(), "暂不可用") {
+			status = http.StatusServiceUnavailable
+		}
+		response.Fail(c, status, err.Error())
 		return
 	}
 	rg.invalidate(ctx, r.table())

@@ -1,78 +1,126 @@
-// 从 kcloude-web/src/mock/data.js 生成 MySQL 建表脚本与初始化数据脚本。
-// 用法（在仓库根目录执行）：node backend/deploy/scripts/gen-seed.mjs
+// 生成 MySQL 建表脚本与最小初始化数据脚本（仅管理员、系统角色和基础配置）。
+// 用法：node backend/deploy/scripts/gen-seed.mjs
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const repoRoot = path.resolve(here, '../../..')
-const mock = await import(pathToFileURL(path.join(repoRoot, 'kcloude-web/src/mock/data.js')).href)
 const initDir = path.resolve(here, '../mysql/init')
 fs.mkdirSync(initDir, { recursive: true })
 
-// [表名, mock 导出名（或内联数组）, name 列取值字段]
-const extraSettings = [
-  { key: 'platformName', value: 'KubeMan', category: 'basic' },
-  { key: 'defaultCluster', value: 'prod-sh', category: 'basic' },
-  { key: 'sessionTimeout', value: '8 小时', category: 'basic' },
-  { key: 'auditRetention', value: '365 天', category: 'basic' },
-  { key: 'autoRefresh', value: true, category: 'basic' },
-  { key: 'passwordPolicy', value: '强', category: 'auth' },
-  { key: 'mfa', value: true, category: 'auth' },
-  { key: 'oidc', value: true, category: 'auth' },
-]
-
-// [表名, mock 导出名, name 字段]
 const TABLES = [
-  ['cluster_clusters', 'clusters', 'name'],
-  ['cluster_nodes', 'nodes', 'name'],
-  ['cluster_ops', 'clusterOps', 'id'],
-  ['workload_deployments', 'deployments', 'name'],
-  ['workload_pods', 'pods', 'name'],
-  ['workload_statefulsets', 'statefulsets', 'name'],
-  ['workload_daemonsets', 'daemonsets', 'name'],
-  ['workload_jobs', 'jobs', 'name'],
-  ['workload_cronjobs', 'cronjobs', 'name'],
-  ['workload_helm_apps', 'helmApps', 'name'],
-  ['network_services', 'services', 'name'],
-  ['network_ingresses', 'ingresses', 'name'],
-  ['network_policies', 'networkPolicies', 'name'],
-  ['storage_volumes', 'persistentVolumes', 'name'],
-  ['storage_classes', 'storageClasses', 'name'],
-  ['storage_snapshots', 'snapshots', 'name'],
-  ['config_configmaps', 'configMaps', 'name'],
-  ['config_secrets', 'secrets', 'name'],
-  ['config_hpas', 'hpas', 'name'],
-  ['security_users', 'users', 'username'],
-  ['security_roles', 'roleBindings', 'role'],
-  ['security_tenants', 'tenants', 'name'],
-  ['security_audit_logs', 'auditLogs', 'id'],
-  ['security_checks', 'securityChecks', 'item'],
-  ['observability_alert_rules', 'alertRules', 'name'],
-  ['observability_alert_events', 'alertEvents', 'id'],
-  ['observability_logs', 'logSamples', 'pod'],
-  ['ops_backups', 'backups', 'name'],
-  ['ops_inspections', 'inspectTasks', 'name'],
-  ['delivery_gitops_apps', 'gitopsApps', 'name'],
-  ['delivery_releases', 'releases', 'app'],
-  ['operation_cost_rows', 'costRows', 'tenant'],
-  ['operation_invoices', 'invoices', 'id'],
-  ['operation_tickets', 'tickets', 'id'],
-  ['system_settings', null, 'key'],
+  'cluster_clusters',
+  'cluster_nodes',
+  'cluster_ops',
+  'workload_deployments',
+  'workload_pods',
+  'workload_statefulsets',
+  'workload_daemonsets',
+  'workload_jobs',
+  'workload_cronjobs',
+  'workload_helm_apps',
+  'network_services',
+  'network_ingresses',
+  'network_policies',
+  'storage_volumes',
+  'storage_classes',
+  'storage_snapshots',
+  'config_configmaps',
+  'config_secrets',
+  'config_hpas',
+  'security_users',
+  'security_roles',
+  'security_tenants',
+  'security_audit_logs',
+  'security_checks',
+  'observability_alert_rules',
+  'observability_alert_events',
+  'observability_logs',
+  'ops_backups',
+  'ops_inspections',
+  'delivery_gitops_apps',
+  'delivery_releases',
+  'operation_cost_rows',
+  'operation_invoices',
+  'operation_tickets',
+  'system_settings',
+  'system_token_secrets',
 ]
 
-// 默认管理员 admin / admin123 的 bcrypt 哈希。可用 scripts/hash-password 重新生成。
-const ADMIN_PASSWORD_HASH = process.env.ADMIN_PASSWORD_HASH || '$2a$10$XRFU8AuPAkuV4W50YpIA/eg00rX.GvEBsg5qEGRRyJm7CZwrXUT62'
+const IDENTITY_FIELDS = {
+  cluster_clusters: ['name'],
+  cluster_nodes: ['cluster', 'name'],
+  cluster_ops: ['target', 'id'],
+  workload_deployments: ['cluster', 'namespace', 'name'],
+  workload_pods: ['cluster', 'namespace', 'name'],
+  workload_statefulsets: ['cluster', 'namespace', 'name'],
+  workload_daemonsets: ['cluster', 'namespace', 'name'],
+  workload_jobs: ['cluster', 'namespace', 'name'],
+  workload_cronjobs: ['cluster', 'namespace', 'name'],
+  workload_helm_apps: ['cluster', 'namespace', 'name'],
+  network_services: ['cluster', 'namespace', 'name'],
+  network_ingresses: ['cluster', 'namespace', 'name'],
+  network_policies: ['cluster', 'namespace', 'name'],
+  storage_volumes: ['cluster', 'namespace', 'name'],
+  storage_classes: ['cluster', 'name'],
+  storage_snapshots: ['cluster', 'namespace', 'name'],
+  config_configmaps: ['cluster', 'namespace', 'name'],
+  config_secrets: ['cluster', 'namespace', 'name'],
+  config_hpas: ['cluster', 'namespace', 'name'],
+  security_users: ['username'],
+  security_roles: ['role'],
+  security_tenants: ['code'],
+  security_audit_logs: ['id'],
+  security_checks: ['target', 'item'],
+  observability_alert_rules: ['cluster', 'name'],
+  observability_alert_events: ['id'],
+  observability_logs: ['id'],
+  ops_backups: ['cluster', 'namespace', 'name'],
+  ops_inspections: ['cluster', 'name'],
+  delivery_gitops_apps: ['cluster', 'namespace', 'name'],
+  delivery_releases: ['cluster', 'namespace', 'app', 'revision'],
+  operation_cost_rows: ['tenant', 'cluster'],
+  operation_invoices: ['id'],
+  operation_tickets: ['id'],
+  system_settings: ['key'],
+  system_token_secrets: ['name'],
+}
+
+const SEED_ROWS = [
+  ['security_roles', 'role', {
+    role: 'platform-admin',
+    desc: '平台管理员，拥有全部资源和操作权限',
+    users: 1,
+    permissions: '全部资源 / 全部操作',
+    builtin: true,
+  }],
+  ['system_settings', 'key', { key: 'platformName', value: 'KubeMan', category: 'basic' }],
+  ['system_settings', 'key', { key: 'defaultCluster', value: '', category: 'basic' }],
+  ['system_settings', 'key', { key: 'sessionTimeout', value: '8 小时', category: 'basic' }],
+  ['system_settings', 'key', { key: 'auditRetention', value: '365 天', category: 'basic' }],
+  ['system_settings', 'key', { key: 'autoRefresh', value: true, category: 'basic' }],
+  ['system_settings', 'key', { key: 'passwordPolicy', value: '强', category: 'auth' }],
+  ['system_settings', 'key', { key: 'mfa', value: true, category: 'auth' }],
+  ['system_settings', 'key', { key: 'oidc', value: true, category: 'auth' }],
+  ['system_settings', 'key', { key: 'notifyChannels', value: [], category: 'notify' }],
+  ['system_settings', 'key', { key: 'apiTokens', value: [], category: 'api' }],
+]
 
 function ddl(table) {
+  const fields = IDENTITY_FIELDS[table] || []
+  const identityExpr = fields.length
+    ? `CONCAT_WS('/', ${fields.map((field) => field === 'name' || field === 'id' ? 'name' : `COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.${field}')), '')`).join(', ')})`
+    : ''
+  const identityColumn = identityExpr ? `,\n  identity_key VARCHAR(768) GENERATED ALWAYS AS (${identityExpr}) STORED` : ''
+  const identityKey = identityExpr ? `,\n  UNIQUE KEY uniq_identity (identity_key)` : ''
   return `CREATE TABLE IF NOT EXISTS \`${table}\` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   name VARCHAR(255) NOT NULL DEFAULT '',
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP${identityColumn},
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name)${identityKey}
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`
 }
 
@@ -89,33 +137,20 @@ const schema = [
   'CREATE DATABASE IF NOT EXISTS `kcloudde` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
   'USE `kcloudde`;',
   '',
-  ...TABLES.map(([table]) => ddl(table)),
+  ...TABLES.map(ddl),
   '',
 ].join('\n')
 
 const seed = [
-  '-- 由 backend/deploy/scripts/gen-seed.mjs 自动生成，数据来源：kcloude-web/src/mock/data.js',
+  '-- 仅初始化系统管理员和基础配置，业务数据由真实集群 kubeconfig 导入。',
   'USE `kcloudde`;',
   'SET NAMES utf8mb4;',
   '',
 ]
-
-let rowCount = 0
-for (const [table, exportName, nameField] of TABLES) {
-  let rows = exportName ? [...(mock[exportName] || [])] : [...extraSettings]
-  if (exportName && !mock[exportName]) throw new Error(`mock 数据缺少导出: ${exportName}`)
-  if (table === 'security_users') {
-    rows = rows.map((r) => (r.username === 'admin' ? { ...r, passwordHash: ADMIN_PASSWORD_HASH } : r))
-  }
-  seed.push(`-- ${table} (${rows.length})`)
-  for (const row of rows) {
-    const name = row[nameField] ?? row.name ?? row.username ?? row.id ?? row.role ?? row.item ?? row.app ?? row.tenant ?? ''
-    seed.push(`INSERT INTO \`${table}\` (name, data) VALUES (${sqlString(name)}, ${hex(row)});`)
-    rowCount++
-  }
-  seed.push('')
+for (const [table, nameField, row] of SEED_ROWS) {
+  seed.push(`INSERT INTO \`${table}\` (name, data) VALUES (${sqlString(row[nameField] ?? row.name ?? row.id ?? '')}, ${hex(row)});`)
 }
 
 fs.writeFileSync(path.join(initDir, '01_schema.sql'), schema)
-fs.writeFileSync(path.join(initDir, '02_seed.sql'), seed.join('\n'))
-console.log(`generated ${TABLES.length} tables, ${rowCount} seed rows -> ${initDir}`)
+fs.writeFileSync(path.join(initDir, '02_seed.sql'), seed.join('\n') + '\n')
+console.log(`generated ${TABLES.length} tables, ${SEED_ROWS.length} seed rows -> ${initDir}`)

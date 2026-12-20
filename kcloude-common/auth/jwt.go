@@ -15,6 +15,8 @@ type Claims struct {
 	Clusters string   `json:"clusters"`
 	MFA      bool     `json:"mfa"`
 	Status   string   `json:"status"`
+	// TokenVersion 用于在禁用、重置密码等场景撤销旧令牌。
+	TokenVersion int `json:"tv,omitempty"`
 	jwt.RegisteredClaims
 }
 

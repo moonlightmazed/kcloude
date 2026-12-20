@@ -75,6 +75,7 @@ func main() {
       "time":  { "type": "keyword" },
       "level": { "type": "keyword" },
       "pod":   { "type": "keyword" },
+      "cluster": { "type": "keyword" },
       "msg":   { "type": "text" }
     }
   }

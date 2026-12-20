@@ -6,7 +6,7 @@ build:
 tidy:
 	go mod tidy
 
-# 用前端 mock 数据重新生成建表与初始化 SQL
+# 重新生成建表与最小初始化 SQL（仅管理员和基础配置）
 seed:
 	node deploy/scripts/gen-seed.mjs
 

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Input, InputNumber, Table, Button, Tag, Progress, Dropdown, Modal, message, Select, Form } from 'antd'
+import { Input, InputNumber, Table, Button, Tag, Progress, Dropdown, Modal, message, Select, Form, Switch } from 'antd'
 import { SearchOutlined, PlusOutlined, ReloadOutlined, MoreOutlined } from '@ant-design/icons'
-import { createResource, downloadCsv, listResource, removeResource, runResourceAction, updateResource } from '../api/client'
+import { createResource, downloadCsv, fetchAll, listResource, removeResource, runResourceAction, updateResource } from '../api/client'
+import { useAppStore } from '../store/useAppStore'
 
 export function PageHead({ title, desc, extra }) {
   return (
@@ -13,6 +14,68 @@ export function PageHead({ title, desc, extra }) {
       {extra && <div className="toolbar" style={{ marginBottom: 0 }}>{extra}</div>}
     </div>
   )
+}
+
+const SYSTEM_NAMESPACES = ['kube-system', 'kube-public', 'kube-node-lease', 'local-path-storage']
+
+export function isSystemNamespace(namespace) {
+  const ns = String(namespace || '').trim()
+  return SYSTEM_NAMESPACES.includes(ns) || ns.startsWith('kube-')
+}
+
+export function SystemNamespaceTag({ namespace }) {
+  if (!isSystemNamespace(namespace)) return null
+  return (
+    <span
+      className="tag-soft"
+      style={{ marginLeft: 6, background: '#eef4fb', borderColor: '#d6e4f5', color: '#2b6cb0', fontSize: 11.5 }}
+    >
+      系统组件
+    </span>
+  )
+}
+
+export function SystemReadOnlyAction() {
+  return (
+    <Button
+      type="text"
+      size="small"
+      icon={<MoreOutlined />}
+      disabled
+      aria-label="系统组件只读"
+      style={{ cursor: 'not-allowed' }}
+    />
+  )
+}
+
+export function SystemFilterSwitch({ checked, onChange }) {
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, color: '#5b6875', whiteSpace: 'nowrap' }}>
+      <Switch size="small" checked={checked} onChange={onChange} />
+      显示系统组件
+    </span>
+  )
+}
+
+const SHOW_SYSTEM_KEY = 'kcloudde_show_system'
+
+export function useShowSystem() {
+  const [showSystem, setShowSystemState] = useState(() => {
+    try {
+      return localStorage.getItem(SHOW_SYSTEM_KEY) !== '0'
+    } catch {
+      return true
+    }
+  })
+  const setShowSystem = (value) => {
+    setShowSystemState(value)
+    try {
+      localStorage.setItem(SHOW_SYSTEM_KEY, value ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }
+  return [showSystem, setShowSystem]
 }
 
 export function Panel({ title, icon, extra, children, className = '', style, bodyStyle }) {
@@ -126,7 +189,7 @@ const defaultRowKey = (r) => r._id ?? r.id ?? r.name ?? r.username ?? r.role
  * 服务端表格：用于面板 / 标签页里的简单列表，进入时拉取一次第一页数据。
  * 监听到 kcloudde:data-changed 事件后自动刷新。
  */
-export function ServerTable({ module, resource, columns, rowKey = defaultRowKey, pageSize = 8, pagination, ...rest }) {
+export function ServerTable({ module, resource, columns, rowKey = defaultRowKey, pageSize = 10, pagination, onData, filterRow, ...rest }) {
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(false)
 
@@ -134,9 +197,12 @@ export function ServerTable({ module, resource, columns, rowKey = defaultRowKey,
     let alive = true
     const load = () => {
       setLoading(true)
-      listResource(module, resource, { page: 1, pageSize: 100 })
-        .then((r) => {
-          if (alive) setRows(r.data)
+      fetchAll(module, resource)
+        .then((rows) => {
+          if (alive) {
+            setRows(rows)
+            onData?.(rows)
+          }
         })
         .catch((e) => {
           if (alive) message.error(e.message || '数据加载失败')
@@ -157,7 +223,7 @@ export function ServerTable({ module, resource, columns, rowKey = defaultRowKey,
     <Table
       rowKey={rowKey}
       columns={columns}
-      dataSource={rows}
+      dataSource={typeof filterRow === 'function' ? rows.filter(filterRow) : rows}
       loading={loading}
       size="middle"
       pagination={pagination === undefined ? { pageSize, hideOnSinglePage: true } : pagination}
@@ -193,8 +259,8 @@ export function DataTablePage({
   onCreate,
   filters,
   fetchData,
-  defaultPageSize = 8,
-  pageSizeOptions = [8, 16, 32],
+  defaultPageSize = 10,
+  pageSizeOptions = [10, 20, 50, 100],
   loading: loadingProp,
   module,
   resource,
@@ -241,8 +307,8 @@ export function DataTablePage({
     if (!serverMode || !module || !resource) return undefined
     let alive = true
     const load = () => {
-      listResource(module, resource, { page: 1, pageSize: 100 })
-        .then((r) => { if (alive) setOptionRows(r.data) })
+      fetchAll(module, resource)
+        .then((rows) => { if (alive) setOptionRows(rows) })
         .catch(() => {})
     }
     load()
@@ -360,6 +426,7 @@ export function DataTablePage({
         showSizeChanger: true,
         pageSizeOptions,
         showTotal: (t) => `共 ${t} 条`,
+        hideOnSinglePage: true,
       }
     : {
         current: page,
@@ -485,14 +552,28 @@ export async function doAction(module, resource, row, action, body, okText = '�
   }
 }
 
-function recordToYaml(row) {
-  if (!row) return ''
-  const lines = ['apiVersion: v1', 'kind: Resource', 'metadata:']
-  Object.entries(row).forEach(([k, v]) => {
-    if (k === '_id') return
-    lines.push(`  ${k}: ${v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')}`)
-  })
-  return lines.join('\n')
+/** 调用后端只读动作，并用返回的内容展示结果（日志、差异、Values 等）。 */
+export async function showActionOutput(module, resource, row, action, title) {
+  try {
+    const res = await runResourceAction(module, resource, row, action)
+    const raw = res?.lines ?? res?.output ?? res?.values ?? JSON.stringify(res, null, 2)
+    const text = Array.isArray(raw) ? raw.join('\n') : String(raw)
+    const subject = res?.name || res?.app || res?.id || row?.name || row?.app || ''
+    Modal.info({
+      title: subject ? `${title} · ${subject}` : title,
+      width: 760,
+      okText: '关闭',
+      content: (
+        <pre className="mono" style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 12, maxHeight: 440, overflow: 'auto' }}>
+          {text}
+        </pre>
+      ),
+    })
+    return res
+  } catch (err) {
+    message.error(err.message || `${title}获取失败`)
+    return null
+  }
 }
 
 function DetailContent({ row }) {
@@ -595,19 +676,20 @@ export function EditRecordModal({ open, title, module, resource, row, onClose, f
  * 行操作菜单。
  * 传 `resource={{ module, resource, row }}` 后：
  *  - 「删除」调用后端删除接口
- *  - 「查看 YAML」按记录生成 YAML 预览
+ *  - 「查看 YAML」调用后端资源动作生成 YAML 预览
  *  - 「编辑*」「调整配额」等打开编辑弹窗并保存到后端
  *  - 「查看详情」等展示记录真实数据
  *  - 其他标签可通过 actionMap 或 onAction 接管
  */
 export function RowActions({ items = ['查看 YAML', '编辑', '删除'], resource, onAction, actionMap = {} }) {
   const row = resource?.row
+  const systemLocked = Boolean(row && isSystemNamespace(row.namespace))
   const [editLabel, setEditLabel] = useState('')
-  const editLabels = ['调整配额', '调整副本范围', '查看 Values', '分配角色', '分配处理人']
-  const detailLabels = ['查看详情', '查看事件', '查看配额', '查看明细', '查看备份记录', '查看发布详情', '查看差异对比', '查看表达式测试', '查看日志', '查看关联日志']
+  const editLabels = ['调整配额', '调整副本范围', '分配角色', '分配处理人']
+  const detailLabels = ['查看详情', '查看事件', '查看配额', '查看明细', '查看备份记录', '查看发布详情', '查看差异对比', '查看表达式测试']
 
   const doClick = async (label) => {
-    if (onAction && onAction(label, row)) return
+    if (onAction && await onAction(label, row)) return
     const action = actionMap[label]
     if (action && resource?.module && resource?.resource) {
       Modal.confirm({
@@ -651,12 +733,8 @@ export function RowActions({ items = ['查看 YAML', '编辑', '删除'], resour
           }
         },
       })
-    } else if (label === '查看 YAML') {
-      Modal.info({
-        title: 'YAML 预览',
-        width: 560,
-        content: <pre className="mono" style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{recordToYaml(row)}</pre>,
-      })
+    } else if (label === '查看 YAML' && resource?.module && resource?.resource) {
+      await showActionOutput(resource.module, resource.resource, row, 'yaml', 'YAML 预览')
     } else if (resource?.module && (label.startsWith('编辑') || editLabels.includes(label))) {
       setEditLabel(label)
     } else if (label === '下载账单' && row) {
@@ -674,10 +752,10 @@ export function RowActions({ items = ['查看 YAML', '编辑', '删除'], resour
             await createResource('storage', 'snapshots', {
               name: `snap-${row.name}-${Date.now()}`,
               namespace: row.namespace || 'default',
-              cluster: row.cluster || 'prod-sh',
+              cluster: row.cluster || useAppStore.getState().clusterId || '',
               source: row.claim || row.name,
               size: row.capacity || '0 Gi',
-              status: 'Ready',
+              status: 'Pending',
               created: now,
               expires: '-',
             })
@@ -702,6 +780,8 @@ export function RowActions({ items = ['查看 YAML', '编辑', '删除'], resour
       })
     }
   }
+  if (systemLocked) return <SystemReadOnlyAction />
+
   return (
     <>
       <Dropdown

@@ -10,10 +10,10 @@ export default function Login() {
   const setAuth = useAppStore((s) => s.setAuth)
   const [loading, setLoading] = useState(false)
 
-  const onFinish = async ({ username, password }) => {
+  const onFinish = async ({ username, password, otp }) => {
     setLoading(true)
     try {
-      const data = await login(username, password)
+      const data = await login(username, password, otp)
       setAuth(data.token, data.user)
       message.success('登录成功')
       navigate('/overview', { replace: true })
@@ -51,13 +51,18 @@ export default function Login() {
           <Form.Item label="密码" name="password" rules={[{ required: true, message: '请输入密码' }]}>
             <Input.Password prefix={<LockOutlined />} placeholder="请输入密码" size="large" autoComplete="current-password" />
           </Form.Item>
+          <Form.Item label="动态验证码（已开启 MFA 时填写）" name="otp">
+            <Input placeholder="6 位动态验证码，未开启 MFA 可留空" size="large" maxLength={6} autoComplete="one-time-code" />
+          </Form.Item>
           <Button type="primary" htmlType="submit" size="large" block loading={loading}>
             登录
           </Button>
         </Form>
-        <div className="muted" style={{ fontSize: 12, marginTop: 14, textAlign: 'center' }}>
-          演示账号：admin / admin123
-        </div>
+        {import.meta.env.DEV && (
+          <div className="muted" style={{ fontSize: 12, marginTop: 14, textAlign: 'center' }}>
+            首次启动请从安全服务日志获取 admin 一次性随机密码
+          </div>
+        )}
       </div>
     </div>
   )

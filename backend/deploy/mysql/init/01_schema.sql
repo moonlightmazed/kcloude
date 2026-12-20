@@ -8,8 +8,10 @@ CREATE TABLE IF NOT EXISTS `cluster_clusters` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `cluster_nodes` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -17,8 +19,10 @@ CREATE TABLE IF NOT EXISTS `cluster_nodes` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `cluster_ops` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -26,8 +30,10 @@ CREATE TABLE IF NOT EXISTS `cluster_ops` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.target')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `workload_deployments` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -35,8 +41,10 @@ CREATE TABLE IF NOT EXISTS `workload_deployments` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `workload_pods` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -44,8 +52,10 @@ CREATE TABLE IF NOT EXISTS `workload_pods` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `workload_statefulsets` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -53,8 +63,10 @@ CREATE TABLE IF NOT EXISTS `workload_statefulsets` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `workload_daemonsets` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -62,8 +74,10 @@ CREATE TABLE IF NOT EXISTS `workload_daemonsets` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `workload_jobs` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -71,8 +85,10 @@ CREATE TABLE IF NOT EXISTS `workload_jobs` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `workload_cronjobs` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -80,8 +96,10 @@ CREATE TABLE IF NOT EXISTS `workload_cronjobs` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `workload_helm_apps` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -89,8 +107,10 @@ CREATE TABLE IF NOT EXISTS `workload_helm_apps` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `network_services` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -98,8 +118,10 @@ CREATE TABLE IF NOT EXISTS `network_services` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `network_ingresses` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -107,8 +129,10 @@ CREATE TABLE IF NOT EXISTS `network_ingresses` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `network_policies` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -116,8 +140,10 @@ CREATE TABLE IF NOT EXISTS `network_policies` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `storage_volumes` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -125,8 +151,10 @@ CREATE TABLE IF NOT EXISTS `storage_volumes` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `storage_classes` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -134,8 +162,10 @@ CREATE TABLE IF NOT EXISTS `storage_classes` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `storage_snapshots` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -143,8 +173,10 @@ CREATE TABLE IF NOT EXISTS `storage_snapshots` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `config_configmaps` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -152,8 +184,10 @@ CREATE TABLE IF NOT EXISTS `config_configmaps` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `config_secrets` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -161,8 +195,10 @@ CREATE TABLE IF NOT EXISTS `config_secrets` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `config_hpas` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -170,8 +206,10 @@ CREATE TABLE IF NOT EXISTS `config_hpas` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `security_users` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -179,8 +217,10 @@ CREATE TABLE IF NOT EXISTS `security_users` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.username')), ''))) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `security_roles` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -188,8 +228,10 @@ CREATE TABLE IF NOT EXISTS `security_roles` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.role')), ''))) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `security_tenants` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -197,8 +239,10 @@ CREATE TABLE IF NOT EXISTS `security_tenants` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.code')), ''))) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `security_audit_logs` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -206,8 +250,10 @@ CREATE TABLE IF NOT EXISTS `security_audit_logs` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `security_checks` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -215,8 +261,10 @@ CREATE TABLE IF NOT EXISTS `security_checks` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.target')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.item')), ''))) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `observability_alert_rules` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -224,8 +272,10 @@ CREATE TABLE IF NOT EXISTS `observability_alert_rules` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `observability_alert_events` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -233,8 +283,10 @@ CREATE TABLE IF NOT EXISTS `observability_alert_events` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `observability_logs` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -242,8 +294,10 @@ CREATE TABLE IF NOT EXISTS `observability_logs` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `ops_backups` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -251,8 +305,10 @@ CREATE TABLE IF NOT EXISTS `ops_backups` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `ops_inspections` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -260,8 +316,10 @@ CREATE TABLE IF NOT EXISTS `ops_inspections` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `delivery_gitops_apps` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -269,8 +327,10 @@ CREATE TABLE IF NOT EXISTS `delivery_gitops_apps` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `delivery_releases` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -278,8 +338,10 @@ CREATE TABLE IF NOT EXISTS `delivery_releases` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.app')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.revision')), ''))) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `operation_cost_rows` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -287,8 +349,10 @@ CREATE TABLE IF NOT EXISTS `operation_cost_rows` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.tenant')), ''), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')), ''))) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `operation_invoices` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -296,8 +360,10 @@ CREATE TABLE IF NOT EXISTS `operation_invoices` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `operation_tickets` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -305,8 +371,10 @@ CREATE TABLE IF NOT EXISTS `operation_tickets` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `system_settings` (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -314,6 +382,19 @@ CREATE TABLE IF NOT EXISTS `system_settings` (
   data JSON NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.key')), ''))) STORED,
   PRIMARY KEY (id),
-  KEY idx_name (name)
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE IF NOT EXISTS `system_token_secrets` (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(255) NOT NULL DEFAULT '',
+  data JSON NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,
+  PRIMARY KEY (id),
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

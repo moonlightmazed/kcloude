@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Button, message, Modal, Input } from 'antd'
 import { HddOutlined, DatabaseOutlined, CameraOutlined } from '@ant-design/icons'
 import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable, doAction } from '../components/ui.jsx'
-import { createResource, fetchAll, resourceFetcher } from '../api/client'
+import { createResource, resourceFetcher } from '../api/client'
+import { useAppStore } from '../store/useAppStore'
 
 const fetchVolumes = resourceFetcher('storage', 'volumes')
 const fetchClasses = resourceFetcher('storage', 'classes')
@@ -48,11 +49,11 @@ export function PersistentVolumes() {
       createFields={[
         { name: 'name', label: 'PVC 名称', required: true },
         { name: 'namespace', label: '命名空间', required: true, initialValue: 'default' },
-        { name: 'cluster', label: '集群', required: true, initialValue: 'prod-sh' },
+        { name: 'cluster', label: '集群', required: true, initialValue: useAppStore.getState().clusterId || '' },
         { name: 'status', label: '状态', type: 'select', options: ['Pending', 'Bound'], initialValue: 'Pending' },
         { name: 'capacity', label: '容量', initialValue: '10 Gi' },
         { name: 'accessMode', label: '访问模式', type: 'select', options: ['ReadWriteOnce', 'ReadWriteMany', 'ReadOnlyMany'], initialValue: 'ReadWriteOnce' },
-        { name: 'storageClass', label: 'StorageClass', initialValue: 'ceph-rbd-ssd' },
+        { name: 'storageClass', label: 'StorageClass', placeholder: '输入 StorageClass 名称' },
         { name: 'claim', label: '绑定的 PV', initialValue: '-' },
         { name: 'created', label: '创建时间', placeholder: '2026-12-17 12:00:00' },
       ]}
@@ -82,7 +83,7 @@ export function StorageClasses() {
     { title: '绑定模式', dataIndex: 'bindingMode' },
     { title: '允许扩容', dataIndex: 'allowExpansion', render: (v) => (v ? '是' : '否') },
     { title: '已绑定卷', dataIndex: 'volumes' },
-    { title: '操作', key: 'op', render: (_, r) => <RowActions items={['查看 YAML', '设为默认', '编辑', '删除']} resource={{ module: 'storage', resource: 'classes', row: r }} /> },
+    { title: '操作', key: 'op', render: (_, r) => <RowActions items={['查看 YAML', '设为默认', '编辑', '删除']} resource={{ module: 'storage', resource: 'classes', row: r }} actionMap={{ 设为默认: 'setDefault' }} /> },
   ]
   return (
     <DataTablePage
@@ -96,7 +97,7 @@ export function StorageClasses() {
       createText="创建 StorageClass"
       createFields={[
         { name: 'name', label: '名称', required: true },
-        { name: 'provisioner', label: '供应器', required: true, initialValue: 'rbd.csi.ceph.com' },
+        { name: 'provisioner', label: '供应器', required: true, placeholder: '输入 provisioner 名称' },
         { name: 'reclaimPolicy', label: '回收策略', type: 'select', options: ['Delete', 'Retain'], initialValue: 'Delete' },
         { name: 'bindingMode', label: '绑定模式', type: 'select', options: ['Immediate', 'WaitForFirstConsumer'], initialValue: 'Immediate' },
         { name: 'allowExpansion', label: '允许扩容', type: 'select', options: [true, false], initialValue: true },
@@ -110,35 +111,37 @@ export function StorageClasses() {
 export function Snapshots() {
   const [snaps, setSnaps] = useState([])
 
-  useEffect(() => {
-    let alive = true
-    const load = () => {
-      fetchAll('storage', 'snapshots')
-        .then((rows) => { if (alive) setSnaps(rows) })
-        .catch(() => {})
-    }
-    load()
-    window.addEventListener('kcloudde:data-changed', load)
-    return () => { alive = false; window.removeEventListener('kcloudde:data-changed', load) }
-  }, [])
-
-  const totalSize = snaps.reduce((acc, r) => acc + (parseFloat(r.size) || 0), 0)
+  const toGiB = (raw) => {
+    const text = String(raw || '').trim()
+    const match = text.match(/^([\d.]+)\s*([KMGTP]?i?B?)/i)
+    if (!match) return 0
+    const n = Number(match[1]) || 0
+    const unit = String(match[2] || 'Gi').toLowerCase()
+    if (unit.startsWith('t')) return n * 1024
+    if (unit.startsWith('g')) return n
+    if (unit.startsWith('m')) return n / 1024
+    if (unit.startsWith('k')) return n / (1024 * 1024)
+    return n
+  }
+  const totalSize = snaps.reduce((acc, r) => acc + toGiB(r.size), 0)
   const latest = [...snaps].sort((a, b) => String(b.created || '').localeCompare(String(a.created || '')))[0]
 
   const createSnapshot = async () => {
     const now = new Date().toLocaleString('sv-SE')
+    const source = window.prompt('请输入来源 PVC 名称')
+    if (!source || !source.trim()) return
     try {
       await createResource('storage', 'snapshots', {
         name: `snap-${Date.now()}`,
         namespace: 'default',
-        cluster: 'prod-sh',
-        source: '-',
-        size: '0 GiB',
-        status: 'Ready',
+        cluster: useAppStore.getState().clusterId || '',
+        source: source.trim(),
+        size: '',
+        status: 'Pending',
         created: now,
         expires: '-',
       })
-      message.success('快照已创建')
+      message.success('快照请求已提交，等待集群控制器就绪')
     } catch (err) {
       message.error(err.message || '创建快照失败')
     }
@@ -151,7 +154,7 @@ export function Snapshots() {
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
     { title: '创建时间', dataIndex: 'created', render: (v) => <span className="muted">{v}</span> },
     { title: '到期时间', dataIndex: 'expires' },
-    { title: '操作', key: 'op', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => doAction('storage', 'snapshots', r, 'restore', undefined, '已创建恢复任务')}>恢复</Button><RowActions items={['查看详情', '删除']} resource={{ module: 'storage', resource: 'snapshots', row: r }} /></div> },
+    { title: '操作', key: 'op', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" disabled={r.status !== 'Ready'} onClick={async () => { const target = window.prompt('目标 PVC 名称（留空自动生成）') || ''; const ok = await doAction('storage', 'snapshots', r, 'restore', { target }, '已创建恢复 PVC') ; if (ok) window.dispatchEvent(new Event('kcloudde:data-changed')) }}>恢复</Button><RowActions items={['查看详情', '删除']} resource={{ module: 'storage', resource: 'snapshots', row: r }} /></div> },
   ]
   return (
     <>
@@ -162,7 +165,7 @@ export function Snapshots() {
         <Mini label="最近快照" value={latest ? latest.name : '-'} foot={latest ? `${latest.created} · ${latest.size}` : '暂无快照'} icon={<DatabaseOutlined />} />
       </div>
       <div className="panel table-panel">
-        <ServerTable module="storage" resource="snapshots" columns={columns} pageSize={8} />
+        <ServerTable module="storage" resource="snapshots" columns={columns} pageSize={10} onData={setSnaps} />
       </div>
     </>
   )

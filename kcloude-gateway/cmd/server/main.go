@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"net/http"
-	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/middlewares/server/recovery"
@@ -24,9 +23,13 @@ type Gateway struct {
 	Services map[string]string
 	HTTP     *http.Client
 	Metrics  *MetricsTracker
+	Limiter  *LoginLimiter
 }
 
 func main() {
+	if err := config.EnsureProductionSecrets(); err != nil {
+		logger.Fatal(err)
+	}
 	addr := config.Get("GATEWAY_LISTEN", "127.0.0.1:8080")
 
 	secClient, err := rpc.NewSecurityClient(config.SecurityRPCAddr())
@@ -36,8 +39,9 @@ func main() {
 
 	gw := &Gateway{
 		Security: secClient,
-		HTTP:     &http.Client{Timeout: 5 * time.Second},
+		HTTP:     &http.Client{},
 		Metrics:  NewMetricsTracker(),
+		Limiter:  NewLoginLimiterFromConfig(),
 		Services: map[string]string{
 			"cluster":       config.Get("SVC_CLUSTER", "http://127.0.0.1:9001"),
 			"workload":      config.Get("SVC_WORKLOAD", "http://127.0.0.1:9002"),
@@ -60,9 +64,9 @@ func main() {
 		c.String(http.StatusOK, "gateway ok")
 	})
 	h.POST("/api/auth/login", gw.login)
-	h.GET("/api/overview", middleware.Auth(gw.verifyToken), gw.overview)
-	h.GET("/api/overview/metrics", middleware.Auth(gw.verifyToken), gw.metrics)
-	h.NoRoute(middleware.Auth(gw.verifyToken), gw.proxy)
+	h.GET("/api/overview", middleware.Auth(gw.verifyToken), gw.authorize, gw.overview)
+	h.GET("/api/overview/metrics", middleware.Auth(gw.verifyToken), gw.authorize, gw.metrics)
+	h.NoRoute(middleware.Auth(gw.verifyToken), gw.authorize, gw.proxy)
 
 	logger.Printf("[gateway] HTTP 网关启动: %s", addr)
 	h.Spin()

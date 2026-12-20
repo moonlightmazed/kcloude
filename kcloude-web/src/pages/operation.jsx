@@ -1,17 +1,49 @@
 import { useState } from 'react'
 import { Button, message, Modal, Form, Input, InputNumber } from 'antd'
 import { PlusOutlined, DownloadOutlined, AccountBookOutlined, TeamOutlined, FileTextOutlined, ThunderboltOutlined } from '@ant-design/icons'
-import { DataTablePage, PageHead, StatusTag, RowActions, UsageBar, ServerTable } from '../components/ui.jsx'
-import { downloadCsv, fetchAll, listResource, resourceFetcher, runResourceAction, updateResource } from '../api/client'
+import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable } from '../components/ui.jsx'
+import { createResource, downloadCsv, fetchAll, listResource, postJson, resourceFetcher, runResourceAction, updateResource } from '../api/client'
+import { useAppStore } from '../store/useAppStore'
 
 const fetchTickets = resourceFetcher('operation', 'tickets')
 
 export function Billing() {
+  const currentCluster = useAppStore((s) => s.clusterId)
   const [tab, setTab] = useState('cost')
   const [exporting, setExporting] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [budgetOpen, setBudgetOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [stats, setStats] = useState({ total: 0, cpu: 0, mem: 0, storage: 0, tenants: 0, overBudget: 0 })
   const [budgetForm] = Form.useForm()
+
+  const computeStats = (rows) => {
+    const amount = (v) => parseFloat(String(v).replace(/[^\d.-]/g, '')) || 0
+    setStats({
+      total: rows.reduce((acc, r) => acc + amount(r.month), 0),
+      cpu: Math.round(rows.reduce((acc, r) => acc + amount(r.cpu), 0)),
+      mem: Math.round(rows.reduce((acc, r) => acc + amount(r.mem), 0)),
+      storage: rows.reduce((acc, r) => acc + amount(r.storage), 0),
+      tenants: new Set(rows.map((r) => r.tenant).filter(Boolean)).size,
+      overBudget: rows.filter((r) => {
+        const budget = Number(r.budget) || 0
+        const amount = parseFloat(String(r.month || '').replace(/[^\d.-]/g, '')) || 0
+        return budget > 0 && amount >= budget
+      }).length,
+    })
+  }
+
+  const refreshMetering = async () => {
+    setRefreshing(true)
+    try {
+      const res = await postJson('/operation/metering/refresh', {})
+      message.success(`计量已刷新，更新 ${res.updated ?? 0} 条成本记录`)
+    } catch (err) {
+      message.error(err.message || '刷新计量失败')
+    } finally {
+      setRefreshing(false)
+    }
+  }
 
   const exportReport = async () => {
     setExporting(true)
@@ -44,14 +76,26 @@ export function Billing() {
       const cluster = (v.cluster || '').trim()
       const rows = res.data.filter((r) => r.tenant === tenant)
       const row = cluster
-        ? rows.find((r) => r.cluster.split('/').map((c) => c.trim()).includes(cluster))
+        ? rows.find((r) => String(r.cluster || '').split('/').map((c) => c.trim()).includes(cluster))
         : rows[0]
-      if (!row) throw new Error('未找到对应的租户/集群成本记录')
-      const body = { ...row, budget: v.budget }
-      delete body._id
-      await updateResource('operation', 'cost-rows', row, body)
-      window.dispatchEvent(new CustomEvent('kcloudde:data-changed'))
-      message.success('预算已更新')
+      if (row) {
+        const body = { ...row, budget: v.budget }
+        delete body._id
+        await updateResource('operation', 'cost-rows', row, body)
+        message.success('预算已更新')
+      } else {
+        await createResource('operation', 'cost-rows', {
+          tenant,
+          cluster: cluster || currentCluster || 'default',
+          cpu: '0 核',
+          mem: '0 GiB',
+          storage: '0 TiB',
+          month: '¥ 0',
+          trend: '0%',
+          budget: v.budget,
+        })
+        message.success('已新增租户成本记录并设置预算')
+      }
       setBudgetOpen(false)
     } catch (err) {
       message.error(err.message || '设置预算失败')
@@ -67,7 +111,7 @@ export function Billing() {
     { title: '存储用量', dataIndex: 'storage' },
     { title: '本月费用', dataIndex: 'month', render: (v) => <b style={{ color: '#1c2733' }}>{v}</b> },
     { title: '环比', dataIndex: 'trend', render: (v) => <span style={{ color: v.startsWith('+') ? '#d9534f' : v.startsWith('−') ? '#1f8a5b' : undefined }}>{v}</span> },
-    { title: '预算使用', dataIndex: 'budget', render: (v) => <UsageBar percent={v} /> },
+    { title: '预算额度', dataIndex: 'budget', render: (v) => `¥ ${Number(v || 0).toFixed(2)}` },
   ]
   const invoiceCols = [
     { title: '账单编号', dataIndex: 'id', render: (v) => <span className="mono">{v}</span> },
@@ -77,7 +121,8 @@ export function Billing() {
     { title: '金额', dataIndex: 'amount', render: (v) => <b>{v}</b> },
     { title: '到期日', dataIndex: 'due' },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
-    { title: '操作', key: 'op', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => runResourceAction('operation', 'invoices', r, 'applyInvoice').then(() => message.success('发票已申请')).catch((e) => message.error(e.message || '申请失败'))}>申请发票</Button><RowActions items={['查看明细', '下载账单', '删除']} resource={{ module: 'operation', resource: 'invoices', row: r }} /></div> },
+    { title: '开票状态', dataIndex: 'invoiceStatus', render: (v) => <span className="tag-soft">{v || '未申请'}</span> },
+    { title: '操作', key: 'op', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" disabled={r.invoiceStatus === '已申请'} onClick={() => runResourceAction('operation', 'invoices', r, 'applyInvoice').then(() => message.success('发票已申请')).catch((e) => message.error(e.message || '申请失败'))}>{r.invoiceStatus === '已申请' ? '已申请' : '申请发票'}</Button><RowActions items={['查看明细', '下载账单', '删除']} resource={{ module: 'operation', resource: 'invoices', row: r }} /></div> },
   ]
   return (
     <>
@@ -86,16 +131,17 @@ export function Billing() {
         desc="按租户、集群、命名空间分摊资源成本，提供预算告警、账单明细与发票管理。"
         extra={
           <>
+            <Button loading={refreshing} onClick={refreshMetering}>刷新计量</Button>
             <Button icon={<DownloadOutlined />} loading={exporting} onClick={exportReport}>导出报表</Button>
             <Button type="primary" icon={<PlusOutlined />} onClick={() => setBudgetOpen(true)}>设置预算</Button>
           </>
         }
       />
       <div className="grid stat-grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', marginBottom: 14 }}>
-        <section className="panel mini-card"><div className="label"><AccountBookOutlined /> 本月总费用</div><div className="value">¥ 145,780</div><div className="foot">环比 +1.8%</div></section>
-        <section className="panel mini-card"><div className="label"><ThunderboltOutlined /> 计算资源</div><div className="value">¥ 96,320</div><div className="foot">CPU / 内存 · 8 个节点池</div></section>
-        <section className="panel mini-card"><div className="label"><FileTextOutlined /> 存储资源</div><div className="value">¥ 41,260</div><div className="foot">块存储 + 对象存储</div></section>
-        <section className="panel mini-card"><div className="label"><TeamOutlined /> 活跃租户</div><div className="value">4</div><div className="foot">1 个租户预算已超 80%</div></section>
+        <section className="panel mini-card"><div className="label"><AccountBookOutlined /> 本月总费用</div><div className="value">¥ {stats.total.toLocaleString('zh-CN')}</div><div className="foot">来自成本分摊表</div></section>
+        <section className="panel mini-card"><div className="label"><ThunderboltOutlined /> 计算资源</div><div className="value">{stats.cpu} 核 / {stats.mem} GiB</div><div className="foot">CPU / 内存用量合计</div></section>
+        <section className="panel mini-card"><div className="label"><FileTextOutlined /> 存储资源</div><div className="value">{stats.storage.toFixed(1)} TiB</div><div className="foot">存储用量合计</div></section>
+        <section className="panel mini-card"><div className="label"><TeamOutlined /> 活跃租户</div><div className="value">{stats.tenants}</div><div className="foot">{stats.overBudget} 个租户预算已超 80%</div></section>
       </div>
       <div className="panel table-panel" style={{ padding: '6px 12px 10px' }}>
         <div className="toolbar" style={{ marginTop: 8 }}>
@@ -103,7 +149,7 @@ export function Billing() {
           <Button type={tab === 'invoice' ? 'primary' : 'default'} onClick={() => setTab('invoice')}>账单与发票</Button>
         </div>
         {tab === 'cost' ? (
-          <ServerTable module="operation" resource="cost-rows" columns={costCols} rowKey={(r) => r._id ?? (r.tenant + r.cluster)} pagination={false} />
+          <ServerTable module="operation" resource="cost-rows" columns={costCols} rowKey={(r) => r._id ?? (r.tenant + r.cluster)} pagination={false} onData={computeStats} />
         ) : (
           <ServerTable module="operation" resource="invoices" columns={invoiceCols} rowKey={(r) => r._id ?? r.id} pagination={false} />
         )}
@@ -111,8 +157,8 @@ export function Billing() {
       <Modal title="设置预算" open={budgetOpen} onCancel={() => setBudgetOpen(false)} onOk={submitBudget} confirmLoading={submitting} okText="保存" cancelText="取消" destroyOnClose>
         <Form form={budgetForm} layout="vertical" style={{ marginTop: 12 }}>
           <Form.Item label="租户" name="tenant" rules={[{ required: true, message: '请输入租户名称' }]}><Input placeholder="例如 电商业务部" /></Form.Item>
-          <Form.Item label="集群" name="cluster"><Input placeholder="例如 prod-sh（留空则匹配第一个）" /></Form.Item>
-          <Form.Item label="预算使用率（%）" name="budget" rules={[{ required: true, message: '请输入预算百分比' }]}><InputNumber style={{ width: '100%' }} min={0} max={100} /></Form.Item>
+          <Form.Item label="集群" name="cluster"><Input placeholder="留空则匹配当前或第一个集群" /></Form.Item>
+          <Form.Item label="预算额度（元）" name="budget" rules={[{ required: true, message: '请输入预算金额' }]}><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
         </Form>
       </Modal>
     </>

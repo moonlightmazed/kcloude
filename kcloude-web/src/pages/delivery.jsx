@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { Button, message, Progress, Modal, Form, Input } from 'antd'
 import { SyncOutlined, BranchesOutlined, RocketOutlined } from '@ant-design/icons'
-import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable, doAction } from '../components/ui.jsx'
+import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable, doAction, showActionOutput } from '../components/ui.jsx'
 import { createResource, listResource, resourceFetcher } from '../api/client'
+import { useAppStore } from '../store/useAppStore'
 
 const fetchGitOps = resourceFetcher('delivery', 'gitops-apps')
 
@@ -41,7 +42,7 @@ export function GitOps() {
     { title: '同步状态', dataIndex: 'sync', render: (v) => <StatusTag value={v} /> },
     { title: '健康状态', dataIndex: 'health', render: (v) => <StatusTag value={v} /> },
     { title: '最近同步', dataIndex: 'updated', render: (v) => <span className="muted">{v}</span> },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" icon={<SyncOutlined />} onClick={() => doAction('delivery', 'gitops-apps', r, 'sync', undefined, '同步成功')}>同步</Button><RowActions items={['查看差异对比', '查看 YAML', '回滚', '删除']} resource={{ module: 'delivery', resource: 'gitops-apps', row: r }} actionMap={{ 回滚: 'rollback' }} /></div> },
+    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" icon={<SyncOutlined />} onClick={() => doAction('delivery', 'gitops-apps', r, 'sync', undefined, '同步成功')}>同步</Button><RowActions items={['查看差异对比', '查看 YAML', '回滚', '删除']} resource={{ module: 'delivery', resource: 'gitops-apps', row: r }} actionMap={{ 回滚: 'rollback' }} onAction={async (label) => { if (label === '查看差异对比') { await showActionOutput('delivery', 'gitops-apps', r, 'diff', '差异对比'); return true } return false }} /></div> },
   ]
   return (
     <DataTablePage
@@ -59,7 +60,7 @@ export function GitOps() {
         { name: 'name', label: '应用名称', required: true },
         { name: 'repo', label: 'Git 仓库', required: true, placeholder: 'git@git.example.com:team/deploy.git' },
         { name: 'path', label: '路径', initialValue: 'k8s/prod' },
-        { name: 'cluster', label: '集群', required: true, initialValue: 'prod-sh' },
+        { name: 'cluster', label: '集群', required: true, initialValue: useAppStore.getState().clusterId || '' },
         { name: 'revision', label: '当前修订', initialValue: 'main' },
         { name: 'sync', label: '同步状态', type: 'select', options: ['Synced', 'OutOfSync'], initialValue: 'OutOfSync' },
         { name: 'health', label: '健康状态', type: 'select', options: ['Healthy', 'Progressing', 'Degraded'], initialValue: 'Progressing' },
@@ -72,7 +73,26 @@ export function GitOps() {
 export function Releases() {
   const [createOpen, setCreateOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [stats, setStats] = useState({ today: 0, success: 0, rollback: 0, running: 0, runningText: '当前无进行中发布', rate: '0.0', total: 0 })
   const [form] = Form.useForm()
+
+  const computeStats = (rows) => {
+    const today = new Date().toLocaleDateString('sv-SE')
+    const todayRows = rows.filter((r) => String(r.time || '').startsWith(today))
+    const done = rows.filter((r) => r.status === '已发布' || r.status === '已回滚')
+    const published = done.filter((r) => r.status === '已发布').length
+    const runningRows = rows.filter((r) => r.status === '发布中')
+    const active = runningRows[0]
+    setStats({
+      today: todayRows.length,
+      success: todayRows.filter((r) => r.status === '已发布').length,
+      rollback: todayRows.filter((r) => r.status === '已回滚').length,
+      running: runningRows.length,
+      runningText: active ? `${active.app} ${active.strategy} ${active.progress}` : '当前无进行中发布',
+      rate: done.length ? ((published / done.length) * 100).toFixed(1) : '0.0',
+      total: rows.length,
+    })
+  }
   const showPromote = async () => {
     try {
       const res = await listResource('delivery', 'releases', { page: 1, pageSize: 100 })
@@ -107,7 +127,8 @@ export function Releases() {
     try {
       await createResource('delivery', 'releases', {
         app: v.app, namespace: v.namespace, cluster: v.cluster, strategy: v.strategy || '滚动发布',
-        revision: v.revision, operator: v.operator || 'admin', progress: '0%', status: '发布中',
+        revision: v.revision, image: (v.image || '').trim(), operator: v.operator || 'admin',
+        progress: '0%', status: '发布中',
         time: new Date().toLocaleString('sv-SE'),
       })
       message.success('发布单已创建')
@@ -127,7 +148,7 @@ export function Releases() {
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
     { title: '操作人', dataIndex: 'operator' },
     { title: '开始时间', dataIndex: 'time', render: (v) => <span className="muted">{v}</span> },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => doAction('delivery', 'releases', r, 'rollback', undefined, '已回滚到上一版本')}>回滚</Button><RowActions items={['查看发布详情', '暂停发布', '查看日志', '删除']} resource={{ module: 'delivery', resource: 'releases', row: r }} actionMap={{ 暂停发布: 'pause' }} /></div> },
+    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => doAction('delivery', 'releases', r, 'rollback', undefined, '已回滚到上一版本')}>回滚</Button><RowActions items={['查看发布详情', '暂停发布', '查看日志', '删除']} resource={{ module: 'delivery', resource: 'releases', row: r }} actionMap={{ 暂停发布: 'pause' }} onAction={async (label) => { if (label === '查看日志') { await showActionOutput('delivery', 'releases', r, 'logs', '发布日志'); return true } return false }} /></div> },
   ]
   return (
     <>
@@ -142,21 +163,22 @@ export function Releases() {
         }
       />
       <div className="grid stat-grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', marginBottom: 14 }}>
-        <section className="panel mini-card"><div className="label">今日发布</div><div className="value">12</div><div className="foot">成功 11 · 回滚 1</div></section>
-        <section className="panel mini-card"><div className="label">进行中</div><div className="value" style={{ color: '#1f8a5b' }}>2</div><div className="foot">recommend-engine 金丝雀 60%</div></section>
-        <section className="panel mini-card"><div className="label">发布成功率</div><div className="value">98.6%</div><div className="foot">近 30 天</div></section>
-        <section className="panel mini-card"><div className="label">平均发布耗时</div><div className="value">3 分 20 秒</div><div className="foot">滚动发布策略</div></section>
+        <section className="panel mini-card"><div className="label">今日发布</div><div className="value">{stats.today}</div><div className="foot">成功 {stats.success} · 回滚 {stats.rollback}</div></section>
+        <section className="panel mini-card"><div className="label">进行中</div><div className="value" style={{ color: '#1f8a5b' }}>{stats.running}</div><div className="foot">{stats.runningText}</div></section>
+        <section className="panel mini-card"><div className="label">发布成功率</div><div className="value">{stats.rate}%</div><div className="foot">已发布 / 已回滚记录</div></section>
+        <section className="panel mini-card"><div className="label">发布单总数</div><div className="value">{stats.total}</div><div className="foot">来自发布记录表</div></section>
       </div>
       <div className="panel table-panel">
-        <ServerTable module="delivery" resource="releases" columns={columns} rowKey={(r) => r._id ?? (r.app + r.cluster)} pagination={false} />
+        <ServerTable module="delivery" resource="releases" columns={columns} rowKey={(r) => r._id ?? (r.app + r.cluster)} pagination={false} onData={computeStats} />
       </div>
       <Modal title="创建发布单" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={submitCreate} confirmLoading={submitting} okText="创建" cancelText="取消" destroyOnClose>
-        <Form form={form} layout="vertical" style={{ marginTop: 12 }} initialValues={{ namespace: 'default', cluster: 'prod-sh', strategy: '滚动发布', operator: 'admin' }}>
+        <Form form={form} layout="vertical" style={{ marginTop: 12 }} initialValues={{ namespace: 'default', cluster: useAppStore.getState().clusterId || '', strategy: '滚动发布', operator: useAppStore.getState().user?.username || '' }}>
           <Form.Item label="应用" name="app" rules={[{ required: true, message: '请输入应用' }]}><Input /></Form.Item>
           <Form.Item label="命名空间" name="namespace"><Input /></Form.Item>
           <Form.Item label="集群" name="cluster"><Input /></Form.Item>
           <Form.Item label="发布策略" name="strategy"><Input /></Form.Item>
           <Form.Item label="版本" name="revision" rules={[{ required: true, message: '请输入版本' }]}><Input placeholder="v1.0.0" /></Form.Item>
+          <Form.Item label="发布镜像" name="image" rules={[{ required: true, message: '请输入镜像地址' }]}><Input placeholder="registry.local/app:v1.0.0" /></Form.Item>
           <Form.Item label="操作人" name="operator"><Input /></Form.Item>
         </Form>
       </Modal>

@@ -1,12 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { Menu, Select, Badge, Dropdown, Tooltip, Modal, message } from 'antd'
+import { Menu, Select, Badge, Dropdown, Tooltip, Modal, message, Form, Input, Switch } from 'antd'
 import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   BellOutlined,
-  TranslationOutlined,
-  BgColorsOutlined,
   UserOutlined,
   LogoutOutlined,
   SettingOutlined,
@@ -14,22 +12,123 @@ import {
 } from '@ant-design/icons'
 import { menuGroups, routeTitles } from '../menu'
 import { useAppStore } from '../store/useAppStore'
-import { clusters as mockClusters } from '../mock/data'
-import { fetchOverview, listResource } from '../api/client'
+import { fetchOverview, listResource, fetchProfile, updateProfile, setupMfa, enableMfa, disableMfa, logout as revokeSession, getToken, setAuth as persistAuth } from '../api/client'
+import { loadSettings } from '../api/settings.js'
 
 export default function AppLayout() {
   const { pathname } = useLocation()
   const navigate = useNavigate()
-  const { collapsed, toggleCollapsed, sidebarOpen, setSidebarOpen, clusterId, setClusterId, user, logout } = useAppStore()
-  const [clusters, setClusters] = useState(mockClusters)
+  const { collapsed, toggleCollapsed, sidebarOpen, setSidebarOpen, clusterId, setClusterId, user, logout, autoRefresh } = useAppStore()
+  const [platformName, setPlatformName] = useState('KubeMan')
+  const [clusters, setClusters] = useState([])
   const [firingCount, setFiringCount] = useState(0)
   const [profileOpen, setProfileOpen] = useState(false)
+  const [profileForm] = Form.useForm()
+  const [savingProfile, setSavingProfile] = useState(false)
+  const [profileMfa, setProfileMfa] = useState(Boolean(user?.mfa))
+  const [mfaOpen, setMfaOpen] = useState(false)
+  const [mfaMode, setMfaMode] = useState('enable')
+  const [mfaSetup, setMfaSetup] = useState(null)
+  const [mfaCode, setMfaCode] = useState('')
+  const [mfaBusy, setMfaBusy] = useState(false)
+
+  const openProfile = async () => {
+    setProfileOpen(true)
+    try {
+      const profile = await fetchProfile()
+      profileForm.setFieldsValue({
+        name: profile.name || '',
+        email: profile.email || '',
+        password: '',
+      })
+      setProfileMfa(Boolean(profile.mfa))
+      const merged = { ...(useAppStore.getState().user || {}), ...profile }
+      persistAuth(getToken(), merged)
+      useAppStore.setState({ user: merged })
+    } catch (err) {
+      profileForm.setFieldsValue({
+        name: user?.name || '',
+        email: user?.email || '',
+        password: '',
+      })
+      message.error(err.message || '加载个人资料失败')
+    }
+  }
+
+  const submitProfile = async () => {
+    let v
+    try {
+      v = await profileForm.validateFields()
+    } catch {
+      return
+    }
+    setSavingProfile(true)
+    try {
+      const payload = { name: v.name.trim(), email: (v.email || '').trim() }
+      if (v.password) {
+        payload.oldPassword = v.oldPassword || ''
+        payload.password = v.password
+        payload.mfaCode = v.mfaCode || ''
+      }
+      const updated = await updateProfile(payload)
+      const merged = { ...(useAppStore.getState().user || {}), ...updated }
+      persistAuth(getToken(), merged)
+      useAppStore.setState({ user: merged })
+      message.success('个人资料已更新')
+      setProfileOpen(false)
+    } catch (err) {
+      message.error(err.message || '更新个人资料失败')
+    } finally {
+      setSavingProfile(false)
+    }
+  }
+
+  useEffect(() => {
+    let alive = true
+    loadSettings()
+      .then((map) => {
+        if (!alive) return
+        const name = map.platformName?.value || 'KubeMan'
+        setPlatformName(name)
+        document.title = `${name} · Kubernetes 管理平台`
+        const auto = map.autoRefresh?.value
+        if (typeof auto === 'boolean') useAppStore.setState({ autoRefresh: auto })
+        const def = map.defaultCluster?.value
+        if (typeof def === 'string') useAppStore.setState({ defaultCluster: def })
+      })
+      .catch(() => {})
+    return () => { alive = false }
+  }, [])
+
+  useEffect(() => {
+    if (!autoRefresh) return undefined
+    const timer = setInterval(() => {
+      window.dispatchEvent(new Event('kcloudde:data-changed'))
+    }, 30000)
+    return () => clearInterval(timer)
+  }, [autoRefresh])
 
   useEffect(() => {
     let alive = true
     listResource('cluster', 'clusters', { page: 1, pageSize: 100 })
       .then((r) => {
-        if (alive && r.data.length) setClusters(r.data)
+        if (!alive) return
+        const rawAccess = useAppStore.getState().user?.clusters
+        const allowAll = !rawAccess || rawAccess === '全部' || rawAccess === '*'
+        const allowedList = allowAll
+          ? r.data
+          : r.data.filter((c) => String(rawAccess).split(/[,，;；]/).map((x) => x.trim()).includes(c.name || c.id))
+        if (allowedList.length) {
+          setClusters(allowedList)
+          const current = useAppStore.getState().clusterId
+          if (!allowedList.some((c) => (c.id || c.name) === current)) {
+            const preferred = useAppStore.getState().defaultCluster
+            const hit = allowedList.find((c) => (c.id || c.name) === preferred)
+            const target = hit || allowedList[0]
+            setClusterId(target.id || target.name)
+            window.dispatchEvent(new Event('kcloudde:data-changed'))
+          }
+        }
       })
       .catch(() => {})
     fetchOverview()
@@ -44,20 +143,76 @@ export default function AppLayout() {
 
   const items = useMemo(() => {
     const out = []
+    const isAdmin = (user?.roles || []).some((r) => ['admin', 'platform-admin'].includes(String(r).toLowerCase()))
+    const hiddenForRole = new Set()
+    if (!isAdmin) {
+      hiddenForRole.add('/settings')
+      hiddenForRole.add('/security/users')
+      hiddenForRole.add('/security/tenants')
+      hiddenForRole.add('/security/checks')
+    }
     menuGroups.forEach((g) => {
+      const visibleItems = g.items.filter((i) => !hiddenForRole.has(i.key))
+      if (!visibleItems.length) return
       if (!g.label) {
-        out.push(...g.items.map((i) => ({ key: i.key, icon: i.icon, label: i.label })))
+        out.push(...visibleItems.map((i) => ({ key: i.key, icon: i.icon, label: i.label })))
       } else {
         out.push({
           key: g.key,
           type: 'group',
           label: g.label,
-          children: g.items.map((i) => ({ key: i.key, icon: i.icon, label: i.label })),
+          children: visibleItems.map((i) => ({ key: i.key, icon: i.icon, label: i.label })),
         })
       }
     })
     return out
-  }, [])
+  }, [user])
+
+  const startEnableMfa = async () => {
+    setMfaBusy(true)
+    try {
+      const res = await setupMfa()
+      setMfaMode('enable')
+      setMfaSetup(res)
+      setMfaCode('')
+      setMfaOpen(true)
+    } catch (err) {
+      message.error(err.message || '初始化 MFA 失败')
+    } finally {
+      setMfaBusy(false)
+    }
+  }
+
+  const startDisableMfa = () => {
+    setMfaMode('disable')
+    setMfaSetup(null)
+    setMfaCode('')
+    setMfaOpen(true)
+  }
+
+  const submitMfa = async () => {
+    const code = mfaCode.trim()
+    if (code.length < 6) {
+      message.warning('请输入 6 位动态验证码')
+      return
+    }
+    setMfaBusy(true)
+    try {
+      const updated = mfaMode === 'enable' ? await enableMfa(code) : await disableMfa(code)
+      setProfileMfa(Boolean(updated.mfa))
+      const merged = { ...(useAppStore.getState().user || {}), ...updated }
+      persistAuth(getToken(), merged)
+      useAppStore.setState({ user: merged })
+      message.success(mfaMode === 'enable' ? 'MFA 已启用' : 'MFA 已关闭')
+      setMfaOpen(false)
+      setMfaSetup(null)
+      setMfaCode('')
+    } catch (err) {
+      message.error(err.message || 'MFA 操作失败')
+    } finally {
+      setMfaBusy(false)
+    }
+  }
 
   const title = routeTitles[pathname] || '概览'
   const selectedKey = routeTitles[pathname] ? pathname : '/overview'
@@ -74,7 +229,7 @@ export default function AppLayout() {
           </div>
           {!collapsed && (
             <div>
-              <div className="brand-name">KubeMan</div>
+              <div className="brand-name">{platformName}</div>
               <div className="brand-sub">Kubernetes 管理平台</div>
             </div>
           )}
@@ -108,6 +263,7 @@ export default function AppLayout() {
               value={clusterId}
               onChange={(v) => {
                 setClusterId(v)
+                window.dispatchEvent(new Event('kcloudde:data-changed'))
                 message.success(`已切换到集群 ${v}`)
               }}
               style={{ width: 136 }}
@@ -115,16 +271,6 @@ export default function AppLayout() {
               suffixIcon={<CloudServerOutlined />}
               options={clusters.map((c) => ({ label: c.name, value: c.id || c.name }))}
             />
-            <Tooltip title="语言">
-              <span className="icon-btn" onClick={() => message.info('当前仅支持中文')}>
-                <TranslationOutlined />
-              </span>
-            </Tooltip>
-            <Tooltip title="主题">
-              <span className="icon-btn" onClick={() => message.info('当前仅支持浅色主题')}>
-                <BgColorsOutlined />
-              </span>
-            </Tooltip>
             <Tooltip title="通知">
               <span className="icon-btn" onClick={() => navigate('/observability/events')}>
                 <Badge count={firingCount} size="small" offset={[2, -2]}>
@@ -137,16 +283,18 @@ export default function AppLayout() {
               menu={{
                 items: [
                   { key: 'profile', icon: <UserOutlined />, label: '个人中心' },
-                  { key: 'settings', icon: <SettingOutlined />, label: '系统设置' },
+                  ...((user?.roles || []).some((r) => ['admin', 'platform-admin'].includes(String(r).toLowerCase())) ? [{ key: 'settings', icon: <SettingOutlined />, label: '系统设置' }] : []),
                   { type: 'divider' },
                   { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
                 ],
                 onClick: ({ key }) => {
                   if (key === 'settings') navigate('/settings')
                   else if (key === 'logout') {
-                    logout()
-                    navigate('/login', { replace: true })
-                  } else setProfileOpen(true)
+                    revokeSession().finally(() => {
+                      logout()
+                      navigate('/login', { replace: true })
+                    })
+                  } else openProfile()
                 },
               }}
             >
@@ -161,13 +309,66 @@ export default function AppLayout() {
           <Outlet />
         </main>
       </div>
-      <Modal title="个人中心" open={profileOpen} onCancel={() => setProfileOpen(false)} footer={null} width={420}>
-        <div style={{ marginTop: 12 }}>
+      <Modal title="个人中心" open={profileOpen} onCancel={() => setProfileOpen(false)} onOk={submitProfile} confirmLoading={savingProfile} okText="保存" cancelText="取消" width={460}>
+        <Form form={profileForm} layout="vertical" style={{ marginTop: 12 }}>
           <div className="kv-row"><span className="k">用户名</span><span className="v">{username}</span></div>
-          <div className="kv-row"><span className="k">显示名称</span><span className="v">{displayName}</span></div>
           <div className="kv-row"><span className="k">角色</span><span className="v">{Array.isArray(user?.roles) ? user.roles.join(', ') : user?.role || '-'}</span></div>
-          <div className="kv-row"><span className="k">可访问集群</span><span className="v">{user?.clusters || '全部'}</span></div>
+          <div className="kv-row" style={{ marginBottom: 12 }}><span className="k">可访问集群</span><span className="v">{user?.clusters || '全部'}</span></div>
+          <Form.Item label="显示名称" name="name" rules={[{ required: true, message: '请输入显示名称' }]}><Input /></Form.Item>
+          <Form.Item label="邮箱" name="email" rules={[{ type: 'email', message: '邮箱格式无效' }]}><Input /></Form.Item>
+          <Form.Item
+            label="新密码（留空不修改）"
+            name="password"
+            rules={[{ validator: (_, v) => (!v || String(v).length >= 6 ? Promise.resolve() : Promise.reject(new Error('密码至少 6 位'))) }]}
+          >
+            <Input.Password autoComplete="new-password" placeholder="留空表示不修改密码" />
+          </Form.Item>
+          <Form.Item label="当前密码（修改密码时必填）" name="oldPassword">
+            <Input.Password autoComplete="current-password" placeholder="仅修改密码时填写" />
+          </Form.Item>
+          <Form.Item label="MFA 动态码（已启用 MFA 时填写）" name="mfaCode">
+            <Input maxLength={6} placeholder="6 位动态验证码" />
+          </Form.Item>
+        </Form>
+        <div className="kv-row" style={{ marginTop: 4 }}>
+          <span className="k">多因素认证 (MFA)</span>
+          <span className="v" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {profileMfa ? '已开启' : '未开启'}
+            {profileMfa
+              ? <Button size="small" danger loading={mfaBusy} onClick={startDisableMfa}>关闭 MFA</Button>
+              : <Button size="small" type="primary" loading={mfaBusy} onClick={startEnableMfa}>启用 MFA</Button>}
+          </span>
         </div>
+      </Modal>
+      <Modal
+        title={mfaMode === 'enable' ? '启用多因素认证 (MFA)' : '关闭多因素认证 (MFA)'}
+        open={mfaOpen}
+        onCancel={() => { setMfaOpen(false); setMfaSetup(null); setMfaCode('') }}
+        onOk={submitMfa}
+        confirmLoading={mfaBusy}
+        okText={mfaMode === 'enable' ? '验证并启用' : '验证并关闭'}
+        cancelText="取消"
+        width={520}
+        destroyOnClose
+      >
+        {mfaMode === 'enable' && mfaSetup && (
+          <div style={{ marginBottom: 12 }}>
+            <p style={{ marginTop: 4 }}>请把以下密钥添加到认证器（Google Authenticator / Microsoft Authenticator 等），或手动使用 otpauth 地址：</p>
+            <div className="mono" style={{ wordBreak: 'break-all', marginBottom: 6 }}>密钥：{mfaSetup.secret}</div>
+            <div className="muted mono" style={{ fontSize: 12, wordBreak: 'break-all', marginBottom: 8 }}>{mfaSetup.otpauthUrl}</div>
+            <p>输入认证器生成的 6 位验证码完成启用：</p>
+          </div>
+        )}
+        {mfaMode === 'disable' && (
+          <div style={{ marginBottom: 12 }}>请输入认证器中的 6 位动态验证码以确认关闭 MFA：</div>
+        )}
+        <Input
+          value={mfaCode}
+          onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+          maxLength={6}
+          placeholder="6 位动态验证码"
+          autoComplete="one-time-code"
+        />
       </Modal>
     </div>
   )

@@ -1,14 +1,19 @@
 import { create } from 'zustand'
-import { clearAuth, getToken, getUser } from '../api/client'
+import { clearAuth, getCluster, getToken, getUser, setCluster } from '../api/client'
 
 export const useAppStore = create((set) => ({
   collapsed: false,
   toggleCollapsed: () => set((s) => ({ collapsed: !s.collapsed })),
   sidebarOpen: false,
   setSidebarOpen: (open) => set({ sidebarOpen: open }),
-  clusterId: 'prod-sh',
-  setClusterId: (clusterId) => set({ clusterId }),
+  clusterId: getCluster(),
+  setClusterId: (clusterId) => {
+    setCluster(clusterId)
+    set({ clusterId })
+  },
   autoRefresh: true,
+  defaultCluster: '',
+  setDefaultCluster: (defaultCluster) => set({ defaultCluster }),
   toggleAutoRefresh: () => set((s) => ({ autoRefresh: !s.autoRefresh })),
   token: getToken(),
   user: getUser(),

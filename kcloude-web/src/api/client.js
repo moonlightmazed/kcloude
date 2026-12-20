@@ -1,6 +1,7 @@
 // 后端网关 API 封装。所有请求走 /api，由 Vite 代理转发到 Hertz 网关。
 const TOKEN_KEY = 'kcloudde_token'
 const USER_KEY = 'kcloudde_user'
+const CLUSTER_KEY = 'kcloudde_cluster'
 
 export const getToken = () => localStorage.getItem(TOKEN_KEY) || ''
 
@@ -20,6 +21,13 @@ export const setAuth = (token, user) => {
 export const clearAuth = () => {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
+}
+
+export const getCluster = () => localStorage.getItem(CLUSTER_KEY) || ''
+
+export const setCluster = (cluster) => {
+  if (cluster) localStorage.setItem(CLUSTER_KEY, cluster)
+  else localStorage.removeItem(CLUSTER_KEY)
 }
 
 function buildQuery(params = {}) {
@@ -64,25 +72,74 @@ export async function request(path, { method = 'GET', body, params, signal } = {
   return payload
 }
 
-export async function login(username, password) {
-  const res = await request('/auth/login', { method: 'POST', body: { username, password } })
+export async function login(username, password, otp) {
+  const res = await request('/auth/login', { method: 'POST', body: { username, password, otp: otp || '' } })
   setAuth(res.data.token, res.data.user)
   return res.data
 }
 
-export async function listResource(module, resource, { page = 1, pageSize = 10, keyword, sortField, sortOrder, filters } = {}) {
+export async function logout() {
+  try {
+    await request('/security/profile/logout', { method: 'POST', body: {} })
+  } catch {
+    // 本地退出始终成功，服务端注销失败由 token 过期兜底。
+  }
+}
+
+export async function fetchProfile() {
+  const res = await request('/security/profile')
+  return res.data || {}
+}
+
+export async function updateProfile(values) {
+  const res = await request('/security/profile', { method: 'PUT', body: values })
+  return res.data || {}
+}
+
+export async function setupMfa() {
+  const res = await request('/security/profile/mfa/setup', { method: 'POST', body: {} })
+  return res.data || {}
+}
+
+export async function enableMfa(code) {
+  const res = await request('/security/profile/mfa/enable', { method: 'POST', body: { code } })
+  return res.data || {}
+}
+
+export async function disableMfa(code) {
+  const res = await request('/security/profile/mfa/disable', { method: 'POST', body: { code } })
+  return res.data || {}
+}
+
+const CLUSTER_SCOPED_MODULES = new Set(['workload', 'network', 'storage', 'config', 'observability', 'ops', 'delivery', 'operation'])
+
+export const isClusterScoped = (module, resource) => {
+  if (module === 'cluster') return resource === 'nodes' || resource === 'ops'
+  if (module === 'operation') return resource === 'cost-rows'
+  return CLUSTER_SCOPED_MODULES.has(module)
+}
+
+const clusterScopeParams = (module, resource) => {
+  const cluster = getCluster()
+  return cluster && isClusterScoped(module, resource) ? { cluster } : undefined
+}
+
+export async function listResource(module, resource, { page = 1, pageSize = 10, keyword, sortField, sortOrder, filters, signal } = {}) {
   const params = { page, pageSize }
   if (keyword) params.keyword = keyword
   if (sortField && sortOrder) {
     params.sortField = sortField
     params.sortOrder = sortOrder
   }
-  if (filters) {
-    Object.entries(filters).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '') params[k] = v
-    })
+  const mergedFilters = { ...(filters || {}) }
+  const cluster = getCluster()
+  if (cluster && isClusterScoped(module, resource) && mergedFilters.cluster === undefined) {
+    mergedFilters.cluster = cluster
   }
-  const res = await request(`/${module}/${resource}`, { params })
+  Object.entries(mergedFilters).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== '') params[k] = v
+  })
+  const res = await request(`/${module}/${resource}`, { params, signal })
   return { data: res.data || [], total: res.total || 0 }
 }
 
@@ -90,26 +147,39 @@ export async function listResource(module, resource, { page = 1, pageSize = 10, 
 export const resourceFetcher = (module, resource) => (params) => listResource(module, resource, params)
 
 export async function createResource(module, resource, body) {
-  const res = await request(`/${module}/${resource}`, { method: 'POST', body })
+  const payload = { ...(body || {}) }
+  const cluster = getCluster()
+  if (cluster && isClusterScoped(module, resource) && !payload.cluster) payload.cluster = cluster
+  const res = await request(`/${module}/${resource}`, { method: 'POST', body: payload, params: clusterScopeParams(module, resource) })
   window.dispatchEvent(new Event('kcloudde:data-changed'))
   return res.data
 }
 
 export async function removeResource(module, resource, record) {
   const id = record?._id ?? record?.id
-  await request(`/${module}/${resource}/${id}`, { method: 'DELETE' })
+  await request(`/${module}/${resource}/${id}`, { method: 'DELETE', params: clusterScopeParams(module, resource) })
   window.dispatchEvent(new Event('kcloudde:data-changed'))
 }
 
 export async function fetchOverview() {
-  const res = await request('/overview')
+  const cluster = getCluster()
+  const res = await request('/overview', { params: cluster ? { cluster } : undefined })
   return res.data || {}
+}
+
+export async function fetchMetrics(range) {
+  const cluster = getCluster()
+  const params = {}
+  if (range) params.range = range
+  if (cluster) params.cluster = cluster
+  const res = await request('/overview/metrics', { params: Object.keys(params).length ? params : undefined })
+  return res.data || { qps: 0, p99: 0, qpsSeries: [], p99Series: [], firingAlerts: 0, namespaces: [] }
 }
 
 // 执行资源动作：POST /api/<module>/<resource>/:id/:action
 export async function runResourceAction(module, resource, record, action, body) {
   const id = record?._id ?? record?.id
-  const res = await request(`/${module}/${resource}/${id}/${action}`, { method: 'POST', body: body || {} })
+  const res = await request(`/${module}/${resource}/${id}/${action}`, { method: 'POST', body: body || {}, params: clusterScopeParams(module, resource) })
   window.dispatchEvent(new Event('kcloudde:data-changed'))
   return res.data
 }
@@ -117,7 +187,8 @@ export async function runResourceAction(module, resource, record, action, body) 
 // 更新一条记录（PUT），成功后通知表格刷新。
 export async function updateResource(module, resource, record, body) {
   const id = record?._id ?? record?.id
-  const res = await request(`/${module}/${resource}/${id}`, { method: 'PUT', body })
+  if (body && isClusterScoped(module, resource) && !body.cluster) body = { ...body, cluster: record?.cluster || getCluster() }
+  const res = await request(`/${module}/${resource}/${id}`, { method: 'PUT', body, params: clusterScopeParams(module, resource) })
   window.dispatchEvent(new Event('kcloudde:data-changed'))
   return res.data
 }
@@ -132,7 +203,7 @@ export async function postJson(path, body) {
 // 逐页拉取全部数据，用于导出（单页上限 100）。
 export async function fetchAll(module, resource, params = {}) {
   const all = []
-  for (let page = 1; page <= 50; page += 1) {
+  for (let page = 1; page <= 200; page += 1) {
     const res = await listResource(module, resource, { ...params, page, pageSize: 100 })
     all.push(...res.data)
     if (all.length >= res.total || res.data.length < 100) break

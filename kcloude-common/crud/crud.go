@@ -9,21 +9,28 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/app/middlewares/server/recovery"
 	"github.com/cloudwego/hertz/pkg/app/server"
 
+	"github.com/go-sql-driver/mysql"
 	"kcloude/kcloude-common/cache"
 	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/db"
 	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/response"
 )
 
 const cacheTTL = 15 * time.Second
+
+var safeFieldPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 // ListQuery 是列表请求的统一入参，与前端 DataTablePage.fetchData 对齐。
 type ListQuery struct {
@@ -53,10 +60,28 @@ type Resource struct {
 	Hidden    []string // 响应中必须隐藏的敏感字段
 	// BeforeWrite 在创建/更新前处理请求体（例如把 password 变成 passwordHash）。
 	BeforeWrite func(body map[string]any)
+	// ValidateCreate 在写入数据库前做需要查库的校验（如唯一性、密码策略），参数为原始请求体。
+	ValidateCreate func(ctx context.Context, conn *sql.DB, body map[string]any) error
+	// ValidateUpdate 在更新前做需要查库的校验，body 为待合并的请求体，current 为库中现有数据。
+	ValidateUpdate func(ctx context.Context, conn *sql.DB, id uint64, current, body map[string]any) error
+	// BeforeCreate 在写入数据库前执行外部校验/真实资源创建。
+	BeforeCreate func(ctx context.Context, body map[string]any) error
+	// BeforeUpdate 在数据库合并前执行外部资源更新，body 为本次 PUT 请求体。
+	BeforeUpdate func(ctx context.Context, id uint64, current, body map[string]any) error
+	// BeforeDelete 在删除记录前执行外部资源清理（例如删除真实 Kubernetes 资源）。
+	BeforeDelete func(ctx context.Context, current map[string]any) error
+	// BeforeDeleteDB 在删除记录前执行同模块数据库清理（例如级联删除子表数据）。
+	BeforeDeleteDB func(ctx context.Context, conn *sql.DB, id uint64, current map[string]any) error
 	// ExternalList 可用于外置检索（如 ES）；handled=false 时回退到 MySQL。
 	ExternalList func(ctx context.Context, q ListQuery) (ListResult, bool, error)
 	// Actions 定义资源动作，路由为 POST /api/<module>/<resource>/:id/:action。
 	Actions map[string]ActionFunc
+	// ClusterScoped 表示资源记录归属于某个 Kubernetes 集群。
+	ClusterScoped bool
+	// ClusterField 是记录中集群字段名，默认 cluster；集群资源可用 name。
+	ClusterField string
+	// IdentityFields 用于数据库级唯一约束；为空时按模块和集群作用域推断。
+	IdentityFields []string
 }
 
 func (r *Resource) table() string {
@@ -102,6 +127,7 @@ type Registry struct {
 func NewRegistry(module string, conn *sql.DB, c *cache.Client, resources []*Resource) *Registry {
 	m := make(map[string]*Resource, len(resources))
 	for _, r := range resources {
+		r.IdentityFields = defaultIdentityFields(module, r)
 		m[r.Name] = r
 	}
 	return &Registry{module: module, db: conn, cache: c, resources: m}
@@ -109,6 +135,9 @@ func NewRegistry(module string, conn *sql.DB, c *cache.Client, resources []*Reso
 
 // Serve 统一完成建表、注册路由、健康检查并启动 Hertz 服务。
 func Serve(module, defaultAddr string, resources []*Resource, setup func(h *server.Hertz, reg *Registry, conn *sql.DB) error) error {
+	if err := config.EnsureProductionSecrets(); err != nil {
+		return err
+	}
 	conn, err := db.Open()
 	if err != nil {
 		return err
@@ -122,11 +151,23 @@ func Serve(module, defaultAddr string, resources []*Resource, setup func(h *serv
 	}
 
 	addr := config.Get(strings.ToUpper(module)+"_LISTEN", defaultAddr)
-	h := server.Default(server.WithHostPorts(addr))
+	h := server.Default(
+		server.WithHostPorts(addr),
+		server.WithReadTimeout(15*time.Second),
+		server.WithWriteTimeout(30*time.Second),
+		server.WithIdleTimeout(60*time.Second),
+		server.WithMaxRequestBodySize(4<<20),
+	)
+	h.Use(recovery.Recovery())
+	h.Use(middleware.InternalToken(config.InternalToken()))
+	h.Use(middleware.IdentityGuard(config.JWTSecret(), func(c *app.RequestContext) string {
+		return string(c.GetHeader(middleware.HeaderGatewayAuth))
+	}))
 	h.GET("/healthz", func(ctx context.Context, reqCtx *app.RequestContext) {
 		reqCtx.String(http.StatusOK, module+" ok")
 	})
 	reg.Register(h)
+	h.POST("/internal/cleanup-cluster", reg.cleanupCluster)
 	if setup != nil {
 		if err := setup(h, reg, conn); err != nil {
 			return err
@@ -137,23 +178,177 @@ func Serve(module, defaultAddr string, resources []*Resource, setup func(h *serv
 	return nil
 }
 
+// cleanupCluster removes only the rows owned by this module for one Kubernetes cluster.
+// It is called from the cluster service through the internal service contract so that
+// individual modules never write another module's tables directly.
+func (rg *Registry) cleanupCluster(ctx context.Context, c *app.RequestContext) {
+	cluster := strings.TrimSpace(string(c.Query("cluster")))
+	if cluster == "" {
+		body, err := decodeOptionalBody(c)
+		if err != nil {
+			response.Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		cluster = valueString(body["cluster"])
+	}
+	if cluster == "" {
+		response.Fail(c, http.StatusBadRequest, "缺少集群名称")
+		return
+	}
+	deleted := int64(0)
+	for _, r := range rg.resources {
+		if !r.ClusterScoped || (rg.module == "cluster" && r.Name == "clusters") {
+			continue
+		}
+		field := clusterField(r)
+		var query string
+		if field == "name" {
+			query = fmt.Sprintf("DELETE FROM `%s` WHERE name = ?", r.table())
+		} else {
+			if !safeFieldPattern.MatchString(field) {
+				continue
+			}
+			query = fmt.Sprintf("DELETE FROM `%s` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s')) = ?", r.table(), field)
+		}
+		res, err := rg.db.ExecContext(ctx, query, cluster)
+		if err != nil {
+			response.Fail(c, http.StatusInternalServerError, "清理模块集群数据失败")
+			logger.Printf("[%s] cleanup cluster %s table %s: %v", rg.module, cluster, r.table(), err)
+			return
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			deleted += n
+			rg.invalidate(ctx, r.table())
+		}
+	}
+	response.OK(c, map[string]any{"cluster": cluster, "deleted": deleted})
+}
+
 // AutoMigrate 为每个资源建表（幂等）。
 func (rg *Registry) AutoMigrate(ctx context.Context) error {
 	for _, r := range rg.resources {
+		identityDDL, identityExpr := identitySchema(r)
 		ddl := fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` ("+
 			"id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,"+
 			"name VARCHAR(255) NOT NULL DEFAULT '',"+
 			"data JSON NOT NULL,"+
 			"created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,"+
 			"updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,"+
+			"%s"+
 			"PRIMARY KEY (id),"+
-			"KEY idx_name (name)"+
-			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci", r.table())
+			"KEY idx_name (name)%s"+
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci", r.table(), identityDDL, identityExpr)
 		if _, err := rg.db.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("create table %s: %w", r.table(), err)
 		}
+		if err := ensureIdentityColumn(ctx, rg.db, r, identityExpr); err != nil {
+			return fmt.Errorf("migrate identity %s: %w", r.table(), err)
+		}
 	}
 	return nil
+}
+
+func ensureIdentityColumn(ctx context.Context, conn *sql.DB, r *Resource, identityExpr string) error {
+	if identityExpr == "" {
+		return nil
+	}
+	var count int
+	if err := conn.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'identity_key'", r.table(),
+	).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+	if strings.TrimSpace(identityExpr) == "" {
+		return nil
+	}
+	expr := identityExpr
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("ALTER TABLE `%s` ADD COLUMN identity_key VARCHAR(768) GENERATED ALWAYS AS (%s) STORED", r.table(), expr)); err != nil {
+		logger.Printf("[crud] 兼容旧表 %s 添加 identity_key 失败，保留应用层唯一性校验: %v", r.table(), err)
+		return nil
+	}
+	var indexCount int
+	if err := conn.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = 'uniq_identity'", r.table(),
+	).Scan(&indexCount); err != nil {
+		return err
+	}
+	if indexCount == 0 {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("ALTER TABLE `%s` ADD UNIQUE KEY uniq_identity (identity_key)", r.table())); err != nil {
+			logger.Printf("[crud] 兼容旧表 %s 创建唯一索引失败，保留应用层唯一性校验: %v", r.table(), err)
+		}
+	}
+	return nil
+}
+
+func defaultIdentityFields(module string, r *Resource) []string {
+	if r.ClusterScoped {
+		field := clusterField(r)
+		if field == "name" {
+			return []string{"name"}
+		}
+		if field != "cluster" {
+			return []string{field, "name"}
+		}
+		return []string{"cluster", "namespace", "name"}
+	}
+	switch module + "/" + r.Name {
+	case "security/users":
+		return []string{"username"}
+	case "security/roles":
+		return []string{"role"}
+	case "security/tenants":
+		return []string{"code"}
+	case "security/audit-logs":
+		return []string{"id"}
+	case "security/checks":
+		return []string{"target", "item"}
+	case "operation/invoices", "operation/tickets":
+		return []string{"id"}
+	case "observability/alert-events":
+		return []string{"id"}
+	case "observability/logs":
+		return []string{"id"}
+	case "system/settings":
+		return []string{"key"}
+	}
+	return nil
+}
+
+func identitySchema(r *Resource) (string, string) {
+	expr := identityExpression(r)
+	if expr == "" {
+		return "", ""
+	}
+	return fmt.Sprintf("identity_key VARCHAR(768) GENERATED ALWAYS AS (%s) STORED,", expr),
+		",\n  UNIQUE KEY uniq_identity (identity_key)"
+}
+
+func identityExpression(r *Resource) string {
+	if len(r.IdentityFields) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(r.IdentityFields))
+	for _, field := range r.IdentityFields {
+		if field == "name" {
+			parts = append(parts, "name")
+			continue
+		}
+		if field == "id" {
+			parts = append(parts, "name")
+			continue
+		}
+		if !safeFieldPattern.MatchString(field) {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s')), '')", field))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "CONCAT_WS('/', " + strings.Join(parts, ", ") + ")"
 }
 
 // Register 注册 /api/<module>/<resource> 系列路由。
@@ -206,6 +401,11 @@ func parseListQuery(c *app.RequestContext, r *Resource) ListQuery {
 			q.Filters[f] = v
 		}
 	}
+	if r.ClusterScoped {
+		if v := strings.TrimSpace(string(c.Query("cluster"))); v != "" {
+			q.Filters[clusterField(r)] = v
+		}
+	}
 	return q
 }
 
@@ -228,12 +428,20 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	q := parseListQuery(c, r)
+	allowed, restrictedCluster := middleware.ClusterScopeFromRequest(c)
+	if r.ClusterScoped && restrictedCluster {
+		if cluster := q.Filters[clusterField(r)]; cluster != "" && !allowed[cluster] {
+			response.Fail(c, http.StatusForbidden, "当前账号无权访问集群 "+cluster)
+			return
+		}
+	}
 
 	if r.ExternalList != nil {
 		res, handled, err := r.ExternalList(ctx, q)
 		if err != nil {
 			logger.Printf("[%s] 外置检索失败，回退 MySQL: %v", rg.module, err)
 		} else if handled {
+			res.Rows, res.Total = filterClusterRows(r, allowed, restrictedCluster, res.Rows, res.Total)
 			response.List(c, res.Rows, res.Total, q.Page, q.PageSize)
 			return
 		}
@@ -246,6 +454,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 		if raw, ok := rg.cache.Get(ctx, cacheKey); ok {
 			var cached ListResult
 			if err := json.Unmarshal([]byte(raw), &cached); err == nil {
+				cached.Rows, cached.Total = filterClusterRows(r, allowed, restrictedCluster, cached.Rows, cached.Total)
 				response.List(c, cached.Rows, cached.Total, q.Page, q.PageSize)
 				return
 			}
@@ -254,12 +463,42 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 
 	where := []string{"1=1"}
 	args := make([]any, 0, 4)
+	if r.ClusterScoped && restrictedCluster && len(allowed) > 0 {
+		allowedList := make([]string, 0, len(allowed))
+		for name := range allowed {
+			allowedList = append(allowedList, name)
+		}
+		sort.Strings(allowedList)
+		placeholders := make([]string, 0, len(allowedList))
+		for _, name := range allowedList {
+			placeholders = append(placeholders, "?")
+			args = append(args, name)
+		}
+		if clusterField(r) == "name" {
+			where = append(where, "name IN ("+strings.Join(placeholders, ",")+")")
+		} else {
+			where = append(where, "JSON_UNQUOTE(JSON_EXTRACT(data, '$."+clusterField(r)+"')) IN ("+strings.Join(placeholders, ",")+")")
+		}
+	}
 	if q.Keyword != "" {
 		like := "%" + escapeLike(q.Keyword) + "%"
-		where = append(where, "(name LIKE ? OR CAST(data AS CHAR CHARACTER SET utf8mb4) LIKE ?)")
-		args = append(args, like, like)
+		conditions := []string{"name LIKE ?"}
+		args = append(args, like)
+		seen := map[string]bool{"name": true}
+		for _, field := range r.Search {
+			if seen[field] || !safeFieldPattern.MatchString(field) || contains(r.Hidden, field) {
+				continue
+			}
+			seen[field] = true
+			conditions = append(conditions, fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s')) LIKE ?", field))
+			args = append(args, like)
+		}
+		where = append(where, "("+strings.Join(conditions, " OR ")+")")
 	}
 	for _, f := range r.Filter {
+		if !safeFieldPattern.MatchString(f) {
+			continue
+		}
 		if v := q.Filters[f]; v != "" {
 			where = append(where, fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s')) = ?", f))
 			args = append(args, v)
@@ -275,7 +514,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 	}
 
 	orderSQL := "id ASC"
-	if q.SortField != "" && q.SortOrder != "" {
+	if q.SortField != "" && q.SortOrder != "" && safeFieldPattern.MatchString(q.SortField) {
 		expr := fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s'))", q.SortField)
 		if contains(r.Numeric, q.SortField) {
 			expr = fmt.Sprintf("CAST(%s AS DECIMAL(20,4))", expr)
@@ -323,6 +562,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 			rg.cache.Set(ctx, cacheKey, string(raw), cacheTTL)
 		}
 	}
+	rows, total = filterClusterRows(r, allowed, restrictedCluster, rows, total)
 	response.List(c, rows, total, q.Page, q.PageSize)
 }
 
@@ -353,6 +593,12 @@ func (rg *Registry) Get(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusInternalServerError, "数据格式错误")
 		return
 	}
+	if r.ClusterScoped {
+		if err := requireClusterAccess(c, r, nil, item, false); err != nil {
+			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
+	}
 	response.OK(c, item)
 }
 
@@ -368,8 +614,40 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	delete(body, "_id")
+	if r.ClusterScoped {
+		field := clusterField(r)
+		if cluster := strings.TrimSpace(string(c.Query("cluster"))); cluster != "" && valueString(body[field]) == "" {
+			body[field] = cluster
+		}
+	}
+	if ns, ok := body["namespace"]; ok && isSystemNamespace(ns) {
+		response.Fail(c, http.StatusForbidden, "系统命名空间组件不允许通过接口创建")
+		return
+	}
+	if r.ValidateCreate != nil {
+		if err := r.ValidateCreate(ctx, rg.db, body); err != nil {
+			response.Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if r.BeforeWrite != nil {
 		r.BeforeWrite(body)
+	}
+	if r.BeforeCreate != nil {
+		if err := r.BeforeCreate(ctx, body); err != nil {
+			status := http.StatusBadRequest
+			if strings.Contains(err.Error(), "暂不可用") {
+				status = http.StatusServiceUnavailable
+			}
+			response.Fail(c, status, err.Error())
+			return
+		}
+	}
+	if r.ClusterScoped {
+		if err := requireClusterAccess(c, r, map[string]string{clusterField(r): valueString(body[clusterField(r)])}, body, false); err != nil {
+			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
 	}
 	name := r.nameOf(body)
 	if name == "" && r.NameField == "id" {
@@ -388,6 +666,10 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 	}
 	res, err := rg.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO `%s` (name, data) VALUES (?, ?)", r.table()), name, raw)
 	if err != nil {
+		if isDuplicateKeyError(err) {
+			response.Fail(c, http.StatusConflict, "同类资源已存在，请勿重复创建")
+			return
+		}
 		response.Fail(c, http.StatusInternalServerError, "创建失败")
 		logger.Printf("[%s] create %s: %v", rg.module, r.table(), err)
 		return
@@ -415,9 +697,6 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	delete(body, "_id")
-	if r.BeforeWrite != nil {
-		r.BeforeWrite(body)
-	}
 
 	var oldRaw []byte
 	err = rg.db.QueryRowContext(ctx, fmt.Sprintf("SELECT data FROM `%s` WHERE id = ?", r.table()), id).Scan(&oldRaw)
@@ -431,6 +710,43 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 	}
 	current := map[string]any{}
 	_ = json.Unmarshal(oldRaw, &current)
+	if isSystemNamespace(current["namespace"]) ||
+		(func() bool {
+			ns, ok := body["namespace"]
+			return ok && isSystemNamespace(ns)
+		})() {
+		response.Fail(c, http.StatusForbidden, "系统组件只允许只读访问")
+		return
+	}
+	if r.ValidateUpdate != nil {
+		if err := r.ValidateUpdate(ctx, rg.db, id, current, body); err != nil {
+			response.Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if r.BeforeWrite != nil {
+		r.BeforeWrite(body)
+	}
+	if r.BeforeUpdate != nil {
+		if err := r.BeforeUpdate(ctx, id, current, body); err != nil {
+			status := http.StatusBadRequest
+			if strings.Contains(err.Error(), "暂不可用") {
+				status = http.StatusServiceUnavailable
+			}
+			response.Fail(c, status, err.Error())
+			return
+		}
+	}
+	if r.ClusterScoped {
+		if err := requireClusterAccess(c, r, nil, current, false); err != nil {
+			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
+		if field := clusterField(r); valueString(body[field]) != "" && valueString(body[field]) != valueString(current[field]) {
+			response.Fail(c, http.StatusBadRequest, "不允许修改记录所属集群")
+			return
+		}
+	}
 	for k, v := range body {
 		if v == nil {
 			delete(current, k)
@@ -448,6 +764,10 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	if _, err := rg.db.ExecContext(ctx, fmt.Sprintf("UPDATE `%s` SET name = ?, data = ? WHERE id = ?", r.table()), name, merged, id); err != nil {
+		if isDuplicateKeyError(err) {
+			response.Fail(c, http.StatusConflict, "更新后会与现有资源标识重复")
+			return
+		}
 		response.Fail(c, http.StatusInternalServerError, "更新失败")
 		logger.Printf("[%s] update %s: %v", rg.module, r.table(), err)
 		return
@@ -467,6 +787,50 @@ func (rg *Registry) Delete(ctx context.Context, c *app.RequestContext) {
 	if !ok {
 		response.Fail(c, http.StatusBadRequest, "无效的 ID")
 		return
+	}
+	var raw []byte
+	err := rg.db.QueryRowContext(ctx, fmt.Sprintf("SELECT data FROM `%s` WHERE id = ?", r.table()), id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		response.Fail(c, http.StatusNotFound, "记录不存在")
+		return
+	}
+	if err != nil {
+		response.Fail(c, http.StatusInternalServerError, "查询失败")
+		return
+	}
+	if isProtectedRow(raw) {
+		response.Fail(c, http.StatusForbidden, "系统组件不允许删除")
+		return
+	}
+	if r.ClusterScoped {
+		current := map[string]any{}
+		_ = json.Unmarshal(raw, &current)
+		if err := requireClusterAccess(c, r, nil, current, false); err != nil {
+			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+	if r.BeforeDelete != nil || r.BeforeDeleteDB != nil {
+		current := map[string]any{}
+		if json.Unmarshal(raw, &current) == nil {
+			if r.BeforeDelete != nil {
+				if err := r.BeforeDelete(ctx, current); err != nil {
+					status := http.StatusBadRequest
+					if strings.Contains(err.Error(), "暂不可用") {
+						status = http.StatusServiceUnavailable
+					}
+					response.Fail(c, status, err.Error())
+					return
+				}
+			}
+			if r.BeforeDeleteDB != nil {
+				if err := r.BeforeDeleteDB(ctx, rg.db, id, current); err != nil {
+					logger.Printf("[%s] delete db cleanup %s: %v", rg.module, r.table(), err)
+					response.Fail(c, http.StatusInternalServerError, "清理关联数据失败")
+					return
+				}
+			}
+		}
 	}
 	res, err := rg.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM `%s` WHERE id = ?", r.table()), id)
 	if err != nil {
@@ -518,4 +882,75 @@ func stripHidden(item map[string]any, hidden []string) map[string]any {
 
 func escapeLike(s string) string {
 	return strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(s)
+}
+
+func isDuplicateKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate entry") || strings.Contains(msg, "error 1062")
+}
+
+func clusterField(r *Resource) string {
+	if strings.TrimSpace(r.ClusterField) != "" {
+		return strings.TrimSpace(r.ClusterField)
+	}
+	return "cluster"
+}
+
+func valueString(v any) string {
+	if v == nil {
+		return ""
+	}
+	s := strings.TrimSpace(fmt.Sprint(v))
+	if s == "<nil>" {
+		return ""
+	}
+	return s
+}
+
+// requireClusterAccess 对签名身份中的集群白名单做服务端兜底校验。
+// 网关已经做一次校验，这里仍然校验数据库中的记录所属集群，避免通过记录 ID 越权。
+func requireClusterAccess(c *app.RequestContext, r *Resource, filters map[string]string, record map[string]any, isUpdate bool) error {
+	allowed, restricted := middleware.ClusterScopeFromRequest(c)
+	if !restricted {
+		return nil
+	}
+	field := clusterField(r)
+	cluster := ""
+	if filters != nil {
+		cluster = valueString(filters[field])
+	}
+	if cluster == "" && record != nil {
+		cluster = valueString(record[field])
+	}
+	if cluster == "" {
+		return fmt.Errorf("当前账号为集群受限账号，无法确定目标集群")
+	}
+	if !allowed[cluster] {
+		return fmt.Errorf("当前账号无权访问集群 %s", cluster)
+	}
+	return nil
+}
+
+func filterClusterRows(r *Resource, allowed map[string]bool, restricted bool, rows []map[string]any, total int64) ([]map[string]any, int64) {
+	if !r.ClusterScoped || !restricted {
+		return rows, total
+	}
+	field := clusterField(r)
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		if allowed[valueString(row[field])] {
+			out = append(out, row)
+		}
+	}
+	if len(out) == len(rows) {
+		return out, total
+	}
+	return out, int64(len(out))
 }

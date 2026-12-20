@@ -1,7 +1,7 @@
 # KCloudDe 后端
 
 Kubernetes 管理平台后端：Go + Hertz（HTTP）+ Kitex（RPC）+ MySQL，按需接入 Redis / Kafka / Elasticsearch。
-前端在仓库根目录的 `kcloudde-web/`，本目录只放后端代码。
+前端在仓库根目录的 `kcloude-web/`，本目录放部署脚本、SQL 初始化脚本与历史文档。
 
 分析过程与选型依据见 [`docs/ANALYSIS_PROMPT.md`](../docs/ANALYSIS_PROMPT.md)。
 
@@ -37,30 +37,40 @@ gateway（Hertz，8080） ── Kitex RPC ──▶ security（Kitex，8881）
 | --- | --- | --- | --- |
 | MySQL | 是 | 所有模块的数据存储 | 服务启动失败 |
 | Redis | 否 | 通用列表查询缓存（15 秒 TTL + 版本号失效），写操作自增版本号 | 自动降级为直连 MySQL |
-| Kafka | 否 | 安全服务 `WriteAudit` 写入审计日志后异步发布 `kcloudde.audit` 事件 | 跳过发送，只落 MySQL |
-| Elasticsearch | 否 | 可观测性模块日志检索（`ES_URL` 配置后优先走 ES） | 回退 MySQL 查询 |
+| Kafka | 否 | 安全服务发布 `kcloudde.audit` 审计事件；可观测性服务消费 `kcloudde.alerts` 告警事件落库 | 跳过发送 / 消费，核心流程仍可用 |
+| Elasticsearch | 否 | 日志检索 `kcloudde-logs` 与审计日志检索 `kcloudde-audit`（`ES_URL` 配置后优先走 ES） | 回退 MySQL 查询 |
+| 登录限流 | 否 | 网关按 IP + 用户名统计失败次数（默认 1 分钟 10 次，拒绝返回 429） | 仅内存计数，多实例部署需改共享存储 |
 
 ## 目录结构
 
 ```
-backend/
-  common/           公共库（config, db, cache, mq, search, auth, response, crud, rpc）
-  idl/              Thrift IDL
-  kitex_gen/        Kitex 生成代码
-  gateway/          Hertz 网关（登录、鉴权、转发、总览聚合、审计）
-  services/
-    cluster/  workload/  network/  storage/  config/  security/
-    observability/  ops/  delivery/  operation/  system/
+backend/                       部署脚本与 SQL 初始化（各服务代码已迁移至根目录模块）
   deploy/
     docker-compose.yml         MySQL / Redis / Kafka / Elasticsearch
     mysql/init/01_schema.sql   建表脚本（自动生成）
-    mysql/init/02_seed.sql     初始化数据（自动生成）
-    scripts/gen-seed.mjs       从前端 mock 数据生成 SQL
+    mysql/init/02_seed.sql     最小初始化数据（自动生成）
+    scripts/gen-seed.mjs       生成建表与最小初始化 SQL
     scripts/hash-password.go   生成 bcrypt 密码哈希
-  scripts/run-all.sh  编译并启动全部模块
-  Makefile
-  .env.example
+    scripts/seed-es.go         将 MySQL 日志导入 ES（手动验证脚本）
+  scripts/run-all.sh           编译并启动全部模块（本地开发）
+  Makefile / .env.example
+
+kcloude-gateway/               Hertz 网关（登录、鉴权、授权、转发、总览聚合、审计）
+kcloude-auth/                  安全服务（用户/角色/租户/审计/检查 + Kitex RPC）
+kcloude-cluster/               集群、节点、运维任务
+kcloude-workload/              工作负载
+kcloude-network/               网络
+kcloude-storage/               存储
+kcloude-config/                配置与密钥、HPA
+kcloude-observability/         可观测性
+kcloude-ops/                   运维与容灾
+kcloude-delivery/              应用交付
+kcloude-operation/             运营
+kcloude-system/                系统设置
+kcloude-common/                公共库（config/db/cache/mq/search/auth/response/crud/middleware/netguard）
+kcloude-api/                   Thrift IDL 与 Kitex 生成代码
 ```
+
 
 ## 快速开始
 
@@ -79,10 +89,11 @@ REDIS_ADDR=127.0.0.1:16379 bash scripts/run-all.sh
 验证：
 
 ```bash
-# 登录（默认管理员 admin / admin123）
+# 首次启动会在 kcloude-auth 日志中输出 admin 的一次性随机初始密码；
+# 也可在首次启动前设置 ADMIN_PASSWORD 指定初始密码。
 curl -s -X POST http://127.0.0.1:8080/api/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"admin123"}'
+  -d '{"username":"admin","password":"<首次启动日志中的管理员密码>"}'
 
 TOKEN=<上一步返回的 token>
 
@@ -116,12 +127,27 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `MYSQL_DSN` | `root:root@tcp(127.0.0.1:13306)/kcloudde?...` | MySQL 连接串 |
+| `APP_ENV` | `dev` | 设为 `prod` 时强制校验 JWT 密钥等生产配置 |
 | `JWT_SECRET` | `kcloudde-dev-secret-change-me` | JWT 签名密钥，生产必须修改 |
+| `INTERNAL_TOKEN` | `kcloude-internal-dev-token` | 网关访问内部服务的共享令牌，生产必须修改 |
+| `KUBECONFIG_ENC_KEY` | 派生自 `JWT_SECRET` | 加密保存集群 kubeconfig 的密钥，生产建议单独设置 |
+| `ALLOW_PRIVATE_WEBHOOKS` | 空 | 仅本地联调设为 `1`，允许 Webhook 访问 127.0.0.1/内网地址（生产禁止） |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | 空 / `587` | 邮件通知渠道 SMTP 配置；未配置时邮件测试返回 501 |
+| `SVC_CLUSTER` | `http://127.0.0.1:9001` | 服务间获取集群凭据/列表时使用的 cluster 服务地址 |
 | `GATEWAY_LISTEN` | `127.0.0.1:8080` | 网关监听地址 |
 | `SECURITY_RPC_ADDR` | `127.0.0.1:8881` | 安全服务 Kitex 地址 |
 | `REDIS_ADDR` | 空 | Redis 地址，设置后启用列表缓存 |
-| `KAFKA_BROKERS` | 空 | 逗号分隔，设置后发布审计事件 |
+| `KAFKA_BROKERS` | 空 | 逗号分隔，设置后发布审计事件并消费告警事件 |
+| `KCLOUDE_ALERT_TOPIC` | `kcloudde.alerts` | 告警事件 Kafka topic（JSON：rule/target/cluster/severity/value/status/time） |
+| `KCLOUDE_LOG_TOPIC` | `kcloudde.logs` | 日志 Kafka topic（JSON：pod/level/msg/time/cluster/id），消费者写入 MySQL + ES |
+| `PROMETHEUS_URL` | 空 | 配置后启用告警规则自动评估与表达式测试（Prometheus `/api/v1/query`） |
+| `ALERT_EVAL_INTERVAL` | `30s` | 告警规则评估周期 |
+| `PRICE_CPU_CORE_HOUR` / `PRICE_MEM_GIB_HOUR` / `PRICE_STORAGE_GIB_MONTH` | `0.50` / `0.05` / `0.20` | 成本计量单价（元），按租户命名空间资源 request 估算 |
+| `METERING_INTERVAL` | `5m` | 成本计量定时刷新周期 |
+| `GITOPS_ALLOW_LOCAL` | 空 | 仅本地联调设为 `1`，允许 GitOps 使用本地路径/`file://` 仓库 |
 | `ES_URL` / `ES_INDEX` | 空 / `kcloudde-logs` | ES 地址与日志索引 |
+| `ES_AUDIT_INDEX` | `kcloudde-audit` | 审计日志 ES 索引（写入幂等，启动时自动回填历史数据） |
+| `LOGIN_MAX_FAILURES` / `LOGIN_RATE_WINDOW` | `10` / `1m` | 网关登录失败限流阈值与时间窗口 |
 | `<MODULE>_LISTEN` | 见上表 | 覆盖单个模块监听地址，如 `CLUSTER_LISTEN` |
 
 ## 接口约定
@@ -145,27 +171,35 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 其他接口响应为 `{ "code": 0, "message": "ok", "data": ... }`；出错时 HTTP 状态码与 `code` 一致。
 
 - 登录：`POST /api/auth/login`，返回 `{ token, user }`；其余接口需带 `Authorization: Bearer <token>`。
+- 授权：`platform-admin`/`admin` 拥有全部权限；`developer` 可写常规业务模块；其他角色只读（只读动作 POST 除外）；用户、角色、系统设置、开放 API 与集群导入仅管理员可写。
+- 直接访问内部服务端口需携带 `X-Internal-Token` 请求头；正常请求应全部经由网关。
 - 网关对非 GET 的成功请求异步调用 Kitex `WriteAudit` 写审计日志。
 - `users` 资源隐藏 `passwordHash`；创建/更新时传 `password` 会自动用 bcrypt 加密。
 
 ## 数据初始化与重新生成
 
-`deploy/mysql/init/01_schema.sql`、`02_seed.sql` 由脚本从前端 mock 数据生成：
+`deploy/mysql/init/01_schema.sql`、`02_seed.sql` 由脚本生成，仅包含表结构、管理员账号和基础配置，业务数据由真实 kubeconfig 导入：
 
 ```bash
 cd backend && make seed
 ```
 
-修改 mock 数据或默认管理员密码后重新生成，并重新初始化 MySQL（会清空已有数据，按需执行）：
+初始化 SQL 不再写入固定管理员口令；清空数据后首次启动安全服务会生成一次性密码：
 
 ```bash
 docker compose -f deploy/docker-compose.yml down -v
 docker compose -f deploy/docker-compose.yml up -d mysql redis
 ```
 
-## 已知取舍与后续
+## 已实现与后续演进
 
-- 当前数据为 mock 摘要，尚未接入真实 Kubernetes API；后续需要为各模块增加 informer / 同步任务，把集群对象写入对应表。
-- 审计日志的 ES 检索、告警事件消费、登录限流尚未实现；Redis 只用于列表缓存。
-- 通用 CRUD 适用于列表型资源；升级集群、备份恢复、GitOps 同步等动作类接口应作为各模块的自定义接口补充。
-- 生产部署需替换 JWT 密钥、启用 HTTPS、给每个服务配置独立数据库账号并限制网络访问。
+已实现：
+- 审计日志支持 ES 检索与异步双写，启动时自动回填历史数据，ES 异常自动回退 MySQL。
+- 可观测性服务消费 Kafka 告警事件（`KCLOUDE_ALERT_TOPIC`）并幂等写入告警事件表。
+- 网关登录失败限流（`LOGIN_MAX_FAILURES` / `LOGIN_RATE_WINDOW` 可配置，成功登录自动清零）。
+- 集群支持真实 kubeconfig 导入并通过 kubectl 同步节点、工作负载、网络、配置、存储等资源。
+
+后续演进（需要外部基础设施）：
+- 各业务模块逐步接入 Kubernetes informer / watch 实时同步，替代手动导入触发同步；当前已接入的资源动作会通过 client-go 写回真实 K8s 集群。
+- Helm 安装/升级/回滚、SSO（OIDC/LDAP/SAML）、短信、漏洞扫描、OPA/Kyverno 准入、交互式 Pod 终端、Argo Rollouts/蓝绿金丝雀等能力需要对应外部组件或产品契约，当前页面与接口会明确拒绝而不伪造成功。
+- 生产部署需替换 JWT 密钥、启用 HTTPS、给每个服务配置独立数据库账号并限制网络访问；多实例网关的登录限流建议切换为 Redis 共享计数。

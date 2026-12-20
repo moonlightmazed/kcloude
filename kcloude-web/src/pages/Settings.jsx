@@ -1,42 +1,43 @@
 import { useEffect, useState } from 'react'
 import { Button, Form, Input, Switch, Select, Tabs, message, Table, Tag, Modal } from 'antd'
-import { SaveOutlined, SafetyCertificateOutlined, ApiOutlined, BellOutlined, SettingOutlined, KeyOutlined } from '@ant-design/icons'
+import { SaveOutlined, SafetyCertificateOutlined, ApiOutlined, BellOutlined, SettingOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons'
 import { PageHead, Panel, StatusTag } from '../components/ui.jsx'
-import { loadSettings, saveSettings } from '../api/settings.js'
-
-const defaultChannels = [
-  { name: '企业微信机器人', type: '企业微信', target: '运维告警群', enabled: true, test: '成功' },
-  { name: '邮件通知', type: '邮件', target: 'ops@example.com', enabled: true, test: '成功' },
-  { name: '短信网关', type: '短信', target: '值班手机号（3 人）', enabled: true, test: '成功' },
-  { name: 'Webhook', type: 'Webhook', target: 'https://hooks.example.com/kube', enabled: false, test: '-' },
-]
-
-const defaultTokens = [
-  { name: 'CI 流水线', token: 'km_****_8f3a', scope: 'workloads:write, releases:write', createdAt: '2026-11-02 10:00:00', expires: '2027-05-02', status: 'Active' },
-  { name: '监控集成', token: 'km_****_2c11', scope: 'metrics:read, alerts:read', createdAt: '2026-10-15 09:20:00', expires: '永不', status: 'Active' },
-  { name: '旧版脚本', token: 'km_****_9d02', scope: '*', createdAt: '2026-03-01 14:00:00', expires: '2026-09-01', status: 'Disabled' },
-]
+import { loadSettings, saveSettings, testNotification, fetchApiTokens, createApiToken, revokeApiToken, fetchLicense, saveLicense, removeLicense, testWebhook } from '../api/settings.js'
+import { listResource } from '../api/client.js'
 
 export default function Settings() {
   const [basicForm] = Form.useForm()
   const [authForm] = Form.useForm()
   const [tab, setTab] = useState('basic')
-  const [settings, setSettings] = useState({})
-  const [channels, setChannels] = useState(defaultChannels)
-  const [tokens, setTokens] = useState(defaultTokens)
+  const [channels, setChannels] = useState([])
+  const [tokens, setTokens] = useState([])
+  const [clusters, setClusters] = useState([])
+  const [license, setLicense] = useState({ edition: '未配置', expires: '-', daysLeft: null, status: '未配置', nodes: '-', users: '-', features: [] })
   const [webhookOpen, setWebhookOpen] = useState(false)
   const [webhookUrl, setWebhookUrl] = useState('')
+  const [webhookTesting, setWebhookTesting] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [channelOpen, setChannelOpen] = useState(false)
+  const [channelForm] = Form.useForm()
+  const [savingChannel, setSavingChannel] = useState(false)
+  const [licenseOpen, setLicenseOpen] = useState(false)
+  const [licenseForm] = Form.useForm()
+  const [savingLicense, setSavingLicense] = useState(false)
 
   useEffect(() => {
     let alive = true
+    fetchLicense()
+      .then((data) => { if (alive) setLicense((prev) => ({ ...prev, ...data })) })
+      .catch(() => {})
+    listResource('cluster', 'clusters', { page: 1, pageSize: 100 })
+      .then((r) => { if (alive) setClusters(r.data || []) })
+      .catch(() => {})
     loadSettings()
       .then((map) => {
         if (!alive) return
-        setSettings(map)
         basicForm.setFieldsValue({
           platformName: map.platformName?.value ?? 'KubeMan',
-          defaultCluster: map.defaultCluster?.value ?? 'prod-sh',
+          defaultCluster: map.defaultCluster?.value ?? '',
           sessionTimeout: map.sessionTimeout?.value ?? '8 小时',
           auditRetention: map.auditRetention?.value ?? '365 天',
           autoRefresh: map.autoRefresh?.value ?? true,
@@ -45,25 +46,27 @@ export default function Settings() {
           passwordPolicy: map.passwordPolicy?.value ?? '强',
           mfa: map.mfa?.value ?? true,
           oidc: map.oidc?.value ?? true,
-          oidcIssuer: map.oidcIssuer?.value ?? 'https://sso.example.com/realms/main',
+          oidcIssuer: map.oidcIssuer?.value ?? '',
           ldap: map.ldap?.value ?? false,
           admission: map.admission?.value ?? true,
         })
         if (Array.isArray(map.notifyChannels?.value)) setChannels(map.notifyChannels.value)
-        if (Array.isArray(map.apiTokens?.value)) setTokens(map.apiTokens.value)
         if (map.webhookUrl?.value) setWebhookUrl(map.webhookUrl.value)
       })
+      .catch(() => {})
+    fetchApiTokens()
+      .then((list) => { if (alive) setTokens(list) })
       .catch(() => {})
     return () => {
       alive = false
     }
   }, [basicForm, authForm])
 
-  const saveBasic = async (values) => {
+  const saveSection = async (values, category, label) => {
     setSaving(true)
     try {
-      await saveSettings(values, 'basic')
-      message.success('基础设置已保存')
+      await saveSettings(values, category)
+      message.success(`${label}已保存`)
     } catch (err) {
       message.error(err.message || '保存失败')
     } finally {
@@ -71,39 +74,78 @@ export default function Settings() {
     }
   }
 
-  const saveAuth = async (values) => {
-    setSaving(true)
-    try {
-      await saveSettings(values, 'auth')
-      message.success('认证设置已保存')
-    } catch (err) {
-      message.error(err.message || '保存失败')
-    } finally {
-      setSaving(false)
-    }
-  }
+  const saveBasic = (values) => saveSection(values, 'basic', '基础设置')
+  const saveAuth = (values) => saveSection(values, 'auth', '认证设置')
 
   const sendTest = async (row) => {
     try {
-      const next = channels.map((c) => (c.name === row.name ? { ...c, test: '成功' } : c))
-      await saveSettings({ notifyChannels: next }, 'notify')
-      setChannels(next)
+      const res = await testNotification(row)
+      setChannels(Array.isArray(res.channels) ? res.channels : channels.map((c) => (c.name === row.name ? { ...c, test: '成功' } : c)))
       message.success(`测试消息已通过「${row.name}」发送`)
     } catch (err) {
       message.error(err.message || '发送失败')
     }
   }
 
+  const submitChannel = async () => {
+    let v
+    try {
+      v = await channelForm.validateFields()
+    } catch {
+      return
+    }
+    const name = v.name.trim()
+    const target = v.target.trim()
+    if (v.type === '邮件' && !target.includes('@')) {
+      message.warning('邮件通知目标必须是邮箱地址')
+      return
+    }
+    if (v.type === 'Webhook' && !/^https?:\/\//.test(target)) {
+      message.warning('Webhook 目标必须是 http(s) 地址')
+      return
+    }
+    if (channels.some((c) => c.name === name)) {
+      message.warning('渠道名称已存在')
+      return
+    }
+    setSavingChannel(true)
+    try {
+      const next = [...channels, { name, type: v.type, target, enabled: v.enabled !== false, test: '-' }]
+      await saveSettings({ notifyChannels: next }, 'notify')
+      setChannels(next)
+      message.success('通知渠道已添加')
+      setChannelOpen(false)
+      channelForm.resetFields()
+    } catch (err) {
+      message.error(err.message || '添加失败')
+    } finally {
+      setSavingChannel(false)
+    }
+  }
+
+  const removeChannel = async (row) => {
+    try {
+      const next = channels.filter((c) => c.name !== row.name)
+      await saveSettings({ notifyChannels: next }, 'notify')
+      setChannels(next)
+      message.success('通知渠道已删除')
+    } catch (err) {
+      message.error(err.message || '删除失败')
+    }
+  }
+
   const createToken = async () => {
     try {
-      const suffix = Math.random().toString(16).slice(2, 6)
-      const now = new Date().toLocaleString('sv-SE')
-      const next = [
-        ...tokens,
-        { name: `API Token ${tokens.length + 1}`, token: `km_****_${suffix}`, scope: '*', createdAt: now, expires: '永不', status: 'Active' },
-      ]
-      await saveSettings({ apiTokens: next }, 'api')
-      setTokens(next)
+      const res = await createApiToken({ name: `API Token ${tokens.length + 1}`, scope: 'developer', clusters: '全部', expires: '永不' })
+      setTokens(Array.isArray(res.tokens) ? res.tokens : [...tokens, res.token].filter(Boolean))
+      if (res.rawToken) {
+        Modal.info({
+          title: 'API Token（仅显示一次，请及时保存）',
+          width: 560,
+          okText: '我已保存',
+          content: <div className="mono" style={{ wordBreak: 'break-all', marginTop: 8 }}>{res.rawToken}</div>,
+        })
+      }
       message.success('已创建 API Token')
     } catch (err) {
       message.error(err.message || '创建失败')
@@ -112,9 +154,8 @@ export default function Settings() {
 
   const revokeToken = async (row) => {
     try {
-      const next = tokens.map((t) => (t.token === row.token ? { ...t, status: 'Disabled' } : t))
-      await saveSettings({ apiTokens: next }, 'api')
-      setTokens(next)
+      const res = await revokeApiToken(row.token)
+      setTokens(Array.isArray(res.tokens) ? res.tokens : tokens.map((t) => (t.token === row.token ? { ...t, status: 'Disabled' } : t)))
       message.success('已吊销')
     } catch (err) {
       message.error(err.message || '吊销失败')
@@ -122,13 +163,93 @@ export default function Settings() {
   }
 
   const saveWebhook = async () => {
+    const url = webhookUrl.trim()
+    if (url && !/^https?:\/\//.test(url)) {
+      message.warning('Webhook 地址必须以 http:// 或 https:// 开头')
+      return
+    }
     try {
-      await saveSettings({ webhookUrl: webhookUrl.trim() }, 'api')
-      message.success('Webhook 订阅已保存')
+      await saveSettings({ webhookUrl: url }, 'api')
+      setWebhookUrl(url)
+      message.success(url ? 'Webhook 订阅已保存' : 'Webhook 订阅已取消')
       setWebhookOpen(false)
     } catch (err) {
       message.error(err.message || '保存失败')
     }
+  }
+
+  const sendWebhookTest = async () => {
+    const url = webhookUrl.trim()
+    if (!/^https?:\/\//.test(url)) {
+      message.warning('请输入 http(s) Webhook 地址')
+      return
+    }
+    setWebhookTesting(true)
+    try {
+      const res = await testWebhook(url)
+      message.success(`Webhook 测试成功（HTTP ${res.status || 200}）`)
+    } catch (err) {
+      message.error(err.message || 'Webhook 测试失败')
+    } finally {
+      setWebhookTesting(false)
+    }
+  }
+
+  const openLicense = () => {
+    licenseForm.setFieldsValue({
+      edition: license.edition && license.edition !== '未配置' ? license.edition : '企业版',
+      expires: license.expires && license.expires !== '-' ? license.expires : '',
+      nodes: license.nodes && license.nodes !== '-' ? license.nodes : '',
+      users: license.users && license.users !== '-' ? license.users : '',
+      features: (license.features || []).join('\n'),
+    })
+    setLicenseOpen(true)
+  }
+
+  const submitLicense = async () => {
+    let v
+    try {
+      v = await licenseForm.validateFields()
+    } catch {
+      return
+    }
+    setSavingLicense(true)
+    try {
+      const res = await saveLicense({
+        edition: v.edition,
+        expires: v.expires || '-',
+        nodes: v.nodes || '-',
+        users: v.users || '-',
+        features: v.features || '',
+      })
+      setLicense((prev) => ({ ...prev, ...res }))
+      message.success('许可证已导入')
+      setLicenseOpen(false)
+    } catch (err) {
+      message.error(err.message || '导入许可证失败')
+    } finally {
+      setSavingLicense(false)
+    }
+  }
+
+  const clearLicense = () => {
+    Modal.confirm({
+      title: '移除许可证',
+      content: '确定移除当前许可证配置吗？',
+      okText: '确认移除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          const res = await removeLicense()
+          setLicense((prev) => ({ ...prev, ...res }))
+          message.success('许可证已移除')
+        } catch (err) {
+          message.error(err.message || '移除许可证失败')
+          throw err
+        }
+      },
+    })
   }
 
   return (
@@ -155,7 +276,7 @@ export default function Settings() {
           >
             <Form.Item label="平台名称" name="platformName"><Input /></Form.Item>
             <Form.Item label="默认集群" name="defaultCluster">
-              <Select options={['prod-sh', 'prod-bj', 'staging', 'dev'].map((v) => ({ label: v, value: v }))} />
+              <Select placeholder="选择真实集群" options={clusters.map((c) => ({ label: c.name, value: c.id || c.name }))} />
             </Form.Item>
             <Form.Item label="会话超时" name="sessionTimeout"><Input /></Form.Item>
             <Form.Item label="审计日志留存" name="auditRetention"><Input /></Form.Item>
@@ -177,29 +298,56 @@ export default function Settings() {
           </Form>
         )}
         {tab === 'notify' && (
-          <Table
-            rowKey="name"
-            size="middle"
-            pagination={false}
-            dataSource={channels}
-            columns={[
-              { title: '渠道名称', dataIndex: 'name', render: (v) => <b>{v}</b> },
-              { title: '类型', dataIndex: 'type', render: (v) => <span className="tag-soft">{v}</span> },
-              { title: '目标', dataIndex: 'target' },
-              { title: '状态', dataIndex: 'enabled', render: (v) => (v ? <StatusTag value="Active" /> : <StatusTag value="Disabled" />) },
-              { title: '最近测试', dataIndex: 'test' },
-              { title: '操作', key: 'op', render: (_, r) => <Button type="link" size="small" onClick={() => sendTest(r)}>发送测试</Button> },
-            ]}
-          />
+          <>
+            <div className="toolbar">
+              <Button type="primary" icon={<PlusOutlined />} onClick={() => setChannelOpen(true)}>添加渠道</Button>
+              <span className="muted" style={{ fontSize: 12 }}>共 {channels.length} 个通知渠道，保存后可发送测试消息</span>
+            </div>
+            <Table
+              rowKey="name"
+              size="middle"
+              pagination={false}
+              dataSource={channels}
+              columns={[
+                { title: '渠道名称', dataIndex: 'name', render: (v) => <b>{v}</b> },
+                { title: '类型', dataIndex: 'type', render: (v) => <span className="tag-soft">{v}</span> },
+                { title: '目标', dataIndex: 'target' },
+                { title: '状态', dataIndex: 'enabled', render: (v) => (v ? <StatusTag value="Active" /> : <StatusTag value="Disabled" />) },
+                { title: '最近测试', dataIndex: 'test' },
+                { title: '操作', key: 'op', render: (_, r) => (
+                  <div style={{ display: 'flex' }}>
+                    <Button type="link" size="small" onClick={() => sendTest(r)}>发送测试</Button>
+                    <Button type="link" size="small" danger onClick={() => removeChannel(r)}>删除</Button>
+                  </div>
+                ) },
+              ]}
+            />
+          </>
         )}
         {tab === 'license' && (
           <div style={{ maxWidth: 620 }}>
+            <div className="toolbar">
+              <Button type="primary" icon={<SafetyCertificateOutlined />} onClick={openLicense}>导入许可证</Button>
+              {license.edition !== '未配置' && <Button danger onClick={clearLicense}>移除授权</Button>}
+            </div>
             <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr', marginBottom: 14 }}>
-              <section className="panel mini-card"><div className="label"><SafetyCertificateOutlined /> 授权类型</div><div className="value">企业版</div><div className="foot">授权 64 个节点 · 不限用户</div></section>
-              <section className="panel mini-card"><div className="label"><KeyOutlined /> 到期时间</div><div className="value">2027-12-31</div><div className="foot">剩余 379 天 · <Tag color="green" bordered={false}>正常</Tag></div></section>
+              <section className="panel mini-card">
+                <div className="label"><SafetyCertificateOutlined /> 授权类型</div>
+                <div className="value">{license.edition || '未配置'}</div>
+                <div className="foot">授权 {license.nodes || '-'} · {license.users || '-'}</div>
+              </section>
+              <section className="panel mini-card">
+                <div className="label"><KeyOutlined /> 到期时间</div>
+                <div className="value">{license.expires || '-'}</div>
+                <div className="foot">
+                  {license.daysLeft != null ? `剩余 ${license.daysLeft} 天 · ` : ''}
+                  <Tag color={license.status === '有效' ? 'green' : license.status === '已过期' ? 'red' : 'default'} bordered={false}>{license.status || '未配置'}</Tag>
+                </div>
+              </section>
             </div>
             <Panel title="功能许可" icon={<SettingOutlined />}>
-              {['多集群管理', '多租户与计费', 'GitOps 与发布管理', '高级安全合规检查', '灾备与恢复演练', '工单与开放 API'].map((f) => (
+              {(license.features || []).length === 0 && <span className="muted">暂无功能许可信息</span>}
+              {(license.features || []).map((f) => (
                 <div key={f} className="status-row">
                   <span className="dot green" />
                   <span style={{ flex: 1 }}>{f}</span>
@@ -235,8 +383,30 @@ export default function Settings() {
         )}
       </div>
       <Modal title="Webhook 订阅" open={webhookOpen} onCancel={() => setWebhookOpen(false)} onOk={saveWebhook} okText="保存" cancelText="取消">
-        <div style={{ margin: '12px 0 6px' }}>事件 Webhook 地址</div>
-        <Input value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="https://hooks.example.com/kube" />
+        <div style={{ margin: '12px 0 6px' }}>事件 Webhook 地址（留空表示取消订阅）</div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <Input value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="https://example.com/webhook" />
+          <Button onClick={sendWebhookTest} loading={webhookTesting}>发送测试</Button>
+        </div>
+      </Modal>
+      <Modal title="导入许可证" open={licenseOpen} onCancel={() => setLicenseOpen(false)} onOk={submitLicense} confirmLoading={savingLicense} okText="导入" cancelText="取消" destroyOnClose>
+        <Form form={licenseForm} layout="vertical" style={{ marginTop: 12 }}>
+          <Form.Item label="授权类型" name="edition" rules={[{ required: true, message: '请输入授权类型' }]}><Input placeholder="例如 企业版" /></Form.Item>
+          <Form.Item label="到期时间" name="expires"><Input placeholder="YYYY-MM-DD，留空表示不限期" /></Form.Item>
+          <Form.Item label="授权节点数" name="nodes"><Input placeholder="例如 64 或不限" /></Form.Item>
+          <Form.Item label="授权用户数" name="users"><Input placeholder="例如 100 或不限" /></Form.Item>
+          <Form.Item label="功能许可（换行或逗号分隔）" name="features"><Input.TextArea rows={4} placeholder={'多集群管理\n多租户与计费'} /></Form.Item>
+        </Form>
+      </Modal>
+      <Modal title="添加通知渠道" open={channelOpen} onCancel={() => setChannelOpen(false)} onOk={submitChannel} confirmLoading={savingChannel} okText="保存" cancelText="取消" destroyOnClose>
+        <Form form={channelForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ type: '邮件', enabled: true }}>
+          <Form.Item label="渠道名称" name="name" rules={[{ required: true, message: '请输入渠道名称' }]}><Input placeholder="例如 运维告警群" /></Form.Item>
+          <Form.Item label="类型" name="type" rules={[{ required: true, message: '请选择类型' }]}>
+            <Select options={['邮件', '短信', '企业微信', 'Webhook'].map((x) => ({ label: x, value: x }))} />
+          </Form.Item>
+          <Form.Item label="目标" name="target" rules={[{ required: true, message: '请输入目标地址' }]}><Input placeholder="邮箱 / 手机号 / 群名 / http(s) 地址" /></Form.Item>
+          <Form.Item label="状态" name="enabled"><Select options={[{ label: '启用', value: true }, { label: '停用', value: false }]} /></Form.Item>
+        </Form>
       </Modal>
     </>
   )

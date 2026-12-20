@@ -6,16 +6,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/bcrypt"
 
 	"kcloude/kcloude-api/kitex_gen/common"
 	"kcloude/kcloude-api/kitex_gen/security"
 	"kcloude/kcloude-common/auth"
+	"kcloude/kcloude-common/cache"
 	"kcloude/kcloude-common/errcode"
+	kubeutil "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
 	"kcloude/kcloude-common/mq"
+	"kcloude/kcloude-common/search"
 )
 
 // Handler 实现 Kitex 生成的 SecurityService 接口。
@@ -23,6 +28,12 @@ type Handler struct {
 	DB       *sql.DB
 	Secret   string
 	Producer *mq.Producer
+	Cache    *cache.Client
+	ES       *search.Client
+	// SessionTTL 返回登录令牌有效期（由主程序从系统设置读取）。
+	SessionTTL func(ctx context.Context) time.Duration
+	// MFAEnforced 读取平台是否要求所有用户必须绑定 MFA。
+	MFAEnforced func(ctx context.Context) bool
 }
 
 func toUserInfo(username, name, email string, roles []string, clusters string, mfa bool, status string) *common.UserInfo {
@@ -66,6 +77,18 @@ func asBool(v any) bool {
 	return b
 }
 
+func asInt(v any) int {
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case int64:
+		return int(t)
+	}
+	return 0
+}
+
 // Login 校验用户名密码并签发 JWT。
 func (h *Handler) Login(ctx context.Context, req *security.LoginRequest) (*security.LoginResponse, error) {
 	if req == nil || req.Username == "" || req.Password == "" {
@@ -90,32 +113,63 @@ func (h *Handler) Login(ctx context.Context, req *security.LoginRequest) (*secur
 	if asString(user["status"]) != "Active" {
 		return &security.LoginResponse{Code: errcode.Forbidden, Message: "账号已被禁用"}, nil
 	}
+	if h.MFAEnforced != nil && h.MFAEnforced(ctx) && !asBool(user["mfa"]) && !strings.EqualFold(asString(user["username"]), "admin") {
+		return &security.LoginResponse{Code: errcode.Forbidden, Message: "平台已启用强制 MFA，请先完成 MFA 绑定"}, nil
+	}
 	hash := asString(user["passwordHash"])
 	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
 		return &security.LoginResponse{Code: errcode.Unauthorized, Message: "用户名或密码错误"}, nil
+	}
+	mfaEnabled := asBool(user["mfa"]) && asString(user["mfaSecretEnc"]) != ""
+	if mfaEnabled {
+		secret, err := kubeutil.DecryptSecret(asString(user["mfaSecretEnc"]))
+		if err != nil {
+			logger.Printf("[security] 解密 MFA 密钥失败: %v", err)
+			return &security.LoginResponse{Code: errcode.InternalError, Message: "MFA 配置异常，请联系管理员"}, nil
+		}
+		otpCode := strings.TrimSpace(req.Otp)
+		if otpCode == "" {
+			return &security.LoginResponse{Code: errcode.Unauthorized, Message: "请输入动态验证码"}, nil
+		}
+		if !totp.Validate(otpCode, secret) {
+			return &security.LoginResponse{Code: errcode.Unauthorized, Message: "动态验证码错误或已过期"}, nil
+		}
 	}
 
 	roles := toStrings(user["roles"])
 	info := toUserInfo(
 		asString(user["username"]), asString(user["name"]), asString(user["email"]),
-		roles, asString(user["clusters"]), asBool(user["mfa"]), asString(user["status"]),
+		roles, asString(user["clusters"]), mfaEnabled, asString(user["status"]),
 	)
+	ttl := 8 * time.Hour
+	if h.SessionTTL != nil {
+		if d := h.SessionTTL(ctx); d > 0 {
+			ttl = d
+		}
+	}
 	token, err := auth.Sign(h.Secret, auth.Claims{
-		Username: info.Username,
-		Name:     info.Name,
-		Email:    info.Email,
-		Roles:    roles,
-		Clusters: info.Clusters,
-		MFA:      info.Mfa,
-		Status:   info.Status,
-	}, 8*time.Hour)
+		Username:     info.Username,
+		Name:         info.Name,
+		Email:        info.Email,
+		Roles:        roles,
+		Clusters:     info.Clusters,
+		MFA:          info.Mfa,
+		Status:       info.Status,
+		TokenVersion: asInt(user["tokenVersion"]),
+	}, ttl)
 	if err != nil {
 		return &security.LoginResponse{Code: errcode.InternalError, Message: "签发令牌失败"}, nil
+	}
+	if _, err := h.DB.ExecContext(ctx,
+		"UPDATE `security_users` SET data = JSON_SET(data, '$.lastLogin', ?) WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.username')) = ?",
+		time.Now().Format("2006-01-02 15:04:05"), req.Username,
+	); err != nil {
+		logger.Printf("[security] update lastLogin: %v", err)
 	}
 	return &security.LoginResponse{Code: errcode.OK, Message: "ok", Token: token, User: info}, nil
 }
 
-// VerifyToken 校验令牌并返回用户信息。
+// VerifyToken 校验令牌，并结合数据库当前状态/令牌版本返回最新用户信息。
 func (h *Handler) VerifyToken(ctx context.Context, req *security.VerifyRequest) (*security.VerifyResponse, error) {
 	if req == nil || req.Token == "" {
 		return &security.VerifyResponse{Code: errcode.Unauthorized, Message: "缺少令牌"}, nil
@@ -124,10 +178,40 @@ func (h *Handler) VerifyToken(ctx context.Context, req *security.VerifyRequest) 
 	if err != nil {
 		return &security.VerifyResponse{Code: errcode.Unauthorized, Message: "令牌无效或已过期"}, nil
 	}
+	if claims.Username == "" {
+		return &security.VerifyResponse{Code: errcode.Unauthorized, Message: "令牌无效"}, nil
+	}
+	var raw []byte
+	err = h.DB.QueryRowContext(ctx,
+		"SELECT data FROM `security_users` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.username')) = ? ORDER BY id LIMIT 1",
+		claims.Username,
+	).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &security.VerifyResponse{Code: errcode.Unauthorized, Message: "用户不存在或已被删除"}, nil
+	}
+	if err != nil {
+		logger.Printf("[security] verify query: %v", err)
+		return &security.VerifyResponse{Code: errcode.InternalError, Message: "鉴权服务暂不可用"}, nil
+	}
+	user := map[string]any{}
+	if err := json.Unmarshal(raw, &user); err != nil {
+		return &security.VerifyResponse{Code: errcode.InternalError, Message: "用户数据异常"}, nil
+	}
+	if asString(user["status"]) != "Active" {
+		return &security.VerifyResponse{Code: errcode.Forbidden, Message: "账号已被禁用"}, nil
+	}
+	if asInt(user["tokenVersion"]) != claims.TokenVersion {
+		return &security.VerifyResponse{Code: errcode.Unauthorized, Message: "登录状态已失效，请重新登录"}, nil
+	}
+	roles := toStrings(user["roles"])
+	mfaEnabled := asBool(user["mfa"]) && asString(user["mfaSecretEnc"]) != ""
 	return &security.VerifyResponse{
 		Code:    0,
 		Message: "ok",
-		User:    toUserInfo(claims.Username, claims.Name, claims.Email, claims.Roles, claims.Clusters, claims.MFA, claims.Status),
+		User: toUserInfo(
+			asString(user["username"]), asString(user["name"]), asString(user["email"]),
+			roles, asString(user["clusters"]), mfaEnabled, asString(user["status"]),
+		),
 	}, nil
 }
 
@@ -137,7 +221,9 @@ func (h *Handler) WriteAudit(ctx context.Context, event *security.AuditEvent) (*
 		return &security.CommonResponse{Code: errcode.BadRequest, Message: "审计事件为空"}, nil
 	}
 	now := time.Now()
+	name := fmt.Sprintf("audit-%d", now.UnixNano())
 	entry := map[string]any{
+		"id":       name,
 		"time":     now.Format("2006-01-02 15:04:05"),
 		"user":     event.Actor,
 		"ip":       event.Ip,
@@ -148,12 +234,25 @@ func (h *Handler) WriteAudit(ctx context.Context, event *security.AuditEvent) (*
 		"detail":   event.Detail,
 	}
 	raw, _ := json.Marshal(entry)
-	name := fmt.Sprintf("audit-%d", now.UnixNano())
 	if _, err := h.DB.ExecContext(ctx,
 		"INSERT INTO `security_audit_logs` (name, data) VALUES (?, ?)", name, raw,
 	); err != nil {
 		logger.Printf("[security] write audit: %v", err)
 		return &security.CommonResponse{Code: errcode.InternalError, Message: "写入审计日志失败"}, nil
+	}
+	if h.Cache != nil {
+		h.Cache.Bump(ctx, "kcloudde:crud:security_audit_logs:ver")
+	}
+	if h.ES != nil {
+		es := h.ES
+		doc := entry
+		go func() {
+			idxCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := es.IndexDoc(idxCtx, name, doc); err != nil {
+				logger.Printf("[security] 审计日志写入 ES 失败: %v", err)
+			}
+		}()
 	}
 	h.Producer.Publish(event.Actor, map[string]any{
 		"type":      "audit",
@@ -166,5 +265,6 @@ func (h *Handler) WriteAudit(ctx context.Context, event *security.AuditEvent) (*
 		"result":    event.Result_,
 		"timestamp": now.UnixMilli(),
 	})
+	forwardAuditEntry(entry)
 	return &security.CommonResponse{Code: errcode.OK, Message: "ok"}, nil
 }

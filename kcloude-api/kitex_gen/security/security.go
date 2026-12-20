@@ -11,6 +11,7 @@ import (
 type LoginRequest struct {
 	Username string `thrift:"username,1" frugal:"1,default,string" json:"username"`
 	Password string `thrift:"password,2" frugal:"2,default,string" json:"password"`
+	Otp      string `thrift:"otp,3" frugal:"3,default,string" json:"otp"`
 }
 
 func NewLoginRequest() *LoginRequest {
@@ -27,11 +28,18 @@ func (p *LoginRequest) GetUsername() (v string) {
 func (p *LoginRequest) GetPassword() (v string) {
 	return p.Password
 }
+
+func (p *LoginRequest) GetOtp() (v string) {
+	return p.Otp
+}
 func (p *LoginRequest) SetUsername(val string) {
 	p.Username = val
 }
 func (p *LoginRequest) SetPassword(val string) {
 	p.Password = val
+}
+func (p *LoginRequest) SetOtp(val string) {
+	p.Otp = val
 }
 
 func (p *LoginRequest) String() string {
@@ -44,6 +52,7 @@ func (p *LoginRequest) String() string {
 var fieldIDToName_LoginRequest = map[int16]string{
 	1: "username",
 	2: "password",
+	3: "otp",
 }
 
 type LoginResponse struct {

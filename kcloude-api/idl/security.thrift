@@ -5,6 +5,7 @@ include "common.thrift"
 struct LoginRequest {
   1: string username
   2: string password
+  3: string otp
 }
 
 struct LoginResponse {

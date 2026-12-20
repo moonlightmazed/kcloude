@@ -1,26 +1,26 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Button, message, Modal, Form, Input, InputNumber } from 'antd'
 import { PlusOutlined, PlayCircleOutlined, DatabaseOutlined } from '@ant-design/icons'
-import { DataTablePage, PageHead, StatusTag, RowActions, Panel, ServerTable, doAction } from '../components/ui.jsx'
-import { createResource, listResource, resourceFetcher } from '../api/client'
+import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable, doAction, showActionOutput } from '../components/ui.jsx'
+import { createResource, request, resourceFetcher } from '../api/client'
+import { useAppStore } from '../store/useAppStore'
 
 const fetchBackups = resourceFetcher('ops', 'backups')
 
 export function Backup() {
   const showRepos = async () => {
     try {
-      const res = await listResource('ops', 'backups', { page: 1, pageSize: 100 })
-      const clusters = [...new Set(res.data.map((r) => r.cluster).filter(Boolean))]
-      const total = res.data.reduce((acc, r) => acc + (parseFloat(r.size) || 0), 0)
+      const res = await request('/ops/backup-repository')
+      const repo = res.data || {}
       Modal.info({
         title: '备份仓库',
         okText: '关闭',
         content: (
           <div style={{ marginTop: 8 }}>
-            <div className="kv-row"><span className="k">策略数量</span><span className="v">{res.data.length}</span></div>
-            <div className="kv-row"><span className="k">覆盖集群</span><span className="v">{clusters.join('、') || '-'}</span></div>
-            <div className="kv-row"><span className="k">备份总大小</span><span className="v">{total.toFixed(1)} GiB</span></div>
-            <div className="kv-row"><span className="k">存储位置</span><span className="v mono">s3://kcloudde-backup/</span></div>
+            <div className="kv-row"><span className="k">策略数量</span><span className="v">{repo.strategyCount ?? 0}</span></div>
+            <div className="kv-row"><span className="k">覆盖集群</span><span className="v">{(repo.clusters || []).join('、') || '-'}</span></div>
+            <div className="kv-row"><span className="k">备份总大小</span><span className="v">{Number(repo.totalSize || 0).toFixed(1)} GiB</span></div>
+            <div className="kv-row"><span className="k">存储位置</span><span className="v mono">{repo.location || '未配置'}</span></div>
           </div>
         ),
       })
@@ -38,7 +38,7 @@ export function Backup() {
     { title: '大小', dataIndex: 'size' },
     { title: '保留策略', dataIndex: 'retention' },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v === 'Paused' ? 'Paused' : v} /> },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" icon={<PlayCircleOutlined />} onClick={() => doAction('ops', 'backups', r, 'run', undefined, '已触发立即备份')}>立即备份</Button><RowActions items={['恢复演练', '查看备份记录', '编辑策略', '删除']} resource={{ module: 'ops', resource: 'backups', row: r }} actionMap={{ 恢复演练: 'restore' }} /></div> },
+    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" icon={<PlayCircleOutlined />} onClick={() => doAction('ops', 'backups', r, 'run', undefined, '已触发立即备份')}>立即备份</Button><RowActions items={['恢复演练', '暂停/启用', '查看备份记录', '编辑策略', '删除']} resource={{ module: 'ops', resource: 'backups', row: r }} actionMap={{ 恢复演练: 'restore', '暂停/启用': 'toggle' }} /></div> },
   ]
   return (
     <>
@@ -56,7 +56,7 @@ export function Backup() {
         createFields={[
           { name: 'name', label: '策略名称', required: true },
           { name: 'namespace', label: '范围（命名空间）', required: true, initialValue: 'default' },
-          { name: 'cluster', label: '集群', required: true, initialValue: 'prod-sh' },
+          { name: 'cluster', label: '集群', required: true, initialValue: useAppStore.getState().clusterId || '' },
           { name: 'schedule', label: '调度表达式', initialValue: '0 2 * * *' },
           { name: 'size', label: '大小', initialValue: '0 GiB' },
           { name: 'retention', label: '保留策略', initialValue: '保留 30 天' },
@@ -68,32 +68,19 @@ export function Backup() {
 }
 
 export function Inspection() {
-  const [result, setResult] = useState(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [form] = Form.useForm()
   const [stats, setStats] = useState({ total: 0, passed: 0, warnings: 0, failed: 0 })
 
-  useEffect(() => {
-    let alive = true
-    const load = () => {
-      listResource('ops', 'inspections', { page: 1, pageSize: 100 })
-        .then((res) => {
-          if (!alive) return
-          const rows = res.data
-          setStats({
-            total: rows.length,
-            passed: rows.reduce((acc, r) => acc + (Number(r.passed) || 0), 0),
-            warnings: rows.reduce((acc, r) => acc + (Number(r.warnings) || 0), 0),
-            failed: rows.reduce((acc, r) => acc + (Number(r.failed) || 0), 0),
-          })
-        })
-        .catch(() => {})
-    }
-    load()
-    window.addEventListener('kcloudde:data-changed', load)
-    return () => { alive = false; window.removeEventListener('kcloudde:data-changed', load) }
-  }, [])
+  const computeInspectionStats = (rows) => {
+    setStats({
+      total: rows.length,
+      passed: rows.reduce((acc, r) => acc + (Number(r.passed) || 0), 0),
+      warnings: rows.reduce((acc, r) => acc + (Number(r.warnings) || 0), 0),
+      failed: rows.reduce((acc, r) => acc + (Number(r.failed) || 0), 0),
+    })
+  }
   const submitCreate = async () => {
     let v
     try {
@@ -133,7 +120,7 @@ export function Inspection() {
     { title: '警告', dataIndex: 'warnings', render: (v) => <span style={{ color: v ? '#c5821e' : undefined, fontWeight: v ? 600 : 400 }}>{v}</span> },
     { title: '失败', dataIndex: 'failed', render: (v) => <span style={{ color: v ? '#d9534f' : undefined, fontWeight: v ? 600 : 400 }}>{v}</span> },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => setResult(r)}>查看报告</Button><RowActions items={['立即执行', '编辑调度', '删除']} resource={{ module: 'ops', resource: 'inspections', row: r }} actionMap={{ 立即执行: 'run' }} /></div> },
+    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => showActionOutput('ops', 'inspections', r, 'report', '巡检报告')}>查看报告</Button><RowActions items={['立即执行', '编辑调度', '删除']} resource={{ module: 'ops', resource: 'inspections', row: r }} actionMap={{ 立即执行: 'run' }} /></div> },
   ]
   return (
     <>
@@ -149,17 +136,8 @@ export function Inspection() {
         <section className="panel mini-card"><div className="label">失败项</div><div className="value" style={{ color: '#d9534f' }}>{stats.failed}</div><div className="foot">各任务失败项合计</div></section>
       </div>
       <div className="panel table-panel">
-        <ServerTable module="ops" resource="inspections" columns={columns} pagination={false} />
+        <ServerTable module="ops" resource="inspections" columns={columns} pagination={false} onData={computeInspectionStats} />
       </div>
-      {result && (
-        <Panel title={`巡检报告 · ${result.name}`} style={{ marginTop: 14 }} extra={<Button size="small" onClick={() => setResult(null)}>关闭</Button>}>
-          <div className="timeline-list">
-            <div className="timeline-item"><span className="timeline-time">通过 {result.passed} 项</span><div>组件健康、etcd 延迟、CoreDNS、CNI、CSI 均正常。</div></div>
-            <div className="timeline-item"><span className="timeline-time" style={{ color: '#c5821e' }}>警告 {result.warnings} 项</span><div>node-bj-01 CPU 持续高于 80%；gateway-tls 剩余 44 天到期；fluent-bit 1 个副本未就绪。</div></div>
-            <div className="timeline-item"><span className="timeline-time" style={{ color: '#d9534f' }}>失败 {result.failed} 项</span><div>node-sh-13 处于 NotReady 状态，已被隔离调度。</div></div>
-          </div>
-        </Panel>
-      )}
       <Modal title="创建巡检任务" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={submitCreate} confirmLoading={submitting} okText="创建" cancelText="取消" destroyOnClose>
         <Form form={form} layout="vertical" style={{ marginTop: 12 }} initialValues={{ cluster: '全部', schedule: '0 6 * * *', passed: 0, warnings: 0, failed: 0 }}>
           <Form.Item label="任务名称" name="name" rules={[{ required: true, message: '请输入任务名称' }]}><Input /></Form.Item>

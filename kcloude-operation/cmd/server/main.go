@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 
 	"kcloude/kcloude-common/crud"
 	"kcloude/kcloude-common/logger"
@@ -10,13 +11,23 @@ import (
 // 运营模块：成本分摊、账单与发票、工单。默认端口 9010。
 var resources = []*crud.Resource{
 	{
-		Name:      "cost-rows",
-		Table:     "operation_cost_rows",
-		NameField: "tenant",
-		Search:    []string{"tenant", "cluster"},
-		Filter:    []string{"cluster", "tenant"},
-		Sort:      []string{"tenant", "budget"},
-		Numeric:   []string{"budget"},
+		Name:          "cost-rows",
+		Table:         "operation_cost_rows",
+		NameField:     "tenant",
+		Search:        []string{"tenant", "cluster"},
+		Filter:        []string{"cluster", "tenant"},
+		Sort:          []string{"tenant", "budget"},
+		ClusterScoped: true,
+		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
+			if budget, ok := body["budget"]; ok {
+				var amount float64
+				if _, err := fmt.Sscanf(fmt.Sprint(budget), "%f", &amount); err != nil || amount < 0 {
+					return fmt.Errorf("预算必须是非负金额")
+				}
+			}
+			return nil
+		},
+		Numeric: []string{"budget"},
 	},
 	{
 		Name:      "invoices",
@@ -51,7 +62,7 @@ var resources = []*crud.Resource{
 }
 
 func main() {
-	if err := crud.Serve("operation", "127.0.0.1:9010", resources, nil); err != nil {
+	if err := crud.Serve("operation", "127.0.0.1:9010", resources, start); err != nil {
 		logger.Fatal(err)
 	}
 }
