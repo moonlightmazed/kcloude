@@ -1,366 +1,985 @@
-# Kcloude × Rancher v2.11.0 功能差距分析（P0）
+# Kcloude × Rancher v2.11.0 功能差距分析（P0+）
 
-## 1. 分析结论摘要
+## 0. 说明
 
-- 基准版本：Rancher `v2.11.0`（`/Users/atap/Code/open-source/rancher`，tag 精确匹配）。
-- Kcloude 基准：当前工作树，`main` 提交 `2fe125f` 加上未提交改动。
-- 本阶段只做分析，不修改业务代码。
-- 本地测试集群：OrbStack，单节点 `Ready`，Kubernetes `v1.36.5+orb1`。
-- 当前基线：`bash scripts/test-all.sh` 全部通过；`kcloude-web` 生产构建通过。
+- 基准：Rancher tag `v2.11.0`（`4b8ab8c`，2025-03-31），源码 `/Users/atap/Code/project/web/rancher`。
+- 外部参考（`/Users/atap/Code/project/web/` 下，只读）：`rancher-webhook` v0.7.0、`rancher-charts` release-v2.11（`93af14d`）、`rancher-backup-restore-operator` v7.0.0、`rancher-cis-operator` v1.4.0、`rancher-dashboard` v2.11.0。
+- 本文件是功能矩阵的唯一事实来源；阶段与决策以 `/Users/atap/Code/project/web/计划.md` 为准，进度记录在 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md`。
+- 原 101 项矩阵的 ID 全部保留；D13、D14 由 `not-applicable` 改为纳入并拆到 L、M；新增条目沿用各域前缀续编，并新增 L（集群创建）、M（托管集群）、O（集群工具）、P（平台级校验与 API）四个域。
+- 列定义：`分类` 为 implemented（已实现）/ partial（部分实现）/ different（业务逻辑不同）/ missing（缺失）/ custom-only（Kcloude 独有）/ not-applicable（不纳入）。`验收` 为 OrbStack（本机真实集群可验）/ 单测 / 单测+未验收（无真实环境）/ —。
+- 所有格子已按 2026-12-26 的静态复核更新；复核范围与未能确定项见 §10。
 
-### 总体判断
+## 1. 结论摘要
 
-Kcloude 已经具备 Kubernetes 资源管理的基础闭环，并且现有工作树已经修复了大量“只改数据库、不操作真实 K8s”的问题。当前主要差距不在单个资源 CRUD，而在：
+矩阵共 192 行：已实现 47、部分实现 54、缺失 58、逻辑不同 11、Kcloude 独有 8、不纳入 14。主要结论：
 
-1. **Rancher 平台级模型缺失**：Global Role、Role Template、Cluster/Project Role Template Binding、Group Principal、Projects 与 Namespace 归属、Project/Namespace Quota 尚未落地。
-2. **当前权限不是 Rancher RBAC**：Kcloude 基于角色名约定和 `developer`/`admin` 判断权限，下载集群凭据后由平台后端直接操作 K8s，没有把 Rancher 的用户/组权限映射为下游集群 RBAC。
-3. **仅支持本地登录**：Rancher v2.11.0 源码中的 15 个认证 Provider 尚未接入，前端仍然显示“未接入”的禁用开关。
-4. **导入集群只做了 kubeconfig 直连**：没有 Rancher 的 Cluster Registration Token、Agent 部署/连接状态、集群成员绑定和基于用户的 kubeconfig。
-5. **多个 Rancher 生态能力仍为占位或部分实现**：Helm 变更类操作、Catalog、Fleet、Monitoring、Logging、CIS、Alertmanager、ServiceAccount/Registry/Certificate 等。
-6. **Kcloude 现有独有功能应保留**：MFA、许可证、成本账单、工单、巡检、发布管理、卷快照备份策略等不删除，后续与新的 Project/RBAC/审计体系整合。
+1. **P1–P4 的完成声明基本属实**。静态复核 34 项：22 项确认、11 项部分属实、1 项不属实（过期 Token 清理任务不存在）。没有发现「接口返回成功但什么都没做」的接口，但有几处潜伏的只写数据库分支和名不副实的动作（§10）。
+2. **新增范围全部缺失**：集群创建（L）、托管集群与集群驱动（M）、集群工具（O）、Rancher Backups、CIS Benchmark、PSA 模板、Support Bundle、Feature Flag 机制、KDM。
+3. **与 Rancher 逻辑不同、需要改造的既有实现**：
+   - API Token 的 `scope` 是角色名列表，不是「继承用户权限 + 可选集群范围」
+   - 「新用户默认全局角色」只有字段，没有代码在创建用户时应用
+   - 内置角色不全（Rancher 45 个 RoleTemplate + 14 个 GlobalRole，Kcloude 分别缺 16 个和 9 个）
+   - HPA 本地评估循环、告警本地评估引擎、自有 GitOps、通知渠道（处置表，改为 Rancher 模型）
+   - 监控/日志组件卸载会删除整个系统命名空间并剥离非本平台安装的 CRD finalizer
+   - 审计：授权拒绝、kubectl 直连/exec/集群 shell 完全不审计；业务服务审计只进 MySQL；无脱敏
+4. **设置与 Feature Flag**：20 个 Kcloude 设置键中 6 个存了没人用，3 处默认值前后端不一致；没有通用 Feature Flag 机制。
+5. **事实更正**：Rancher v2.11.0 没有 Velero 功能；审计由启动参数控制而不是设置键；上游 logging-operator 的 ClusterFlow/ClusterOutput 是命名空间级资源（Kcloude 代码正确，原子计划文字有误）。
 
-### 差距统计
+## 2. 范围与约束
 
-本次矩阵共 101 项，其中：
+已确认决策见 `计划.md` §1；独有功能处置规则见 §6；不纳入项见 §7。要点：RKE1 不纳入；云节点驱动只做代码 + 单测并标注未验收；同类独有功能重叠部分改为 Rancher 逻辑，旧数据不迁移。
 
-| 分类 | 数量 | 含义 |
-| --- | ---: | --- |
-| `implemented` | 2 | 主要业务行为已存在，仍需纳入 Rancher RBAC 与验收 |
-| `partial` | 38 | 有基础闭环，但缺少完整字段/生命周期/权限/依赖或状态闭环 |
-| `missing` | 40 | Kcloude 尚未实现，或只有配置项/占位按钮 |
-| `different` | 7 | 已有相似能力，但业务语义与 Rancher 不一致 |
-| `custom-only` | 10 | Rancher v2.11.0 没有对应能力，按已确认决策保留 |
-| `not-applicable` | 4 | 与“仅导入现有集群”或 Kcloude 自有 UI 方向冲突，不纳入对齐 |
+## 3. 基线与环境（S0 结果）
 
-## 2. 已确认的范围与约束
-
-### 纳入范围
-
-- Rancher `v2.11.0` 的全部业务能力，除明确标注为 `not-applicable` 的项目。
-- 集群范围为“导入现有集群”：导入、注册、Agent、状态、访问、成员、节点、断开与清理。
-- Rancher v2.11.0 源码中存在的全部认证 Provider。
-- 需要真实接入 Prometheus、Grafana、Logging、CSI/Longhorn、Velero、Helm、Fleet/ArgoCD、Kafka、Redis、Elasticsearch 等依赖。
-- 允许调整 MySQL 结构、服务内模块、API 和前端菜单/页面。
-- Kcloude 租户直接映射为 Rancher Project。
-- Kcloude 独有功能全部保留。
-- 前端允许大幅提升，但保持 Kcloude 自己的 Ant Design 视觉风格。
-- 使用本机 OrbStack Kubernetes 集群做真实联调。
-
-### 不纳入 Rancher 对齐范围
-
-- RKE2/K3s 新建集群。
-- EKS/GKE/AKS 托管集群创建。
-- Machine Driver、Node Template、Node Pool、云厂商节点供给。
-- Rancher 的集群模板/从模板创建集群。
-- Rancher `provisioningv2` 中只服务于新建集群的 reconciler。
-- Rancher 自有 UI 插件与导航扩展机制（Kcloude 前端体系不同）。
-- 仅适用于 Rancher 自己创建的 RKE 集群的 ETCD 备份/恢复控制器逻辑；Kcloude 自有卷备份继续保留。
-
-## 3. 当前架构与实现盘点
-
-### 3.1 后端服务
-
-| 模块 | 端口 | 当前资源/能力 | 主要源码 |
-| --- | ---: | --- | --- |
-| gateway | 8080 | 登录、JWT 校验、角色名授权、API Token 校验、转发、审计、登录限流、总览指标、许可证门禁 | `kcloude-gateway/cmd/server/*.go` |
-| auth/security | 9006 + Kitex 8881 | 用户、角色名、租户登记、审计日志、安全检查、个人资料、MFA、密码策略、审计转发、Kafka 审计 | `kcloude-auth/cmd/server/*.go`、`kcloude-auth/internal/rpc/*.go` |
-| cluster | 9001 | kubeconfig 导入、集群列表、节点同步、cordon/uncordon/drain、运维台账、集群清理 | `kcloude-cluster/cmd/server/*.go` |
-| workload | 9002 | Deployment/Pod/StatefulSet/DaemonSet/Job/CronJob/Helm 查看、YAML apply、Pod 日志/事件/受限命令执行 | `kcloude-workload/cmd/server/*.go` |
-| network | 9003 | Service、Ingress、NetworkPolicy、Ingress Controller 聚合 | `kcloude-network/cmd/server/*.go` |
-| storage | 9004 | PVC、StorageClass、VolumeSnapshot 创建/恢复/扩容 | `kcloude-storage/cmd/server/*.go` |
-| config | 9005 | ConfigMap、Secret、HPA 及 HPA 本地评估循环 | `kcloude-config/cmd/server/*.go` |
-| observability | 9007 | 告警规则、告警事件、日志查询；Prometheus 查询评估；Kafka 告警/日志消费；ES 查询回退 | `kcloude-observability/cmd/server/*.go` |
-| ops | 9008 | 卷快照备份策略/恢复、巡检任务与定时执行 | `kcloude-ops/cmd/server/*.go` |
-| delivery | 9009 | 自定义 GitOps 应用（git checkout/apply/diff/rollback）、发布记录与 reconcile | `kcloude-delivery/cmd/server/*.go` |
-| operation | 9010 | 成本计量、账单、工单（Kcloude 独有） | `kcloude-operation/cmd/server/*.go` |
-| system | 9011 | 系统设置、通知渠道、许可证、API Token | `kcloude-system/cmd/server/*.go` |
-
-### 3.2 数据与公共能力
-
-- 初始化 schema 当前共 36 张表，全部集中在 `backend/deploy/mysql/init/01_schema.sql`。
-- 绝大多数资源采用 `id + name + data JSON + created_at + updated_at + identity_key` 模型，核心元数据仍在 JSON 中，未建模 RoleTemplate、Binding、Project、Namespace、Group 等关系。
-- 公共资源框架位于 `kcloude-common/crud`，支持通用 CRUD、动作、集群范围过滤、缓存、唯一约束和部分外部资源钩子。
-- 网关鉴权位于 `kcloude-common/middleware`、`kcloude-gateway/cmd/server/authorize.go`。
-
-### 3.3 Rancher 源码中的关键业务依据
-
-| 领域 | Rancher 源码依据 |
+| 项 | 结果 |
 | --- | --- |
-| 用户/Token/认证 Provider | `pkg/apis/management.cattle.io/v3/authn_types.go`、`pkg/auth/providers/providers.go`、`pkg/auth/providers/*`、`pkg/auth/tokens/*` |
-| RoleTemplate/GlobalRole/Project/Binding | `pkg/apis/management.cattle.io/v3/authz_types.go`、`pkg/data/management/role_data.go`、`pkg/controllers/management/auth/*` |
-| 用户/组/Principal | `pkg/auth/principals/*`、`pkg/auth/providerrefresh/*`、`pkg/controllers/management/auth/user.go` |
-| 导入集群/注册 Token/Agent | `pkg/apis/management.cattle.io/v3/cluster_types.go`、`pkg/controllers/management/imported/*`、`pkg/controllers/management/clusterdeploy/*`、`pkg/controllers/dashboard/clusterregistrationtoken/*` |
-| 节点/操作 | `pkg/apis/management.cattle.io/v3/machine_types.go`、`pkg/controllers/management/node/*`、`pkg/controllers/managementuser/nodesyncer/*` |
-| Project/Namespace/Quota | `authz_types.go`、`resource_quota_types.go`、`pkg/controllers/management/auth/project_cluster/*`、`pkg/controllers/managementuser/resourcequota/*`、`pkg/api/norman/customization/project/*`、`pkg/api/norman/customization/namespace/*` |
-| Workload | `pkg/apis/project.cattle.io/v3/types.go`、`pkg/api/norman/store/workload/*`、`pkg/controllers/managementagent/workload/*` |
-| 应用/Helm/Catalog | `pkg/apis/catalog.cattle.io/v1/*`、`pkg/catalogv2/*`、`pkg/controllers/dashboard/helm/*`、`pkg/api/steve/catalog/*` |
-| Fleet | `pkg/controllers/provisioningv2/fleetcluster/*`、`pkg/controllers/dashboard/fleetcharts/*`、`pkg/fleet/*` |
-| 全局设置/Feature | `pkg/settings/*`、`pkg/features/*`、`pkg/controllers/management/settings/*`、`pkg/apis/management.cattle.io/v3/global_types.go` |
-| 安全/扫描/Pod Security | `pkg/apis/management.cattle.io/v3/cluster_scan_types.go`、`pod_security_types.go`、`pkg/controllers/management/importedclusterversionmanagement/*` 等 |
-| 审计/权限代理 | `pkg/auth/audit/*`、`pkg/auth/webhook/*`、`pkg/api/steve/proxy/*`、`pkg/api/steve/disallow/*` |
-| 集群 Shell | `pkg/api/steve/clusters/shell.go` |
-| Support Bundle | `pkg/api/steve/supportconfigs/*` |
+| 基线提交 | `6e1ed3f`（分支 `rancher-v2.11-alignment`，250 个文件，+55607 / −2290） |
+| 编译 | `bash scripts/build-all.sh` 16 个模块全部通过 |
+| 测试 | `bash scripts/test-all.sh` 24 个包 ok、0 失败（10 个包无测试文件） |
+| 前端 | `npm run build` 通过（仅 chunk 体积提示） |
+| Rancher 工作区 | 已切到 `v2.11.0`，干净 |
+| OrbStack | `v1.36.5+orb1` 单节点；残留 P5 联调现场：`cattle-monitoring-system` 的 rancher-monitoring `106.0.0+up66.7.1-rancher.2`（与代码常量一致）、`cattle-dashboards`、`p5-obs-test`（Kafka + alert-exporter）；Logging 未安装 |
+| 本机进程 | 上一轮手工启动的 gateway/cluster/auth/observability/system 仍在运行，MySQL/Redis/ES/Kafka 在 Docker |
 
-## 4. 差距矩阵
+环境注意事项：
 
-> 说明：`partial` 表示已有真实闭环的一部分；`different` 表示已有能力但关键业务语义与 Rancher 不同；`missing` 表示缺失；`custom-only` 表示 Rancher 没有而 Kcloude 保留；`not-applicable` 表示已确认不纳入。
+- 仓库的 `.gitignore` 从未被跟踪：`~/.gitignore_global` 忽略了 `.gitignore` 本身。忽略规则只在本地生效，其他克隆不会有。
+- 直连 GitHub 不稳定，charts 与 dashboard 用稀疏克隆才成功。
+- macOS 没有 `timeout` 命令，`grep` 被封装为其他实现，脚本中用 `/usr/bin/grep`。
 
-### 4.1 认证、用户与 Token
+## 4. 清单来源与完整性核对
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| A01 | 本地用户 CRUD、禁用/启用、重置密码 | `authn_types.go`、`auth/providers/local`、`controllers/management/auth/user.go` | 已实现 bcrypt 用户、禁用/启用、重置密码、管理员保护；`kcloude-auth/cmd/server/main.go` | partial | 补齐 Rancher 用户字段/状态/属性，删除仅靠角色名约定，接入 RBAC | P1 |
-| A02 | UserAttribute、额外属性、用户关系 | `authn_types.go`、`controllers/management/auth/user_attribute_handler.go` | 无独立用户属性/关系模型 | missing | 增加用户属性、Provider principal 关联、组关系；保留管理员保护 | P1 |
-| A03 | 用户偏好/自定义显示信息 | `user_types.go`、`pkg/api/steve/userpreferences/*` | 只有个人资料表单，无 Rancher preference | partial | 增加用户偏好对象与前端个人中心（表格偏好、语言等按 Rancher 语义） | P1 |
-| A04 | 全部认证 Provider（local、AD、Azure AD、OpenLDAP、FreeIPA、Ping、ADFS、Keycloak SAML、Okta、Shibboleth、Google、OIDC、Keycloak OIDC、Generic OIDC、GitHub） | `pkg/auth/providers/providers.go`、`pkg/auth/data/authconfig_data.go` | 已实现 15 个 Provider 配置目录、OAuth2/OIDC/LDAP/AD/SAML真实流程；本地测试 IdP 端到端覆盖全部 15 个 Provider 的登录、回调、组同步与注销 | implemented | 生产环境按实际厂商 IdP 凭据做部署验收 | P1
-| A05 | Auth Provider 启用/停用、测试连接、配置校验、注销全部会话 | `pkg/auth/providers/*`、`pkg/controllers/management/auth/auth_config.go` | 已实现 Provider CRUD、密钥加密/脱敏、连接测试、启停和平台会话注销；五个 SAML Provider 支持 SLO 请求/签名响应校验/强制 SLO/防重放与跳转，其他 Provider 按 Rancher 语义注销平台会话 | implemented | 持续补各厂商真实 IdP 的 SLO 兼容性回归 | P1 |
-| A06 | Principal/Group 搜索、组同步、组成员关系、Provider 刷新 | `pkg/auth/principals/*`、`pkg/auth/providerrefresh/*`、`authn_types.go` | 已实现 principals/groups/group-members 表、全 Provider 组同步、Principal 搜索、LDAP/AD 与 OAuth/OIDC 手工/周期刷新；组可绑定 RBAC | partial | 增加 refresh token 持久化和真实 IdP 组变更验收 | P1 |
-| A07 | Session Token、登录态、登出、Token 失效 | `authn_types.go` Token、`pkg/auth/tokens/manager.go` | JWT 登录、logout 通过 `tokenVersion` 失效；`kcloude-auth/internal/rpc/handler.go` | partial | 增加与 Rancher 等价的 token 元数据/撤销/会话语义，JWT 可继续作为传输实现 | P1 |
-| A08 | API Token（用户绑定、TTL、描述、scope/权限控制） | `authn_types.go` Token、`pkg/auth/tokens/api.go` | `system_token_secrets` 已实现 `km_` Token 与哈希，但 scope 仍按角色名约定 | different | Token 必须绑定用户/角色和过期策略，接入真实 RBAC；管理员 Token 创建/吊销保留 | P1 |
-| A09 | Token 过期、清理、吊销与审计 | `pkg/auth/tokens/purge_daemon.go`、`tokens/*` | 校验时检查过期/吊销；无 Rancher Token 清理守护和完整审计语义 | partial | 补齐过期清理任务、撤销事件、用户/管理员操作限制 | P1 |
-| A10 | Rancher 源码无 MFA；Kcloude 已支持 TOTP、管理员重置、平台强制绑定 | Rancher 源码无对应类型（P0 检索未发现） | `kcloude-auth` + `Settings.jsx` 已实现真实 TOTP 和强制绑定 | custom-only | 保留；P1 与 RBAC/用户模型整合，不能因对齐 Rancher 删除 | P1 |
+| 来源（v2.11.0） | 数量 | 对应矩阵 |
+| --- | --- | --- |
+| `pkg/controllers/management` | 34 个包 | A、B、D、I、J、L、M |
+| `pkg/controllers/dashboard` | 12 个包 | D、G、L、M |
+| `pkg/controllers/provisioningv2` | 9 个包 | G、L |
+| `pkg/controllers/capr` | 12 个包 | L |
+| `pkg/controllers/managementuser` | 13 个包 | B、C、D、E、I、L |
+| `pkg/controllers/managementagent` | 11 个包 | C、E、F |
+| 其他控制器（dashboardapi、managementapi、nodedriver、status；managementlegacy、managementuserlegacy 属遗留） | 6 | J、M、L；遗留不纳入 |
+| `pkg/api/steve` | 14 个包 | A、D、G、J、P |
+| `pkg/api/norman/store` 与 `customization` | 26 + 30 个包 | C、D、E、F、J、L、M |
+| `pkg/data/management/role_data.go` 等 | 45 RoleTemplate + 14 GlobalRole | B（§6） |
+| `pkg/settings`、`pkg/auth/settings` | 156 个设置键 | J（附录 A） |
+| `pkg/features` | 26 个 Feature Flag | J（附录 B） |
+| `pkg/auth/providers` | 15 个 Provider | A |
+| rancher-webhook v0.7.0 | 27 个校验/变更规则 | P |
+| chart 组件（release-v2.11 首批 106.0.0） | fleet、rancher-webhook、rancher-provisioning-capi、system-upgrade-controller、rancher-monitoring、rancher-logging、rancher-istio、longhorn、neuvector、rancher-backup、rancher-cis-benchmark、rancher-gatekeeper(+crd) | G、H、L、O、I |
 
-### 4.2 RBAC 与权限
+控制器包与矩阵的逐包对应见 §5.13。
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| B01 | RoleTemplate：cluster/project context、规则、继承、Builtin、Administrative | `authz_types.go`、`pkg/data/management/role_data.go`、`controllers/management/auth/roletemplates/*` | `security_roles` 只有名称、描述、人数，角色名用于约定授权 | different | 建模 `role_templates`（context、rules、inherited、builtin、locked）并替换角色名判断 | P1 |
-| B02 | Rancher 默认角色语义：cluster-owner/member、project-owner/member、read-only、global admin | `role_data.go`、`controllers/management/auth/roletemplates/common.go` | `platform-admin/admin/developer/viewer` + 自定义名称包含模块别名 | different | 以 Rancher 内置角色和继承关系为准；Kcloude 角色可做兼容映射但不能再作为安全边界 | P1 |
-| B03 | GlobalRole / GlobalRoleBinding | `authz_types.go`、`controllers/management/auth/globalroles/*` | 无 GlobalRole/Binding | missing | 新增全局角色与绑定，支持用户/组主体、默认新用户角色 | P1 |
-| B04 | ClusterRoleTemplateBinding、集群成员管理 | `authz_types.go`、`controllers/management/auth/crtb_handler.go` | 已实现 CRTB CRUD、用户/组主体、权限计算和下游 ClusterRoleBinding 同步 | partial | 支持变更同步、CRTB 列表详情和内置角色映射文档 | P2
-| B05 | ProjectRoleTemplateBinding、项目成员管理 | `authz_types.go`、`controllers/management/auth/prtb_handler.go` | 无 ProjectRoleTemplateBinding | missing | 新增 PRTB；项目成员按角色模板和 Project 作用域授权 | P1 |
-| B06 | 权限同步到下游 K8s，使用用户身份/impersonation 执行操作 | `pkg/auth/requests/impersonate.go`、`pkg/auth/webhook/*`、`controllers/managementuser/rbac/*` | 已同步内置 Cluster/Project 角色到下游 ClusterRoleBinding/RoleBinding；Workload/Network/Storage/Config/Delivery 写操作、日志/事件读取和节点 cordon/uncordon/drain 已按用户/组执行 K8s impersonation；`nodes-manage`/`nodes-view` 自动维护下游 ClusterRole | partial | 补全其余自定义 RoleTemplate 的下游 RBAC 权限矩阵 | P3 |
-| B07 | 用户/组主体绑定、服务账号绑定、Fleet Workspace 权限 | `authz_types.go`、`controllers/management/auth/globalroles/*` | 只支持用户名字符串，无 Group principal | missing | RBAC 主体统一为 user/group/serviceaccount principal；Fleet 权限在 P4 接入 | P1 |
-| B08 | 至少保留管理员、内置角色/管理员账号保护 | `role_data.go`、`controllers/management/auth/*` | Kcloude 有 admin 不可删/不可禁用/至少一个管理员等保护 | partial | 保留保护，升级为角色/RBAC 校验，避免单点绕权 | P1 |
+## 5. 差距矩阵
 
-### 4.3 租户、Project、Namespace 与配额
+### 5.1 A 认证、用户与 Token
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| C01 | Project 是集群内命名空间组；Kcloude 租户直接映射为 Project | `authz_types.go` Project/ProjectSpec | 已实现多集群租户物化为 `security_projects`；每个绑定集群生成同 code Project，支持负责人/状态/展示名 | partial | 以租户 code 作为 Project 标识，落 Rancher Project 语义；需确认多集群租户的 materialization 方式（见第 7 节） | P1 |
-| C02 | Project 生命周期、默认项目、system project、创建者自动 owner | `controllers/management/auth/project_cluster/project_handler.go`、`controllers/management/cluster/*` | 已按导入集群创建 Default/System Project；创建者/租户 owner 自动获得 project-owner；内置 Project 禁止删除；`default` 与 `systemNamespaces` 自动归属，显式归属不覆盖；持久化命名空间归属与创建者/初始角色条件 | partial | 补全其余 Rancher 生命周期条件、跨服务事务一致性与异常恢复 | P1/P3 |
-| C03 | Namespace 列表/创建/删除及 K8s 资源同步 | `pkg/api/norman/customization/namespace/*`、`pkg/controllers/managementuser/nslabels/*` | 已实现 Project Namespace 绑定、真实创建/标记 `field.cattle.io/projectId`；创建/移动/解除绑定会即时同步下游 RBAC/Quota | partial | 补充独立 Namespace CRUD 和资源冲突检测；保持现有绑定路径 | P1/P3 |
-| C04 | Namespace 归属/移动到 Project | `pkg/api/norman/customization/project/*`、Project condition | 已实现 cluster+namespace 唯一 Project 归属与真实 Rancher 标签注解；支持移动到其他 Project/解除归属，校验源与目标权限、拒绝有总配额目标 Project，并同步 RBAC/配额与前端操作 | implemented | 持续补并发冲突与资源一致性测试 | P3 |
-| C05 | Project 成员与项目角色 | ProjectRoleTemplateBinding | 已实现 PRTB CRUD、用户/组主体、Project 权限计算和下游 RoleBinding 同步 | partial | 支持变更同步/批量成员管理和角色继承测试 | P3
-| C06 | Project ResourceQuota（项目总量/已用） | `resource_quota_types.go`、`pkg/controllers/managementuser/resourcequota/*` | 已按 Rancher 语义落地：Project 总配额存 `resourceQuota.limit/usedLimit`，Namespace 显式/默认配额受总量校验，`usedLimit` 汇总有效 Namespace 配额 | partial | 接入真实资源用量/条件状态并补并发锁细节 | P3 |
-| C07 | Namespace 默认配额、容器默认 LimitRange | `ProjectSpec.NamespaceDefaultResourceQuota`、`ContainerDefaultResourceLimit` | 已支持 Project 默认 Namespace Quota、显式 Namespace Quota、容器默认 LimitRange 及 K8s 下发/清理；explicit 优先 | partial | 补齐与 Rancher 请求配额合并、状态条件与并发锁细节 | P3
-| C08 | Project NetworkPolicy/默认网络策略 | `network_policy_types.go`、`pkg/controllers/managementuser/networkpolicy/*` | 已实现 Project Namespace 的 `np-default`（普通 Project）与 `np-default-allow-all`（System Project），接入创建/解绑/reconcile 并保留用户自定义策略；OrbStack 已验证同 Project 流量放行、外部 Namespace 流量被拒及解绑清理 | implemented | 持续补更复杂 namespaceSelector/端口规则的 UI 展示 | P3 |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状（代码依据） | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A01 | 本地用户创建/更新/启停/重置密码/删除，管理员保护 | `authn_types.go`、`pkg/auth/providers/local`、`controllers/management/auth/user`、webhook `users` | 动作 `kcloude-auth/cmd/server/main.go:209-226`；bcrypt `:67,93,226`；内置管理员保护 `:211,299` | partial | 用户字段与状态语义对齐；删除级联见 A12 | OrbStack | P7 |
+| A02 | UserAttribute（Provider 额外属性与组关系） | `authn_types.go`、`user_attribute_handler.go`、webhook `userattribute` | principals/groups/group-members 表已建；无独立 UserAttribute 模型 | partial | 补属性模型 | 单测 | P7 |
+| A03 | 用户偏好 | `user_types.go`、`api/steve/userpreferences` | 只有个人资料表单 | partial | 表格偏好、每页数量、语言 | 单测 | P7 |
+| A04 | 全部 15 个 Auth Provider | `pkg/auth/providers`、`authn_types.go` | `auth_providers.go`、`saml_providers.go`、`provider_slo.go`；密钥 AES-GCM（`kcloude-common/k8s/crypto.go:17,33`） | implemented | 生产真实 IdP 验收未做 | 协议级单测 | — |
+| A05 | Provider 启停、测试连接、注销 | `pkg/auth/providers`、`auth_config.go` | 已实现 | implemented | — | 单测 | — |
+| A06 | Principal/Group 搜索、刷新、组成员 | `pkg/auth/principals`、`providerrefresh` | 已实现手工与周期刷新 | partial | refresh token 持久化；真实 IdP 组变更验收 | 单测 | P7 |
+| A07 | 会话 Token、登出失效 | `authn_types.go` Token、`pkg/auth/tokens` | JWT + `tokenVersion`，逐请求比较 `kcloude-auth/internal/rpc/handler.go:218` | partial | Token 元数据（描述、clusterId、enabled）未对齐 | 单测 | P7 |
+| A08 | API Token：继承用户权限、可选 clusterId、TTL、描述、启用、哈希 | `authn_types.go` Token、`pkg/auth/tokens`、`token-hashing` | sha256 `kcloude-system/cmd/server/tokens.go:39`；过期检查 `:253`；`scope` 为角色名列表 `:122-124,259-263` | different | scope 改为继承用户权限 + 可选集群范围 | OrbStack | P7 |
+| A09 | 过期/吊销 Token 清理 | `pkg/auth/tokens/purge_daemon.go` | 全仓库无清理任务 | missing | 新增清理循环 | 单测 | P7 |
+| A10 | Kcloude MFA | 无 | 已实现 TOTP 与强制绑定 | custom-only | 保留 | — | — |
+| A11 | 改密、设密、首登强制改密、bootstrap 管理员密码 | `ChangePasswordInput`、`SetPasswordInput`、`bootstrap_password.go`、`resetpassword.go`、`first-login` 设置 | 有改密与重置；首登改密、bootstrap 密码无 | partial | 补首登改密；bootstrap 按环境变量保留 | OrbStack | P7 |
+| A12 | 用户删除级联清理（Token/绑定/偏好/密钥） | `user_cleanup.go`、`bindings_cleanup.go`、`key_cleanup.go` | 清理全局/集群/项目/组成员数据（现有计划 §4.0） | partial | 核对 Token 与偏好清理 | 单测 | P7 |
+| A13 | 用户组信息周期重同步 | `auth-user-info-max-age-seconds`、`auth-user-info-resync-cron` | 有周期刷新，无对应设置键 | partial | 暴露设置 | 单测 | P7 |
+| A14 | 最近登录展示 | `user-last-login-default` | 缺失 | missing | 记录并展示 | 单测 | P7 |
 
-### 4.4 导入集群与集群管理
+### 5.2 B RBAC 与权限
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| D01 | 导入已有集群：创建 cluster + Registration Token + Agent 注册流程 | `cluster_types.go` ClusterRegistrationToken、`controllers/management/imported/*`、`clusterdeploy/*` | 已实现 `POST /api/cluster/import` 创建 Pending 集群、稳定 `clusterId`、一次性注册 Token、manifest 与 Agent 注册/连接；保留 `import-kubeconfig` 兼容入口 | implemented | 持续回归；生产必须启用 HTTPS/WSS | P2 |
-| D02 | Registration command / manifest / token 过期与重置 | `ClusterRegistrationTokenSpec/Status`、`controllers/dashboard/clusterregistrationtoken/*` | 已实现哈希存储、1 分钟–7 天 TTL、一次性消费、重置/吊销、manifest 无缓存公开下载及重置时断开旧 Agent；`cluster_registration_tokens` | implemented | 审计事件归入 P7 统一审计覆盖 | P2 |
-| D03 | Cluster Agent 部署、连接、心跳、版本、断线状态 | `clusterdeploy/*`、`clusterconnected/*`、`clusterstatus/*` | 已实现轻量 Go Agent、出站 WebSocket + yamux、并发/流/取消、2→5→15→30 秒重连、15 秒心跳、45 秒超时、最新连接替换旧连接、Agent 与集群服务重启自动恢复 | implemented | 单活服务模型；多实例 peer routing 留待高可用设计 | P2 |
-| D04 | 集群列表、详情、状态、版本、资源容量/请求量 | `cluster_types.go ClusterStatus`、`clusterstats/*` | 已持久化 Ready/AgentConnected/Upgraded 条件、心跳/版本/能力；Agent SharedInformer 事件约 2 秒 debounce 触发同步，保留 5 分钟补偿；集群详情页展示状态、心跳与条件 | implemented | 持续补组件级状态 | P2 |
-| D05 | 按用户生成 kubeconfig / 集群访问凭证绑定用户 token | `GenerateKubeConfigOutput`、`clusterregistrationtokens/*`、`pkg/provisioningv2/kubeconfig/*` | 已实现平台代理 kubeconfig，Token 绑定真实用户+单集群、哈希存储、30/90 天 TTL、实时 RBAC/禁用检查、下游 impersonation、即时吊销与脱敏列表 | implemented | 生产需 HTTPS PUBLIC_URL；私有 CA 可用 `KCLOUDE_KUBECONFIG_CA_FILE` | P2 |
-| D06 | 集群成员与 CRTB 管理 | authz_types.go、`controllers/management/auth/crtb_handler.go` | 首次注册创建 `cluster-owner`；详情页列出/增删 CRTB；离线创建先持久化为 Pending，恢复后 reconcile 为 Active；离线删除持久化 `security_rbac_cleanup_tasks` 并由 reconcile 幂等补删下游 RBAC | implemented | 持续补组 Principal 场景真实集群回归 | P1/P2 |
-| D07 | 集群断开、删除、Agent/资源清理、级联清理 | `controllers/management/clustergc/*`、remove controllers | Agent 断开自动标记 Disconnected；删除重试 3 次清理下游模块、撤销注册/kubeconfig Token、删除 `kcloude-system` Namespace 与 Agent ClusterRoleBinding；失败继续平台清理并写 `cluster_ops` 警告 | implemented | 不可达模块清理告警保留供运维追踪 | P2 |
-| D08 | 节点同步、容量、状态、条件、污点、标签 | `machine_types.go`、`controllers/managementuser/nodesyncer/*` | Agent informer 实时触发节点/资源同步；节点数据展示容量、状态、标签、注解与污点并保留完整列表字段 | implemented | 组件级容量趋势在 P5 监控补强 | P2 |
-| D09 | 节点 cordon / uncordon / drain | `controllers/management/node/*`、`pkg/api/norman/customization/node/*` | `cordon/uncordon/drain` 真实写 K8s 并 impersonation；drain 支持忽略 DaemonSet、emptyDir、force、timeout 参数，PDB 429/冲突退避并返回 blockedReasons/remaining/lines | implemented | 真实集群仍应避免对控制面做破坏性 drain | P2 |
-| D10 | 节点 taint/label/annotation 管理、节点驱逐反馈 | `pkg/api/norman/customization/node/*`、`machine_types.go` | 已实现 `metadata` 动作真实更新 Node labels/annotations/taints，支持删除键与完整 taint 替换，冲突重试，前端提供 JSON 编辑与 drain 结果反馈 | implemented | 按下游 RBAC 权限拒绝越权操作 | P2 |
-| D11 | 导入集群的 Kubernetes 版本/Agent 升级管理 | `controllers/management/importedclusterversionmanagement/*`、`controllers/capr/*` | Agent 可通过隧道滚动升级 Deployment 镜像；K3s/RKE2 生成 Rancher 兼容 master/worker Plan 并维护 Rolling/Completed/Failed；未装 SUC 明确拒绝；OrbStack 返回不支持边界 | implemented | K3s/RKE2 真实升级需对应发行版测试集群 | P2 |
-| D12 | 集群 API 代理与 kubectl Shell | `pkg/api/steve/proxy/*`、`pkg/api/steve/clusters/shell.go` | 已实现 `/k8s/clusters/{clusterId}/*` 平台代理（logs/exec/attach/port-forward/SPDY/WS）与 60 秒一次性 shell ticket；Agent 仅执行 kubectl 参数，拒绝 shell 操作符与身份覆盖 | implemented | 代理和 shell 均受网关 RBAC、Token 绑定与下游 impersonation 双重约束 | P2 |
-| D13 | RKE2/K3s/EKS/GKE/AKS 创建、Machine Driver、Node Template、Node Pool、Cloud Credential 供给 | `provisioningv2/*`、`controllers/management/{eks,gke,aks,drivers,nodepool,nodetemplate}/*`、`nodeDriver`/`nodeTemplate` 类型 | 不适用（已确认仅导入现有集群） | not-applicable | 不实现，前端不得展示假创建链路 | — |
-| D14 | Rancher 自建 RKE 集群的 ETCD 备份/恢复/证书轮换/加密密钥轮换控制器 | `controllers/management/etcdbackup/*`、`apis/rke.cattle.io/v1/etcd.go`、`certificaterotation.go` | 不适用；Kcloude 现有卷快照备份策略保留为 `custom-only` | not-applicable | 对导入集群明确能力边界；不把 RKE 专属动作显示为可用 | — |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状（代码依据） | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| B01 | RoleTemplate：context、rules、继承、builtin、locked、administrative、hidden、聚合标签、创建者默认 | `authz_types.go`、`rolebuilder.go`、webhook `roletemplate` | `kcloude-auth/internal/rbac/types.go:31-40` 有 context/rules/inherited/builtin/locked | partial | 补 administrative、hidden、labels、creatorDefault | 单测 | P7 |
+| B02 | 内置角色全集 | `role_data.go`、`pkg/rbac/common.go`、`pkg/data/dashboard/fleet.go` | 核心角色已内置，缺口清单见 §6 | partial | 按阶段补齐（P7/P8/P9/P10） | 单测 | P7+ |
+| B03 | GlobalRole/Binding、新用户默认角色、restricted-admin | `authz_types.go`、`globalroles`、webhook `globalrole`/`globalrolebinding` | `types.go:42-66`；`newUserDefault` 仅字段与前端列（`rbac.jsx:68`），无应用代码 | partial | 创建用户时应用默认角色；补 restricted-admin 等 | OrbStack | P7 |
+| B04 | CRTB 与集群成员 | `crtb_handler.go`、`managementuser/rbac` | `types.go:78-84`；下游 ClusterRoleBinding `downstream_rbac.go:204-229`；Pending `:96,126` | implemented | — | OrbStack | — |
+| B05 | PRTB 与项目成员（含 ServiceAccount 主体） | `prtb_handler.go`、`prtb_sa_controller` | `types.go:86-93`，主体仅用户/组 | partial | 补 ServiceAccount 主体 | 单测 | P7 |
+| B06 | 下游 RBAC 同步与 impersonation | `managementuser/rbac`、`impersonation_handler` | impersonation `kcloude-common/k8s/kubeconfig.go:297-302`；reconcile `downstream_reconcile.go`；管理员不走 impersonation，用平台凭据操作（`kubeconfig.go:320-321`） | partial | 管理员也按身份 impersonation；自定义 RoleTemplate 的下游规则矩阵 | OrbStack | P7 |
+| B07 | 聚合角色模板 | `aggregated-role-templates`、`roletemplates/common.go` | 未见对应实现 | partial | 下游聚合 ClusterRole | OrbStack | P7 |
+| B08 | Fleet Workspace 权限 | `FleetWorkspacePermission`、`fleetworkspace` | 已实现 `fleetworkspace-*` 角色与 RoleBinding 同步（P4） | implemented | — | OrbStack | — |
+| B09 | 创建者成为 owner（Project/Cluster/ClusterTemplate） | webhook `project`、`clustertemplate_rbac.go` | Project 已实现（`project_resources.go:1629`） | partial | Cluster/ClusterTemplate 在 P8 接入 | OrbStack | P8 |
+| B10 | 全局命名空间访问 | `norman/customization/globalnamespaceaccess` | 缺失 | missing | 全局角色授予所有命名空间访问的实现 | 单测 | P7 |
+| B11 | 系统账号与服务账号 impersonation | `systemaccount`、`managementuser/nsserviceaccount` | 内部任务使用系统身份 | partial | 核对范围限制与审计 | 单测 | P7 |
+| B12 | RBAC 资源保护校验 | webhook `rbac.authorization.k8s.io/{clusterrole,clusterrolebinding,role,rolebinding}` | 缺失 | missing | 禁止修改平台托管的角色与绑定 | OrbStack | P7 |
+| B13 | 默认管理员与保护 | `ensure_admin_user.go`、`no-default-admin` | 有内置 admin 保护 | partial | `no-default-admin` 语义 | 单测 | P7 |
+| B14 | 遗留绑定清理 | `legacy_grb_cleaner`、`legacy_rt_cleaner`、`legacy_prtb_cleaner` | 不适用 | not-applicable | — | — | — |
+| B15 | 校验规则：globalrole、globalrolebinding、roletemplate、crtb、prtb、project | rancher-webhook v0.7.0 对应包 | 业务层有部分校验 | partial | 按 webhook 规则补齐 | 单测 | P7 |
+| B16 | 未识别资源的默认授权 | Rancher 默认拒绝 | `resourceScope` 对未知模块返回全局作用域（`kcloude-auth/internal/rbac/permission.go:320-321`） | different | 改为默认拒绝；新增模块必须显式登记。建议在 P5 开头先修 | 单测 | P5 |
 
-### 4.5 工作负载
+### 5.3 C 租户、Project、Namespace 与配额
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| E01 | Deployment 全生命周期（创建、编辑、伸缩、重启、回滚、删除、状态） | `project.cattle.io/v3/types.go`、`api/norman/store/workload/*`、`managementagent/workload/*` | 真实 K8s CRUD、scale/restart/rollback/image/logs；创建与“编辑配置”覆盖容器、initContainers、resources、env、ports、probes、ServiceAccount、调度、SecurityContext、volumes、终止宽限期及 strategy/rollingUpdate/minReadySeconds/progressDeadlineSeconds/revisionHistoryLimit；OrbStack 已验证真实写回、保留、清除和策略切换 | implemented | 持续补 Rancher UI 的更多展示字段与回归 | P3 |
-| E02 | Pod 日志、事件、终端、重启、删除 | `api/norman/store/pod/*`、`pkg/api/steve/clusters/shell.go` | 日志（container/tail/timestamps/previous/sinceSeconds）、事件、重启、删除已实现；60 秒一次性 ticket + SPDY remotecommand + WebSocket 交互终端，支持多容器选择与切换；cluster 内部代理对 Upgrade 使用 HTTP/1.1 传输；OrbStack 真实执行命令并核对输出 | implemented | 继续补终端会话审计与可选的窗口尺寸/重连体验 | P3 |
-| E03 | StatefulSet 全生命周期 | workload store/controller | CRUD、scale/restart、共享高级 PodTemplate、自动 headless Service；新增 podManagementPolicy/updateStrategy/partition/maxUnavailable/revisionHistoryLimit 与多 `volumeClaimTemplates`；OrbStack 已验证双 PVC 模板创建、Binding 和 Pod Running | implemented | ServiceName 目前自动等于 StatefulSet 名；如需自定义可走通用 YAML | P3 |
-| E04 | DaemonSet 全生命周期 | workload store/controller | CRUD/restart、共享高级 PodTemplate（nodeSelector/tolerations）、updateStrategy/maxUnavailable/maxSurge/minReadySeconds/revisionHistoryLimit；OrbStack 已验证 RollingUpdate/maxUnavailable 真实写回 | implemented | 前端已提示 maxUnavailable/maxSurge 组合约束，Kubernetes 负责最终校验 | P3 |
-| E05 | Job 全生命周期、日志、重跑、删除 | workload store/controller | CRUD、logs/rerun/delete；新增容器/卷/探针/调度高级字段以及 completions/parallelism/backoffLimit/activeDeadlineSeconds/ttlSecondsAfterFinished；OrbStack 已验证 | implemented | 持续补失败 Pod 原因展示 | P3 |
-| E06 | CronJob 全生命周期、触发、暂停/恢复 | workload store/controller | CRUD/trigger/toggle、高级 PodTemplate 与 Job 模板字段；新增 concurrencyPolicy/startingDeadlineSeconds/history limits/timeZone/suspend；OrbStack 已验证创建与更新/清除 | implemented | 持续补调度历史可视化 | P3 |
-| E07 | ReplicaSet 查看与删除/回滚关联 | workload controller/store | 新增 typed `/api/workload/replicasets` 与 Kcloude 页面：真实 owner/revision/镜像/就绪摘要、详情与删除；OrbStack 已验证 Deployment 控制器重建行为 | implemented | 后续回滚页面直接复用该 typed API | P3 |
-| E08 | 工作负载完整 YAML/spec、容器、卷、探针、调度约束 | `pkg/api/norman/customization/workload/*`、`store/workload/*` | 常用容器/initContainers/资源/env/端口/探针/卷/ServiceAccount/调度/安全上下文及控制器级策略已进入结构化表单并由真实 K8s 回填编辑；任意 spec 仍可由通用 YAML/OpenAPI 资源页处理 | implemented | 持续补 Rancher UI 新增字段 | P3 |
-| E09 | YAML 编辑、导入、导出、Diff | `pkg/api/norman/customization/yaml/*`、`pkg/api/norman/store/*` | 通用资源页支持多文档 YAML Apply、server-side dry-run、Diff、OpenAPI 发现；typed/workload 写入路径统一受 RBAC、系统 Namespace 与托管策略保护 | implemented | 持续补多文档 OrbStack 验收 | P3 |
-| E10 | Watch/实时更新与资源状态同步 | `controllers/managementuser/healthsyncer/*`、`managementagent/*` | Agent informer 覆盖核心 Workload/Network/Config/Storage 资源及新增 PV/SnapshotClass/PDB/LimitRange/ResourceQuota；事件 Hub、一次性 ticket、WebSocket 驱动通用页与 typed 页面刷新，保留定时/手动同步补偿 | partial | 扩展更多 CRD 资源并完成断线重连/高负载验收 | P3 |
-| E11 | Helm 应用查看（release、values、history） | `pkg/apis/catalog.cattle.io/v1/helm.go`、`pkg/catalogv2/*` | 可读取 Helm release secret、values、history；`workload/helm.go` | partial | 与 Catalog/Helm 安装链路统一；不要把只读 release 当作完整 Helm App | P4 |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状（代码依据） | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C01 | Project 模型（Kcloude 租户映射为 Project） | `authz_types.go` | 已实现 | implemented | — | OrbStack | — |
+| C02 | Project 生命周期、Default/System、creator owner | `management/auth/project_cluster` | 已实现，含 conditions（`project_conditions.go`） | implemented | — | OrbStack | — |
+| C03 | Namespace CRUD 与归属 | `norman/customization/namespace`、`managementagent/nslabels` | 已实现 | implemented | — | OrbStack | — |
+| C04 | Namespace 移动/解除归属及校验 | `norman/customization/project`、webhook `namespace/projectannotations` | 已实现 | implemented | — | OrbStack | — |
+| C05 | Project 成员 | PRTB | 已实现 | implemented | — | OrbStack | — |
+| C06 | Project ResourceQuota（limit/usedLimit） | `resource_quota_types.go`、`managementuser/resourcequota` | 总量校验 `project_resources.go:1068-1114` | implemented | — | OrbStack | — |
+| C07 | Namespace 默认配额、容器默认 LimitRange | `ProjectSpec`、`ContainerResourceLimit` | 已实现 | implemented | — | OrbStack | — |
+| C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default` | implemented | — | OrbStack | — |
+| C09 | Namespace 删除保护 | webhook `core/v1/namespace/deleteNamespace` | 系统 Namespace 保护已有 | partial | 按规则补齐删除场景 | 单测 | P7 |
+| C10 | Namespace 资源请求限制校验 | webhook `core/v1/namespace/requestlimits` | 托管配额写入保护已有 | partial | request ≤ limit、项目配额内校验 | 单测 | P7 |
+| C11 | PSA 标签修改权限 | webhook `core/v1/namespace/psalabels` | 缺失 | missing | 随 I03 实现 | 单测 | P6 |
+| C12 | Project 删除（级联 Namespace 选项） | `norman/customization/project`、webhook `project` | 内置 Project 禁删 | partial | 级联删除选项 | OrbStack | P7 |
 
-### 4.6 网络、存储与配置
+### 5.4 D 导入集群与集群管理
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| F01 | Service CRUD 与类型/端口/选择器/状态 | `pkg/api/norman/store/service/*`、`managementagent/*` | 真实 K8s Service CRUD；专属弹窗支持完整 portSpecs（targetPort/nodePort/appProtocol）、流量策略、会话亲和、externalIPs、LoadBalancer ranges/class、IP families/policy 与 Headless 约束；OrbStack 已验证创建和更新 | implemented | 继续补 Service 状态/端点详情展示 | P3 |
-| F02 | Ingress CRUD、TLS、路由、控制器状态 | `pkg/api/norman/store/ingress/*`、`managementagent/ingress/*` | 真实 Ingress CRUD、TLS 证书 action；专属弹窗支持多域名/多路径/多后端 rules、多 TLS 与 defaultBackend，并从真实 K8s 对象回填；OrbStack 已验证创建、替换与清空 | implemented | 可继续增加可视化路径/后端构建器与 annotation 专属编辑 | P3 |
-| F03 | NetworkPolicy CRUD 与策略可视化 | `controllers/managementuser/networkpolicy/*` | 真实 NetworkPolicy CRUD；专属弹窗从 K8s 回填并编辑完整 Ingress/Egress 规则（pod/namespace selector、ipBlock、port/endPort）与 policyTypes；空规则默认拒绝要求确认；OrbStack 已验证 | implemented | 可继续增加可视化规则构建器降低 JSON 编辑成本 | P3 |
-| F04 | Endpoints / DNS / Service 关联 | `controllers/managementagent/endpoints/*`、`dnsrecord/*` | 有 `kubeEndpoint` 类型但无独立资源/API/UI | missing | 增加 Endpoints/DNS 关联详情或资源视图，保持按需只读 | P3 |
-| F05 | Ingress Controller 状态/地址 | dashboard/management 相关控制器 | `/api/network/controllers` 已读取真实 IngressClass、Ingress status 与 LoadBalancer Service，不再从 MySQL 反推 | implemented | 持续补多控制器与私网地址场景 | P3 |
-| F06 | Istio / Service Mesh 集成 | Rancher `rancher-istio` chart/feature 相关源码，`pkg/features/feature.go` | 无 | missing | 外部接入 Istio chart/feature；根据依赖状态启停，并纳入 Rancher 等价导航/权限 | P4/P5 |
-| F07 | PVC CRUD、扩容、绑定、状态 | `kubectl`/K8s resource；Rancher storage 视图 | PVC 真实创建/更新/删除/expand；`storage/k8s.go` | partial | 补齐完整 PVC spec（accessModes、datasource、volumeMode、selector）、项目和配额校验 | P3 |
-| F08 | PV 查看/生命周期、绑定关系 | Rancher Kubernetes resource/store | 新增 typed `/api/storage/persistent-volumes` 与 PV 专属页面：真实状态/容量/访问模式/绑定 PVC/StorageClass/回收策略/卷来源、详情、编辑/删除；OrbStack 已验证完整 CRUD 与 kubectl 一致 | implemented | 持续补绑定/回收状态事件 | P3 |
-| F09 | StorageClass CRUD、默认类切换、扩展策略 | `pkg/api/norman/store/storageclass/*` | 已实现参数/回收策略/绑定模式/默认类/扩容开关；`storage/k8s.go` | partial | 补齐 provisioner 参数/卷绑定模式校验，关联 Longhorn/CSI 状态 | P3 |
-| F10 | VolumeSnapshot 创建/恢复/删除与状态 | K8s snapshot CRD、Longhorn/CSI | 已实现真实 VolumeSnapshot 创建/delete/restore、SnapshotClass 自动/显式选择、列表状态与源 PVC/class 同步、恢复继承源 PVC 配置、Content 清理；使用官方 hostpath CSI + external-snapshotter 在 OrbStack 完成写入文件→Ready→恢复→读回文件→删除全链路真实 E2E | implemented | Longhorn 真实分布式环境另验；继续补超时/错误详情与备份策略统一 | P3 |
-| F11 | ConfigMap CRUD、数据查看、Diff | `pkg/api/norman/customization/*`、K8s core | 真实 ConfigMap CRUD/data/diff；支持 data、Base64 binaryData、immutable 创建/编辑/列表同步，immutable 后禁止内容修改或解锁；修复 data 动作读取；OrbStack 已验证 | implemented | 继续补 ConfigMap 到 Pod/Volume 的引用关系展示 | P3 |
-| F12 | Secret CRUD、类型、脱敏、Secret 值查看 | `pkg/api/norman/store/secret/*`、`customization/secret/*` | 真实 Secret CRUD、values action（返回明文、type、immutable，已修复 Hidden 过滤）、immutable 锁定、Pod/Workload/ServiceAccount/Ingress 引用扫描；列表/通用资源持续脱敏，网关限制明文读取权限；OrbStack 已验证 | implemented | 继续保持敏感值只写/按权限读取并扩展更多引用来源 | P3 |
-| F13 | HPA 管理与状态 | `pkg/api/norman/store/hpa/*` | 真实 HPA CRUD、evaluate 与本地自动评估循环；`config/main.go` | implemented | 接入 RBAC、Project 配额和 Metrics 依赖，保留 Kcloude 自动评估增强但记录来源 | P3 |
-| F14 | PDB、LimitRange、ResourceQuota、CRD/自定义资源动态视图 | Rancher dynamic schema/Steve generic resources | 新增 PDB/LimitRange/ResourceQuota typed API、摘要与“策略与配额”页面；新增 Discovery/OpenAPI/通用 CRUD/多文档 YAML/事件资源浏览器；托管 Project 策略在 typed、通用 API 与 YAML 入口统一拦截；OrbStack 已验证 CRUD 与防绕过 | implemented | 持续补复杂准入策略的专属可视化 | P3 |
-| F15 | ServiceAccount、Certificate、Registry/DockerCredential、SSH/BasicAuth 等 Project 资源 | `pkg/apis/project.cattle.io/v3/types.go`、相关 stores | 已实现 Project 凭据 API/页面：ServiceAccount TokenRequest、TLS Certificate、Registry Credential、BasicAuth、SSHAuth；新增凭据轮换入口与 immutable 保护，Secret 值只写/脱敏并解析证书/SSH 摘要；OrbStack 已验证 BasicAuth 轮换与 immutable 拒绝 | implemented | 可将凭据引用关系复用到 Project 凭据详情 | P3 |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状（代码依据） | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| D01 | 导入：注册 Token + Agent 注册 | `cluster_types.go`、`management/imported` | `registration.go:93,135` | implemented | — | OrbStack | — |
+| D02 | 注册命令/manifest/过期/重置 | `dashboard/clusterregistrationtoken` | TTL 1 分钟–7 天 `registration.go:29-31`；sha256 `:63` | implemented | — | OrbStack | — |
+| D03 | Agent 部署/连接/心跳/重连 | `management/clusterdeploy`、`clusterconnected`、`clusterstatus` | 已实现（P2） | implemented | — | OrbStack | — |
+| D04 | 集群列表/详情/条件 | `ClusterStatus`、`clusterstats` | 条件与心跳已实现 | partial | 资源请求量/限制量统计（D17） | OrbStack | P7 |
+| D05 | 用户 kubeconfig 与集群代理 | `provisioningv2/kubeconfig`、`api/steve/proxy`、`clusterrouter` | `kubeconfig_tokens.go:24-25,61`；`kubeconfig_proxy.go:44,155,231-234` | implemented | — | OrbStack | — |
+| D06 | 集群成员 CRTB | `crtb_handler` | 已实现 | implemented | — | OrbStack | — |
+| D07 | 断开/删除/级联清理 | `management/clustergc` | `cleanup_p2.go:23-58`（重试 3 次、删 Agent CRB） | implemented | — | OrbStack | — |
+| D08 | 节点同步/容量/污点/标签 | `managementuser/nodesyncer` | 已实现 | implemented | — | OrbStack | — |
+| D09 | cordon/uncordon/drain | `management/node` | `k8s.go:150-173`（PDB 429 退避、blockedReasons） | implemented | — | OrbStack | — |
+| D10 | 节点元数据编辑 | `machine_types.go` MetadataUpdate | 已实现 | implemented | — | OrbStack | — |
+| D11 | K3s/RKE2 版本升级 | `management/k3sbasedupgrade`、`importedclusterversionmanagement` | `upgrade_actions.go:25-30,142,162,228` | implemented | — | OrbStack | — |
+| D12 | kubectl Shell | `api/steve/clusters/shell` | 已实现（60 秒 ticket） | implemented | 审计缺失见 J05 | OrbStack | — |
+| D13 | （原不纳入）集群创建、云凭据、驱动 → 纳入 | — | 拆到 L、M | missing | 见 L、M | — | P8/P9 |
+| D14 | （原不纳入）ETCD 备份、证书轮换、加密密钥轮换 → 纳入 | — | 拆到 L11–L13、I09 | missing | 见 L | — | P8 |
+| D15 | 系统组件状态（Agent、fleet、webhook、SUC） | `ClusterComponentStatus`、`clusteroperator` | 仅 Agent 条件 | partial | 组件状态表 | OrbStack | P7 |
+| D16 | 集群级事件 | Events | P5 事件中心（代码完成） | partial | P5 验收 | OrbStack | P5 |
+| D17 | CPU/内存/Pod 的请求量与限制量统计 | `management/clusterstats` | 只有容量与心跳 | partial | 列表与详情统计 | OrbStack | P7 |
+| D18 | Agent 升级到目标版本 | `management/agentupgrade` | 已实现隧道滚动升级 | implemented | — | OrbStack | — |
+| D19 | Agent 部署定制（tolerations/affinity/resources/PDB/优先级） | `AgentDeploymentCustomization`、`cluster-agent-default-*` | 缺失 | missing | manifest 与设置 | 单测 | P7 |
+| D20 | Agent TLS 模式 | `agent-tls-mode`、`cacerts` | manifest 生成有 `wss://` 要求，TLS 模式未对齐 | partial | strict/system-store | 单测 | P7 |
+| D21 | 自动安装 system-upgrade-controller | `managed-system-upgrade-controller` | 未安装时只拒绝（`upgrade_actions.go:228`） | different | 开关开启时自动安装 chart | OrbStack | P7 |
+| D22 | 集群 YAML 导出/导入 | `ExportOutput`、`ImportClusterYamlInput` | 缺失 | missing | 导入导出 | OrbStack | P7 |
+| D23 | 集群认证 Token 与用户属性下发 | `managementuser/clusterauthtoken`、`cavalidator` | 网关逐请求校验（等价路径） | different | 保持 Kcloude 路径，核对等价性 | OrbStack | P7 |
+| D24 | 下游系统资源写保护 | `api/steve/disallow` | 已实现系统 Namespace 与托管策略保护 | implemented | — | OrbStack | — |
+| D25 | 隐藏本地集群 | `hide-local-cluster` | Kcloude 无本地集群概念 | not-applicable | — | — | — |
+| D26 | 删除集群时清理全部模块的数据 | `management/clustergc` | `cleanupServiceURLs()` 没有包含 fleet 与 system（`kcloude-cluster/cmd/server/cleanup_p2.go:91-94`），会留下 Fleet 侧 Secret/Cluster | partial | 补齐清理服务清单 | OrbStack | P4b |
 
-### 4.7 应用、Helm 与 GitOps
+### 5.5 E 工作负载
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| G01 | Catalog/ClusterRepo：HTTP/OCI/Git 仓库、index、refresh、错误状态 | `pkg/apis/catalog.cattle.io/v1/types.go`、`pkg/catalogv2/*`、`controllers/dashboard/helm/*` | 已实现全局 `workload_catalog_repos`：HTTP/HTTPS、OCI 单仓库/Registry 根枚举、Git `index.yaml` 或目录扫描；支持 Basic/SSH 凭据加密、CA/TLS 选项、错误状态、refresh、受保护图标代理、values schema/README/questions；OrbStack 四类仓库均真实刷新并读取 Chart 归档 | complete | 与 Fleet/自动刷新调度整合时可复用 Catalog 状态 | P4 |
-| G02 | Helm App 安装、升级、回滚、卸载、失败状态 | `pkg/apis/catalog.cattle.io/v1/helm.go`、`pkg/catalogv2/helmop/*`、`api/steve/catalog/*` | 已接入 Helm SDK v3.22.2 真实生命周期及 `workload_helm_operations` 异步队列：install/upgrade/rollback/uninstall、进度/日志/错误/结果、失败重试、审计、真实 Release Secret、values/reuse-values、chartSource 同步；后台保留用户身份并继续 Kubernetes impersonation。OrbStack 已验证 OCI→Git→回滚→HTTP reuse-values→卸载、失败重试、受限 Developer downstream RBAC 拒绝及审计 | complete | Rancher 的独立 Helm operation Pod 模型由进程内队列等价承载；Fleet 独立在 G03 | P4 |
-| G03 | Fleet：GitRepo、Bundle、BundleDeployment、ClusterGroup、Target/集群组、drift、同步状态 | `pkg/controllers/provisioningv2/fleetcluster/*`、`fleetcharts/*`、Fleet CRD | 新增 `kcloude-fleet` 与 `fleet_settings`：真实安装 Rancher v2.11 对齐 Fleet chart/CRD；提供 Workspace、GitRepo、Bundle、BundleDeployment、Cluster、ClusterGroup API 与 Kcloude UI；支持目标集群注册/移除、force sync、pause/resume、drift 检测与 correct-drift、失败诊断；`inheritedFleetWorkspacePermissions` 映射为真实 Workspace RoleBinding，`fleet-local` 保留保护。OrbStack 完成同步、自动更新、暂停/恢复、漂移纠正、错误恢复、RBAC、卸载全链路验证 | complete | 多集群真实注册使用同一 Fleet Cluster/Secret 接口；单机验收仅覆盖本地目标 | P4 |
-| G04 | Kcloude 自定义 GitOps（repo/path/cluster diff/sync/rollback，本地 Git 允许） | Rancher Fleet 不等价于此自定义模型 | 已有真实 git materialize/apply/prune/diff/rollback/auto-sync；`delivery/gitops.go` | custom-only | 保留；UI/菜单已标注“Kcloude GitOps（自有）”，与 Fleet 多集群 GitOps 明确分离 | — |
-| G05 | Kcloude 发布管理（发布记录、reconcile、回滚、暂停、日志） | Rancher 无同名记录模型 | 已有真实 Deployment 回滚/暂停/状态 reconcile 与发布台账；`delivery/*` | custom-only | 保留；UI/菜单已标注“Kcloude 发布（自有）”，不属于 Rancher Fleet | — |
-| G06 | Rancher UI Plugin/NavLink 扩展机制 | `pkg/apis/catalog.cattle.io/v1/plugin.go`、`ui.cattle.io/v1/types.go` | Kcloude 使用自研 React 页面/菜单 | not-applicable | 不复刻 Rancher UI 插件体系；Kcloude 插件机制如有需求单独设计 | — |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| E01 | Deployment 全生命周期（含暂停、回滚到指定版本、多容器） | `project.cattle.io/v3`、`managementagent/workload` | 动作 scale/restart/rollback/image/logs（`kcloude-workload/cmd/server/main.go:146-262`）；回滚只回到上一版本，`revision` 参数被收下但忽略（`main.go:108-114`）；无暂停；主容器只有一个，表单不能加 sidecar | partial | 补暂停/恢复、回滚到指定版本、多容器；删除只写数据库的潜伏分支（`main.go:71-124`） | OrbStack | P7 |
+| E02 | Pod 日志/事件/终端 | `api/steve/clusters` | 日志/事件/终端 ticket 已实现（`k8s.go:578-705`、`terminal.go:62-79`）；`terminal` 动作名不副实，只是一次性只读命令 | implemented | 整改 `terminal` 命名 | OrbStack | P7 |
+| E03 | StatefulSet | 同 E01 | 已实现 | implemented | — | OrbStack | — |
+| E04 | DaemonSet | 同 E01 | 已实现 | implemented | — | OrbStack | — |
+| E05 | Job | 同 E01 | 已实现 | implemented | — | OrbStack | — |
+| E06 | CronJob | 同 E01 | 已实现 | implemented | — | OrbStack | — |
+| E07 | ReplicaSet | 同 E01 | 已实现 | implemented | — | OrbStack | — |
+| E08 | 完整 PodTemplate 表单 | `norman/customization/workload` | 已实现 | implemented | — | OrbStack | — |
+| E09 | YAML Apply/Dry-run/Diff | `norman/customization/yaml` | 通用资源接口有 dry-run 与 diff（`kcloude-cluster/cmd/server/generic_resources.go:572-741`）；工作负载页的「YAML 导入」是立即生效的 apply（`kcloude-workload/cmd/server/k8s.go:1457-1617`）；diff 是朴素 JSON 比较，未经服务端合并 | partial | 工作负载入口补 dry-run/diff；diff 按服务端语义 | OrbStack | P7 |
+| E10 | Watch/Informer/事件推送 | `managementuser/healthsyncer`、`managementagent/workload` | Agent 监听 22 种资源（`kcloude-agent/cmd/agent/informers.go:25-48`）；resync 为 0，500ms 合并窗口；未监听 events、namespaces、serviceaccounts | partial | 按需扩展监听；断线重连验收 | OrbStack | P7 |
+| E11 | Helm release 查看 | `catalog.cattle.io/v1` | 已实现（P4） | implemented | — | OrbStack | — |
+| E12 | Windows 工作负载支持 | `managementuser/windows`、`windows_types.go` | 可通过通用字段表达，无专属处理 | partial | 调度与污点处理 | 单测 | P7 |
+| E13 | 工作负载健康汇总 | `managementuser/healthsyncer` | 仅就绪副本数 | partial | 健康条件 | OrbStack | P7 |
+| E14 | Pod 资源使用与公共端点 | `managementagent/podresources`、`targetworkloadservice` | P5 有 Namespace/工作负载级指标查询（`monitoring_query.go:484-497`）；Pod 级资源使用与公共端点缺失 | missing | 随 P5 指标补 | OrbStack | P5 |
 
-### 4.8 可观测性
+### 5.6 F 网络、存储、配置与策略
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| H01 | Rancher Monitoring（Prometheus + Grafana + exporters）部署/配置/状态 | Rancher system charts/monitoring chart、dashboard 集成；`pkg/controllers/dashboard/*` | 仅配置 `PROMETHEUS_URL` 用于告警评估，无监控栈安装/状态管理 | missing | 真实部署/接入 Prometheus+Grafana，显示组件状态、数据源、权限；使用 Kcloude 自有监控页面 | P5 |
-| H02 | 指标查询与时间序列 | Prometheus 集成 | 网关 `/api/overview/metrics` 只有网关 QPS/P99 与节点汇总；业务指标未接入 | partial | 增加 Prometheus 查询 API（query/range）、集群/标签过滤、RBAC、前端趋势图和命名空间/工作负载指标 | P5 |
-| H03 | 集群/项目/工作负载监控 Dashboard | Rancher monitoring UI | 只有概览和节点平均水位，无 Grafana/多维度监控 | partial | 自有 Kcloude 风格 Dashboard，支持 CPU/内存/磁盘/网络/API/工作负载/命名空间维度 | P5 |
-| H04 | 告警规则、PromQL 测试、周期评估、生命周期 | Alertmanager/PrometheusRule 集成 | 已有 `alert-rules` CRUD、Prometheus 自动评估、test/silence；`observability/*` | partial | 对齐 PrometheusRule/AlertmanagerConfig 语义，保留自定义规则；规则同步到 K8s 并记录评估状态 | P5 |
-| H05 | Alertmanager Receiver/Notifier、路由、静默、恢复 | Alertmanager 配置与 Rancher monitoring | 告警事件有本地 ack/一小时 silence，无 Alertmanager receiver/route/silence 对象 | missing | 接入 Alertmanager API/CRD，增加 Receiver/Route/Silence 管理，恢复事件与通知确认 | P5 |
-| H06 | 告警事件查询、确认、静默、关联日志 | Rancher monitoring/alerting 交互 | alert-events 有列表/ack/silence/related-logs；数据主要本地 DB/Kafka | partial | 以 Alertmanager/Prometheus 为源或双写，事件生命周期/恢复闭环与 RBAC | P5 |
-| H07 | 多通知渠道（Email/Webhook/Slack/PagerDuty/WeCom/SMS 等，以 Rancher/Alertmanager 支持为准） | Alertmanager notifier/Receiver、外部渠道 | 已实现邮件/Webhook/企业微信真实发送，短信返回未配置；`system/notify.go` | partial | 扩展 Alertmanager 支持的渠道，真实发送测试，密钥脱敏与审计 | P5 |
-| H08 | Logging：Fluent Bit/Fluentd、Flow/ClusterFlow、Output/ClusterOutput | Rancher logging chart/CRD 集成 | 无 Logging Operator/Flow/Output 模型 | missing | 接入 Logging Operator 或等价采集链路，支持 Flow/Output CRUD、启停、状态 | P5 |
-| H09 | 日志采集、Kafka/ES/MySQL 查询、过滤/分页/时间范围 | Rancher logging 查询/外部日志系统 | 原生 Kafka consumer 写入 `observability_logs` + ES 查询回退 MySQL；无 K8s 日志采集器 | partial | 由 Fluent Bit/Logging 采集 Pod 日志进 Kafka/ES；保留 MySQL 回退与搜索排序 | P5 |
-| H10 | 集群事件中心/资源事件流 | Rancher/K8s Events | 只有 Pod events 和告警事件，无全局/集群事件中心 | missing | 增加 K8s Events watcher、事件筛选/搜索/保留策略，关联工作负载/节点 | P5 |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| F01 | Service 完整 spec | `managementagent/{endpoints,externalservice}` | 已实现；不支持 ExternalName，selector 只支持 k=v，Service 自身的 labels 被设成 pod selector（`kcloude-network/cmd/server/k8s.go:183`） | implemented | 修正 labels 行为 | OrbStack | P7 |
+| F02 | Ingress 完整规则/TLS | `managementagent/{ingress,ingresshostgen}` | 已实现 | implemented | 主机名生成见 F16 | OrbStack | — |
+| F03 | NetworkPolicy | `managementuser/networkpolicy` | 已实现 | implemented | — | OrbStack | — |
+| F04 | Endpoints/DNS 关联视图 | `managementagent/{endpoints,dnsrecord}` | 有 kubeEndpoint 类型，无独立视图 | missing | 端点与 DNS 记录页面 | OrbStack | P7 |
+| F05 | Ingress Controller 状态 | dashboard 集成 | 已实现 | implemented | — | OrbStack | — |
+| F06 | Istio / Service Mesh | rancher-istio chart、`istio-virtual-service-ui` | 缺失 | missing | 见 O03 | OrbStack | P10 |
+| F07 | PVC 完整 spec 与扩容 | `norman/customization/persistentvolumeclaim` | 扩容已实现；创建不支持 volumeMode、dataSource（PVC 克隆）、selector（`kcloude-storage/cmd/server/k8s.go:80-148`） | partial | 创建 PVC 时可选 dataSource/volumeMode | OrbStack | P7 |
+| F08 | PV | K8s 资源 | 已实现 | implemented | — | OrbStack | — |
+| F09 | StorageClass 与默认类 | `norman/store/storageclass` | 已实现，含默认类切换（`kcloude-storage/cmd/server/k8s.go:359-378,493-520`）；缺 mountOptions、allowedTopologies；切换默认类非原子 | implemented | 补字段；原子化 | OrbStack | P7 |
+| F10 | VolumeSnapshot | K8s snapshot CRD | 已实现 | implemented | — | OrbStack | — |
+| F11 | ConfigMap | `norman/store/secret` 同类 | 已实现 | implemented | — | OrbStack | — |
+| F12 | Secret 值查看与 immutable | `norman/customization/secret`、`norman/store/secret` | values 动作与 immutable 保护已实现；读明文与「config 模块写权限」绑定，靠角色名约定判断（`kcloude-gateway/cmd/server/authorize.go:113-150`） | implemented | 随 RBAC 对齐改为按资源权限 | OrbStack | P7 |
+| F13 | HPA | `norman/store/hpa` | 原生 HPA（仅 Resource 指标，`kcloude-config/cmd/server/k8s.go:649-735`）与本地评估循环并存；本地循环启动即开、每 30 秒直接改 Deployment 副本数，与原生 HPA 抢写，无缩容逻辑、无开关（`main.go:155-364`） | different | 本地评估下线（处置表第 3 行）；原生 HPA 补 custom/external 指标与 behavior | OrbStack | P4b |
+| F14 | PDB/LimitRange/ResourceQuota/CRD 动态资源 | Steve 通用资源 | 已实现 | implemented | — | OrbStack | — |
+| F15 | ServiceAccount、Certificate、Registry、BasicAuth/SSH | `project.cattle.io/v3` | 已实现 | implemented | — | OrbStack | — |
+| F16 | Ingress 主机名自动生成 | `managementagent/ingresshostgen` | 无 | different | 空 host 时的生成规则 | 单测 | P7 |
+| F17 | 集群证书视图与到期 | `norman/store/cert`、`managementuser/certsexpiration` | 缺失 | missing | 见 I07 | OrbStack | P6 |
+| F18 | CRD 对象本身的增删改查 | `norman/store/crd` | 通用资源页可浏览，不能管理 CRD | partial | CRD 管理入口 | OrbStack | P7 |
+| F19 | API Service 状态视图 | `norman/store/apiservice`、`dashboard/apiservice` | 缺失 | missing | 状态列表 | OrbStack | P7 |
+| F20 | OCI 仓库目录 | `norman/customization/oci` | 缺失 | missing | P7 设计前确认用途 | 单测 | P7 |
 
-### 4.9 运维与安全
+### 5.7 G 应用、Helm 与 GitOps
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| I01 | Rancher Backup / Velero / 快照恢复集成 | Rancher backup chart/CRD、外部 Velero | 只有 Kcloude 卷快照备份策略与巡检；无 Velero 资源/调度 | missing | 接入 Velero（或兼容备份组件），实现 Backup/Restore/Schedule/状态，使用真实集群测试 | P6 |
-| I02 | CIS Benchmark / ClusterScan | `cluster_scan_types.go`、Rancher CIS chart | Kcloude 有自定义安全扫描项与结果，但规则/输出并非 Rancher CIS | partial | 接入 CIS Benchmark/ClusterScan 结果与报告，保留 Kcloude 自定义扫描扩展 | P6 |
-| I03 | Pod Security Admission configuration template | `pod_security_types.go`、PSA 控制器/模板 | 无 PSA 模板与 namespace 绑定 | missing | 增加 PSA 配置模板与 Namespace 绑定，按 Rancher 语义校验/展示违规 | P6 |
-| I04 | Kcloude 自定义安全扫描（节点/配置/证书等规则） | Rancher 无完全同名实现 | `kcloude-auth/cmd/server/scan.go`、`security_checks` | custom-only | 保留；与 CIS 结果分开展示或合并视图并防止混淆 | P6 |
-| I05 | Kcloude 卷快照备份策略、保留/恢复、定时调度 | Rancher 的 RKE ETCD 备份不等价 | `ops/backup.go`、`scheduler.go` 已实现真实 VolumeSnapshot 备份/恢复 | custom-only | 保留并补强；P2/P3 的 RBAC/项目权限接入后限制范围 | P6 |
-| I06 | Kcloude 巡检任务/定时调度/明细报告 | Rancher 无同名巡检 | `ops/inspect.go` 已实现真实 K8s 检查与调度 | custom-only | 保留；与事件/告警/审计联动，确保不伪造执行结果 | P6 |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| G01 | 全局 ClusterRepo 与集群级 Repo | `catalog.cattle.io/v1`、`pkg/catalogv2` | 只有全局仓库 `workload_catalog_repos`（无 cluster 字段，`catalog_repos.go:20-27`）；HTTP/OCI/Git 三类 | partial | 增加集群级 Repo | OrbStack | P4b |
+| G02 | Helm App 生命周期与操作选项 | `pkg/catalogv2/helmop`、`dashboard/helm`、`api/steve/catalog`、`api/steve/catalog/types/rest.go:28-95` | install/upgrade/rollback/uninstall 走异步队列与 Helm SDK；wait、timeout、create-namespace 写死，用户只能传 values、chart 来源、description、revision（`kcloude-workload/cmd/server/helm.go:159-314`） | partial | 补 timeout、wait、noHooks、force、takeOwnership、historyMax、cleanupOnFail、resetValues、upgrade 自动 install、projectId 与自动建 Namespace、多 chart、generateName、labels/annotations、卸载的 dryRun/keepHistory/noHooks；回滚改按 Rancher 方式（upgrade 指定旧版本） | OrbStack | P4b |
+| G03 | Fleet：Workspace/GitRepo/Bundle/BundleDeployment/Cluster/ClusterGroup | `pkg/fleet`、`provisioningv2/{fleetcluster,fleetworkspace}` | 资源、四种 target、pause/resume/sync、workspace RBAC、集群注册均已实现（`kcloude-fleet/cmd/server/fleet_handlers.go:671-694`、`fleet_resources.go`）；`correct-drift` 只是切换开关，不是立即纠正；同一集群可被注册到多个 workspace | partial | correct-drift 改为递增 `fleet.cattle.io/force-sync-generation`；跨 workspace 去重；多集群复测 | OrbStack×2 | P4b |
+| G04 | Kcloude 自有 GitOps | 无 | `kcloude-delivery` gitops.go、gitops_loop.go | custom-only | 下线并入 Fleet（处置表第 1 行） | OrbStack | P4b |
+| G05 | Kcloude 发布管理 | 无 | `release_loop.go` | custom-only | 回滚/暂停改用工作负载接口，台账保留 | OrbStack | P4b |
+| G06 | UI 插件机制 | `catalog.cattle.io/v1` UIPlugin | 不适用 | not-applicable | — | — | — |
+| G07 | 默认仓库（rancher-charts、partner、rke2） | `chart-default-url`、`chart-default-branch`、`partner-chart-default-*` | 缺失 | missing | 启动时幂等创建，地址可配 | OrbStack | P4b |
+| G08 | App 列表覆盖全部命名空间 release | `dashboard/helm/apps` | 已实现：遍历集群全部 Helm release Secret 同步（`kcloude-cluster/cmd/server/main.go:1306-1361`）；无按 Project 的视图 | implemented | 补 Project 视图 | OrbStack | P4b |
+| G09 | Fleet chart 安装与集群→Workspace 分配 | `dashboard/fleetcharts`、`fleetworkspace`、`fleet-default-workspace-name` | 安装已实现；Workspace 分配只有手工的 `POST /api/fleet/clusters`（`fleet_handlers.go:496-525` → `fleet_resources.go:631-711`），集群记录没有 workspace 字段，创建集群时不分配 | partial | 集群记录增加 workspace 字段并在创建时分配 | OrbStack×2 | P4b |
+| G10 | 系统 chart 部署方式（webhook/capi/fleet） | `provisioningv2/managedchart`、`dashboard/systemcharts` | Kcloude 自有安装方式 | not-applicable | — | — | — |
 
-### 4.10 系统设置与平台能力
+### 5.8 H 可观测性
 
-| ID | Rancher 能力 | Rancher 依据 | Kcloude 现状与依据 | 状态 | 目标与建议 | 阶段 |
-| --- | --- | --- | --- | --- | --- | --- |
-| J01 | Global Settings 完整目录与语义 | `pkg/settings/setting.go`、`controllers/management/settings/*`、`global_types.go` | 只有一组自定义设置（platformName、defaultCluster、sessionTimeout、auditRetention、autoRefresh、passwordPolicy、mfa、oidc/ldap/saml、通知、API Token、license 等） | partial | P0 后按 Rancher setting 列表逐项提取；保留 Kcloude 自有设置，Rancher 同名项按其语义实现并文档化 | P7 |
-| J02 | Feature Flag 启停与依赖约束 | `pkg/features/feature.go`、`controllers/management/feature/*` | 无全局 Feature Flag 模型 | missing | 增加 Feature 设置/状态、依赖校验、UI 禁用/提示、后端拒绝未启用功能 | P7 |
-| J03 | 设置真正生效：sessionTimeout、密码策略、默认集群、自动刷新、审计留存等 | `pkg/settings/*`、auth/token/settings 控制器 | 部分已消费：sessionTimeout、passwordPolicy、MFA、auditRetention、defaultCluster、autoRefresh；OIDC/LDAP/SAML/OPA 仅为禁用占位 | partial | 逐项建立“设置键 → 消费方 → 测试”表；未消费项要么实现，要么移除/标注 | P7 |
-| J04 | Branding/平台名称/UI 自定义 | Rancher settings/branding 相关设置 | platformName 设置已存在，页面标题/品牌是否全链路使用需验证；Kcloude 前端可保持自有风格 | partial | 统一品牌配置注入（页面标题、Logo/文案如需要），不复制 Rancher UI | P7 |
-| J05 | API Server/Rancher 操作审计、审计查询 | `pkg/auth/audit/*`、Rancher audit settings | 网关写 `security_audit_logs`、Kafka 异步、ES 检索/回填、MySQL 回退；`auth/internal/rpc` | partial | 对齐 Rancher 审计字段/动作/敏感读规则，接入 RBAC 与保留/转发策略；明确与 K8s audit 的边界 | P7 |
-| J06 | 审计转发（Webhook/Syslog/Kafka/SIEM 等） | `pkg/auth/audit/logwriter.go`、audit settings | `audit_forward.go` 已支持 Kafka/Webhook/Syslog（UDP），配置来自系统设置 | partial | 完善 TCP Syslog/重试/失败队列/指标与 UI 配置，测试真实接收端 | P7 |
-| J07 | License/授权校验与功能限制 | Rancher CSP/license 相关机制（非 Kcloude 同名） | Kcloude 有 license 设置、到期门禁、节点/用户/功能字段；`system/main.go`、`gateway/license.go` | custom-only | 保留并按 Kcloude 商业授权语义完善，不影响 Rancher 对齐的其他功能 | P7 |
-| J08 | Support Bundle / supportconfig 生成 | `pkg/api/steve/supportconfigs/*` | 无 | missing | 增加支持包生成/下载（含脱敏配置、日志、状态摘要）与权限控制 | P7 |
-| J09 | DynamicSchema/发现 API、CRD 动态资源浏览 | `pkg/apis/management.cattle.io/v3/schema_types.go`、`api/steve/*` | 无 DynamicSchema/通用发现；只有固定资源和 YAML apply | missing | 增加 K8s discovery/CRD schema、通用资源列表/详情/YAML 编辑，前端按 Kcloude 风格实现 | P3/P7 |
-| J10 | UI Plugin/NavLink | `pkg/apis/catalog.cattle.io/v1/plugin.go`、`ui.cattle.io/v1/types.go` | Kcloude 前端不使用 Rancher 插件体系 | not-applicable | 不复制；如 Kcloude 需要扩展机制另行设计 | — |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| H01 | Monitoring 部署与组件状态 | rancher-monitoring chart | `stack.go`、`helm.go`（代码完成，未验收） | partial | P5 验收；修正卸载行为 | OrbStack | P5 |
+| H02 | 指标查询 | Prometheus | `monitoring_query.go`（未验收；受限用户恒为 0） | partial | 修正后验收 | OrbStack | P5 |
+| H03 | 监控 Dashboard | cattle-dashboards | Kcloude 自有 Dashboard（未验收） | partial | P5 验收 | OrbStack | P5 |
+| H04 | 告警规则 | PrometheusRule | PrometheusRule 同步 + 本地评估引擎并存 | different | 本地评估下线（处置表第 4 行） | OrbStack | P5 |
+| H05 | Receiver/Route/Silence/恢复 | AlertmanagerConfig、rancher-alerting-drivers | Alertmanager 集成（代码完成）；「全局」静默仅改本地状态 | different | 统一 Alertmanager 模型（处置表第 5 行） | OrbStack | P5 |
+| H06 | 告警事件查询/确认/静默 | Monitoring UI | 已实现事件同步（代码完成） | partial | 平台事件与告警事件分开 | OrbStack | P5 |
+| H07 | 通知渠道 | rancher-alerting-drivers | `kcloude-system/notify.go` 六渠道 | different | 告警通知经 Alertmanager（处置表第 5 行） | OrbStack | P5 |
+| H08 | Logging：Flow/ClusterFlow/Output/ClusterOutput | rancher-logging chart | `logging_resources.go`（代码完成，未安装验收） | partial | P5 验收 | OrbStack | P5 |
+| H09 | 日志采集与检索 | rancher-logging | Kafka 消费 + ES/MySQL 回退 | partial | 采集链路验收 | OrbStack | P5 |
+| H10 | 事件中心 | K8s Events | `events_center.go`（代码完成） | partial | P5 验收 | OrbStack | P5 |
+| H11 | 组件卸载安全 | Helm 语义 | 删除整个系统命名空间并剥离所有 CRD finalizer（`helm.go`） | different | 只卸载 release 资源 | OrbStack | P5 |
+| H12 | Grafana 与内置仪表盘 | cattle-dashboards | chart 会安装 Grafana（`stack.go:154`），并有访问权限配置（`:699-707`）；是否有可用的代理入口待 P5 核对 | partial | 提供入口或明确边界 | OrbStack | P5 |
+| H13 | CIS 扫描失败告警 | rancher-cis-benchmark alertingrule | 缺失 | missing | 随 I02 | OrbStack | P6 |
+| H14 | 应用内用户通知 | `notification_types.go` RancherUserNotification | 缺失 | missing | 通知中心 | OrbStack | P7 |
 
-### 4.11 Kcloude 独有功能
+### 5.9 I 备份与安全
 
-| ID | Kcloude 独有能力 | 现状与依据 | 状态 | 处理原则 | 阶段 |
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| I01 | Rancher Backups：Backup（周期/保留/S3/加密）、Restore、ResourceSet | rancher-backup chart、`resources.cattle.io/v1` | 缺失。原矩阵写的 Velero 不是 Rancher 功能 | missing | 平台自身数据的备份恢复 | OrbStack + MinIO | P6 |
+| I02 | CIS Benchmark / ClusterScan（Benchmark、Profile、Report、计划扫描、保留） | rancher-cis-benchmark chart、`cis.cattle.io/v1` | 缺失 | missing | 按 Rancher 模型实现 | OrbStack | P6 |
+| I03 | PSA 配置模板 | `pod_security_types.go`、webhook psa、默认模板 privileged/restricted | 缺失 | missing | 模板 + 集群默认 + Namespace 标签 | OrbStack | P6 |
+| I04 | Kcloude 自定义安全扫描 | 无 | `kcloude-auth/cmd/server/scan.go` | custom-only | 作为自定义 Benchmark 并入（处置表第 6 行） | OrbStack | P6 |
+| I05 | Kcloude 卷快照备份策略 | 无 | `kcloude-ops/backup.go` | custom-only | 只对齐流程层（处置表第 7 行） | OrbStack | P6 |
+| I06 | Kcloude 巡检任务 | 无 | `kcloude-ops/inspect.go` | custom-only | 并入 ClusterScan（处置表第 6 行） | OrbStack | P6 |
+| I07 | 证书到期检查与通知 | `management/certsexpiration`、`managementuser/certsexpiration` | 缺失 | missing | 到期列表与告警 | OrbStack | P6 |
+| I08 | RKE1 EtcdBackup | `management/etcdbackup` | 不适用 | not-applicable | — | — | — |
+| I09 | 密钥加密轮换与 KMS | `rke.cattle.io/v1` EncryptionKeyRotation | 缺失 | missing | 见 L13 | 单测+未验收 | P8 |
+
+### 5.10 J 系统设置与平台
+
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| J01 | Settings 全量（156 键） | `pkg/settings`、`pkg/auth/settings` | 20 个键，无统一注册表与默认值表 | partial | 逐键建立「键→消费方→测试」 | 单测 | P7 |
+| J02 | Feature Flags（26 个） | `pkg/features` | 无通用机制；RBAC 中的 `features` 权限名悬空 | missing | Feature 模型与启停 | 单测 | P7 |
+| J03 | 设置真正生效 | `pkg/settings` 消费方 | 6 个键存了没人用；`auditRetention`、`mfa`、`license` 默认值不一致 | partial | 无消费方的实现或移除 | 单测 | P7 |
+| J04 | 品牌与横幅 | `ui-*` 设置 | 仅 `platformName` | partial | 品牌、横幅、首页 | 单测 | P7 |
+| J05 | 审计日志（启动参数：路径、级别 0–3、留存） | `main.go`、`pkg/auth/audit` | 两条写入路径行为不同；授权拒绝、kubectl 直连、exec、shell 不审计；无脱敏 | different | 按 Rancher 语义重做覆盖与脱敏 | OrbStack | P7 |
+| J06 | 审计转发 | 无 | Kafka/Webhook/Syslog 转发只覆盖网关路径 | custom-only | 保留并补齐覆盖 | OrbStack | P7 |
+| J07 | License | 无 | 已实现，仅到期生效 | custom-only | 保留 | — | — |
+| J08 | Support Bundle | `api/steve/supportconfigs/generator.go` | 缺失 | missing | 生成、脱敏、下载 | OrbStack | P7 |
+| J09 | 通用发现与 CRD 资源浏览 | Steve | 已实现 | implemented | — | OrbStack | — |
+| J10 | UI 插件 / NavLink | `ui.cattle.io` | 不适用 | not-applicable | — | — | — |
+| J11 | KDM 地址与本地镜像服务 | `rke-metadata-config`、`pkg/channelserver` | 缺失 | missing | 见 L02 | 单测+未验收 | P8 |
+| J12 | 系统默认镜像仓库 | `system-default-registry` | 各处独立覆盖 | partial | 统一设置 | 单测 | P7 |
+| J13 | 遥测、CSP adapter | `telemetry-opt`、`managedcharts/cspadapter` | 不适用 | not-applicable | — | — | — |
+| J14 | Rancher 专有设置（RKE1 engine-*、`ignore-node-name`、`cli-url-*`、`api-ui-version`、`server-image` 等） | `pkg/settings` | 不适用 | not-applicable | — | — | — |
+
+### 5.11 L 集群创建（RKE2/K3s）
+
+Kcloude 现状均为**缺失**（新范围）。设计稿在 P8 开始前提交确认。
+
+| ID | Rancher 能力 | v2.11.0 依据 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- |
-| K01 | 成本计量、成本行、账单 | `kcloude-operation/cmd/server/metering.go`、`main.go` 已实现真实计量估算与 CRUD | custom-only | 保留；Project/RBAC 已在平台层过滤，后续接入审计和更细计费维度 | P7 |
-| K02 | 发票申请 | `kcloude-operation` 发票 CRUD/applyInvoice | custom-only | 保留；属于 Kcloude 业务，不做 Rancher 等价改造 | P7 |
-| K03 | 工单支持 | `kcloude-operation` 工单 CRUD/close | custom-only | 保留；接入 RBAC/审计 | P7 |
+| L01 | Cloud Credential | `CloudCredential`、`management/cloudcredential` | 凭据模型、按 provider 的字段 schema、加密、脱敏、引用保护 | 单测 | P8 |
+| L02 | 驱动元数据与版本（KDM） | `pkg/kontainerdrivermetadata`、`rke-metadata-config` | K3s/RKE2 版本、驱动定义、系统组件版本；可配地址、缓存、离线兜底 | 单测 | P8 |
+| L03 | 节点驱动管理 | `NodeDriver`、`controllers/nodedriver`、webhook `nodedriver` | 启停内置驱动、自定义驱动、刷新 | 单测 | P8 |
+| L04 | 机器池与机器配置 | `provisioning/rke.go` RKEMachinePool、`rke-machine-config.cattle.io`、`capr/dynamicschema` | 角色、数量、规格、标签/污点、drain before delete、滚动配置 | 单测 | P8 |
+| L05 | Custom 注册集群 | `provisioningv2/cluster/import`、`RKEBootstrap`、`capr/bootstrap` | 注册命令/manifest、Token、insecure 选项、Windows 命令 | OrbStack（模拟节点） | P8 |
+| L06 | 云驱动机器创建 | `capr/machineprovision`、`machinenodelookup` | 创建/查找/删除云主机 | 单测+未验收 | P8 |
+| L07 | 节点 Plan 执行 | `rke.cattle.io/v1/plan`、`capr/planner`、`managesystemagent` | 安装脚本、配置、证书、加入集群、附加清单 | 单测（模拟节点） | P8 |
+| L08 | 集群配置分区 | `RKEClusterSpecCommon` | Etcd/ControlPlane/Worker/网络/仓库/升级/MachineSelector/Add-On/高级/YAML | 单测 | P8 |
+| L09 | 版本升级与并发/drain | `management/k3sbasedupgrade`、`ClusterUpgradeStrategy` | 控制面与 worker 并发、drain 选项 | 单测+未验收 | P8 |
+| L10 | 机器滚动替换与安全移除 | `capr/machinedrain`、`etcdmgmt` | etcd 成员安全移除、强制删除 | 单测+未验收 | P8 |
+| L11 | ETCD 快照 | `ETCDSnapshot*`、`capr/planner/{etcdcreate,etcdrestore,s3args}`、`snapshotbackpopulate` | 周期/S3/保留、按需创建、恢复、从快照建集群、列表回填 | 单测+未验收 | P8 |
+| L12 | 证书轮换与自定义证书 | `RotateCertificates`、`planner/certificaterotation` | 按服务轮换、状态 | 单测+未验收 | P8 |
+| L13 | 加密密钥轮换 / KMS | `RotateEncryptionKeys`、`planner/encryptionkeyrotation` | 轮换状态 | 单测+未验收 | P8 |
+| L14 | 集群模板 | `cluster_template_types.go`、`management/clustertemplate`、`cluster-template-enforcement` | 模板/版本/成员/问答、强制使用 | 单测 | P8 |
+| L15 | 暂停、强制同步、供给日志 | `provisioningv2/provisioninglog`、`provisioning.cattle.io/sync` | 日志流、注解动作 | 单测 | P8 |
+| L16 | 集群删除与云资源清理 | `provisioningv2/cluster/remove` | drain → 删除机器 → 清理云资源 | 单测+未验收 | P8 |
+| L17 | 集群密钥与私有仓库 | `provisioningv2/secret`、`RegistryConfig` | 仓库认证与 TLS 配置下发 | 单测 | P8 |
+| L18 | unmanaged 节点 | `capr/unmanaged` | 已有节点注册为非托管机器 | 单测 | P8 |
+| L19 | 节点 SSH / 密钥下载 | `api/steve/machine` | 密钥下载与 SSH | 单测+未验收 | P8 |
+| L20 | Agent 环境变量与调度定制 | `ClusterSpec.agentEnvVars`、`dashboard/clusterregistrationtoken/agentvars` | 合并 D19 | 单测 | P8 |
+| L21 | 内嵌 CAPI | `embedded-cluster-api`、`clusterAPIConfig` | 候选不纳入，设计稿确认 | — | P8 |
+| L22 | RKE1（nodepool、nodetemplate、rkeworkerupgrader、clusterprovisioner） | — | 不纳入 | — | — |
+| L23 | Harvester 节点驱动 | `harvestercleanup` | 不纳入；返回「未实现」 | — | — |
 
-## 5. 当前主要缺口与风险
+### 5.12 M 托管集群与集群驱动、O 集群工具、P 平台级
 
-### 5.1 安全与业务语义风险（高）
+| ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| M01 | KontainerDriver（内置 + 动态 + 启停） | `kontainer_types.go`、`management/drivers` | 缺失 | missing | 驱动管理页 | 单测 | P9 |
+| M02 | AKS 创建/导入/配置/升级/删除 | `management/aks`、`norman/customization/aks` | 缺失 | missing | 模拟云 API | 单测+未验收 | P9 |
+| M03 | EKS | `management/eks` | 缺失 | missing | 同上 | 单测+未验收 | P9 |
+| M04 | GKE | `management/gke` | 缺失 | missing | 同上 | 单测+未验收 | P9 |
+| M05 | 托管集群状态同步与命令式配置 | `dashboard/{hostedcluster,kubernetesprovider}`、`imperative-api-extension` | 缺失 | missing | 状态同步 | 单测 | P9 |
+| M06 | operator 权限与云凭据下发 | `management/authprovisioningv2` | 缺失 | missing | — | 单测 | P9 |
+| M07 | 上游配置刷新 | `management/clusterupstreamrefresher`、`*-refresh` 设置 | 缺失 | missing | 定时刷新 | 单测 | P9 |
+| M08 | operator 生命周期 | `management/clusteroperator` | 缺失 | missing | — | 单测 | P9 |
+| O01 | Monitoring | rancher-monitoring `106.0.0+up66.7.1-rancher.2` | 见 H01 | partial | 纳入统一「集群工具」入口 | OrbStack | P10 |
+| O02 | Logging | rancher-logging `106.0.0+up4.10.0-rancher.1` | 见 H08 | partial | 同上 | OrbStack | P10 |
+| O03 | Istio | rancher-istio `106.0.0+up1.22.1`、`istio-virtual-service-ui` | 缺失 | missing | 安装选项、VirtualService/DestinationRule 页面 | OrbStack | P10 |
+| O04 | OPA Gatekeeper | rancher-gatekeeper、rancher-gatekeeper-crd | 缺失 | missing | 安装、Constraint/Template 页面 | OrbStack | P10 |
+| O05 | NeuVector | neuvector `106.0.0+up2.8.5` | 缺失 | missing | 安装、状态、Launch | OrbStack | P10 |
+| O06 | Longhorn | longhorn `106.0.0+up1.6.4` | 缺失 | missing | 安装、状态、Launch | OrbStack | P10 |
+| O07 | Kubewarden | release-v2.11 无此 chart | 不适用 | not-applicable | — | — | — |
+| O08 | Pipelines、多集群应用、Global DNS | 已移除 | 不适用 | not-applicable | — | — | — |
+| P01 | webhook 校验/变更规则全集（27 个） | rancher-webhook v0.7.0 | 业务层部分覆盖 | partial | 建立规则→实现位置对照，逐条补齐 | 单测 | P7 |
+| P02 | K8s API 代理与 impersonation | `pkg/impersonation`、`api/steve/proxy` | 已实现 | implemented | — | OrbStack | — |
+| P03 | 聚合 API 与扩展白名单代理 | `api/steve/aggregation`、`managementapi/whitelistproxy` | 不适用 | not-applicable | — | — | — |
+| P04 | 隧道与对端路由 | `tunnelserver`、`peermanager` | 单活隧道 | partial | 多活留待高可用设计 | 单测 | P7 |
 
-1. **当前权限与 Rancher 不一致**：自定义角色名包含模块名即可写，与 Rancher RoleTemplate/Binding 完全不同。
-2. **下游 K8s RBAC 未按用户执行**：Kcloude 后端使用平台保存的 kubeconfig 执行操作，需补 impersonation 或权限同步，否则具备前端权限的用户可能绕过下游 K8s RBAC。
-3. **多租户目前只是登记**：`security_tenants.namespaces` 是字符串字段，未创建 Rancher Project，也不强制 namespace 归属和配额。
-4. **SSO 仅是禁用开关**：`oidc/ldap/saml` 只是设置项，不能登录；必须真实接入全部 Provider 并在 UI 隐藏/禁用未配置能力。
-5. **Rancher 导入流程不一致**：Kcloude 直连 kubeconfig，缺少 Agent/注册 Token/集群成员模型，不能保持 Rancher 的导入业务生命周期。
+### 5.13 控制器包逐包对应
 
-### 5.2 功能缺口（中高）
+| 控制器包（v2.11.0） | 矩阵行 |
+| --- | --- |
+| management/agentupgrade | D18 |
+| management/{aks,eks,gke,drivers,authprovisioningv2,clusterupstreamrefresher,clusteroperator} | M01–M08 |
+| management/auth | A01–A14、B03–B05、B09 |
+| management/certsexpiration | I07 |
+| management/cloudcredential | L01 |
+| management/{cluster,clusterconfigcopier,clusterconnected,clusterdeploy,clusterstatus,clustergc} | D03–D07、D15 |
+| management/clusterprovisioner、etcdbackup、nodepool、nodetemplate、rkeworkerupgrader | L22（RKE1） |
+| management/clusterstats | D17 |
+| management/clustertemplate | L14 |
+| management/feature、settings | J01、J02 |
+| management/imported、importedclusterversionmanagement、k3sbasedupgrade | D01、D02、D11、L09 |
+| management/node | D09 |
+| management/rbac | B06 |
+| management/secretmigrator | L17（内部迁移机制） |
+| management/usercontrollers | A12 |
+| dashboard/{apiservice,chart,clusterindex} | F19、G01 |
+| dashboard/clusterregistrationtoken | D02、L05、L20 |
+| dashboard/cspadaptercharts、mcmagent、plugin | J13、O08、G06（不纳入） |
+| dashboard/{fleetcharts,systemcharts} | G09、G10 |
+| dashboard/helm | G01、G02、G08 |
+| dashboard/{hostedcluster,kubernetesprovider} | M05 |
+| dashboard/scaleavailable | D19 |
+| provisioningv2/{cluster,provisioningcluster,provisioninglog,managedchart,machineconfigcleanup,secret} | L04–L08、L15–L17、L21 |
+| provisioningv2/{fleetcluster,fleetworkspace} | G09 |
+| provisioningv2/harvestercleanup | L23 |
+| capr/*（12 个包） | L04–L07、L10–L13、L18 |
+| managementuser/{cavalidator,clusterauthtoken} | D23 |
+| managementuser/certsexpiration | I07 |
+| managementuser/healthsyncer | E13 |
+| managementuser/machinerole、nodesyncer | D08、D09 |
+| managementuser/networkpolicy | C08 |
+| managementuser/nsserviceaccount、rbac | B06、B11 |
+| managementuser/resourcequota | C06、C07 |
+| managementuser/secret | B11（系统账号密钥） |
+| managementuser/snapshotbackpopulate | L11 |
+| managementuser/windows | E12 |
+| managementagent/{dnsrecord,endpoints,externalservice} | F04 |
+| managementagent/{ingress,ingresshostgen} | F02、F16 |
+| managementagent/nslabels | C03 |
+| managementagent/{nsserviceaccount,podresources,targetworkloadservice,workload} | B11、E14、E01 |
 
-1. Helm Catalog 与 Helm 变更操作缺失；现有 `helm-apps` 只是读取已有 release。
-2. Fleet/Catalog/Monitoring/Logging/CIS/Alertmanager 等 Rancher 生态能力未接入真实 CRD/组件。
-3. 工作负载/网络/配置创建表单仅支持简化字段，无法覆盖 Rancher 的完整 YAML 与 Kubernetes spec。
-4. ReplicaSet、PV、ServiceAccount/Certificate/Registry/BasicAuth/SSH、PDB/LimitRange/ResourceQuota 已有专属页面，但 Workload/Network/Config 的结构化表单仍不等于完整 Kubernetes spec，复杂配置需走通用 YAML 资源页。
-5. Agent informer 与事件 WebSocket 已覆盖核心资源，但并非所有 CRD 都支持实时 watch，仍保留定时同步补偿。
-6. 集群 Shell、API 代理、通用资源/CRD 浏览已实现；Support Bundle 等运维能力仍在后续阶段。
+## 6. 内置角色覆盖对照（Rancher v2.11.0）
 
-### 5.3 测试与依赖风险（中）
+- Rancher GlobalRole（14）：clusters-create、nodedrivers-manage、kontainerdrivers-manage、users-manage、roles-manage、authn-manage、settings-manage、features-manage、clustertemplates-create、clustertemplaterevisions-create、view-rancher-metrics、admin、user、user-base；另 restricted-admin 与 fleetworkspace-admin/member/readonly。
+  - Kcloude 已有：admin、user、users-manage、roles-manage、authn-manage、settings-manage、catalog-manage、fleetworkspaces-manage、fleetworkspace-admin/member/readonly。
+  - **缺 9 个**：restricted-admin、user-base、clusters-create、nodedrivers-manage、kontainerdrivers-manage、features-manage、clustertemplates-create、clustertemplaterevisions-create、view-rancher-metrics。
+  - Kcloude 额外（旧模型遗留）：developer、viewer、standard-user。
+- Rancher RoleTemplate（45）：见 `pkg/data/management/role_data.go`。
+  - Kcloude 已有：cluster-admin、cluster-owner、cluster-member、clusterroletemplatebindings-manage/view、nodes-manage/view、projects-create/view、storage-manage、project-owner、project-member、read-only、admin、edit、view、workloads-manage。
+  - **缺 16 个**：backups-manage、clustercatalogs-manage/view、create-ns、workloads-view、ingress-manage/view、services-manage/view、secrets-manage/view、configmaps-manage/view、persistentvolumeclaims-manage/view、serviceaccounts-manage/view、projectroletemplatebindings-manage/view、project-monitoring-readonly、monitoring-ui-view、events-view。navlinks-manage/view 属 UI 扩展，不纳入。
 
-1. 本地 OrbStack 是单节点集群；可验证导入、RBAC、Workload、Helm、Fleet、监控/日志等主链路，但 Longhorn 等分布式存储能力不一定适用于单节点环境，需用 CSI hostpath/local-path 或明确标注测试替代。
-2. 全部认证 Provider 需要对应的测试 IdP/AD/OIDC/SAML 配置；没有真实 IdP 时至少用本地 mock/自签测试服务完成回调/同步测试，并在依赖清单中记录。
-3. 当前工作树已有 50+ 个未提交修改；后续必须保留并避免覆盖。
+## 7. Kcloude 独有功能处置表（细化）
 
-## 6. 建议的目标模型（P1/P2 前置）
+依据：同类功能重叠部分改为 Rancher 逻辑，旧数据不迁移。「改为 Rancher 逻辑」一列是执行时必须删除或改造的具体对象；逐项的文件、路由、表、前端与引用方证据见 §7.1。
 
-### 6.1 租户与 Project 映射建议
+| # | Kcloude 功能 | 改为 Rancher 逻辑（下线/改造） | 保留 | 阶段 |
+| --- | --- | --- | --- | --- |
+| 1 | 自有 GitOps（`/delivery/gitops`） | 删除 `gitops.go`、`gitops_loop.go` 的同步引擎与 `diff/sync/rollback` 动作、表 `delivery_gitops_apps`、页面与菜单、RBAC 别名 `gitops-apps → gitrepos`、网关 `developerWritePrefixes` 中的 `/api/delivery/`。不要误删 Fleet API 组的 `gitrepos` 规则 | 无（本地 Git 支持无法映射到 Fleet，随引擎下线） | P4b |
+| 2 | 发布管理（`/delivery/releases`） | `releaseRollbackAction`、`releasePauseAction` 与创建发布时的镜像更新，改为调用工作负载模块的接口（回滚到版本、暂停）；`release_loop.go` 保留为只读状态同步 | 发布台账表 `delivery_releases`、页面、日志动作 | P4b |
+| 3 | HPA 本地评估 | 删除 `evaluate` 动作、`hpaAutoEvaluateLoop`、`collectHPAMetric`、`applyHPAScale`、`metrics` 策略字段与评估写入的状态字段；前端去掉「评估」与创建后自动评估 | 表 `config_hpas` 作为原生 HPA 的同步与 CRUD 保留（一表两用，不能整表删） | P4b |
+| 4 | 告警本地评估引擎 | `pipeline.go` 中 `engine=kcloude` 的评估与规则测试；规则只以 PrometheusRule 存在 | 告警事件历史（数据源 Alertmanager） | P5 |
+| 5 | 通知渠道与告警发送 | `kcloude-system/notify.go` 的告警发送改为 Alertmanager Receiver/Route | 非告警类平台通知；附加 Receiver 类型 | P5 |
+| 6 | 巡检任务、自定义安全扫描 | 两者各 6 项硬编码检查（无规则 id），并入 ClusterScan 模型：调度、运行、报告、保留、告警按 Rancher；改用调用者身份（现用平台身份） | 检查规则作为「自定义 Benchmark」 | P6 |
+| 7 | 卷快照备份策略 | 只对齐流程层：按需执行、周期计划、保留份数（现为自由文本）、恢复的参数与状态语义向 Rancher 备份看齐 | PVC 快照备份本身（表 `ops_backups`、页面） | P6 |
+| 8 | 审计日志与审计转发 | 审计级别、格式、字段与脱敏、留存按 Rancher；补齐覆盖（§9） | 审计查询 API、ES 检索、转发 | P7 |
+| 9 | 外部 Prometheus 接入 | 降为可选回退 | 保留 | P5 |
+| 10 | 成本计量/账单/发票、工单 | — | 全部保留 | — |
+| 11 | MFA、登录限流、密码策略、License、日志 MySQL 回退与 ES 检索 | — | 全部保留 | — |
 
-Kcloude 的 `security_tenants` 目前是平台级记录，包含 `code`、`clusters`、`namespaces` 等字段；Rancher 的 Project 是**集群内**资源（`Project.spec.clusterName`）。建议：
+### 7.1 证据：C1–C6 逐项清单
 
-- 以 Kcloude 租户的 `code` 作为逻辑 Project 标识。
-- 当租户只绑定一个集群：直接落为该集群的一个 Project，1:1 映射。
-- 当租户绑定多个集群：同一个租户在每个集群各物化一个 Rancher Project（使用同一租户 code），Namespace 归属于所属集群的那个 Project；前端仍展示为一个租户。
-- 禁止同一集群内同一 namespace 同时属于多个租户；Project 配额按 Project/Namespace 聚合。
 
-> 该多集群租户物化方式需要在进入 P1 前确认（见第 7 节）。
+来源：2026-12-26 只读盘点，路径相对 `kcloude/`。
 
-### 6.2 需要新增/调整的核心实体
+#### 自研 GitOps（kcloude-delivery）
 
-- `auth_configs`：Provider 类型、启用状态、加密配置、测试结果/状态。
-- `groups` / `group_members` / `principals`：外部 Provider 主体与组成员关系。
-- `role_templates`：context、rules、inherited、builtin、locked、displayName。
-- `global_roles` / `global_role_bindings`。
-- `cluster_role_template_bindings`、`project_role_template_bindings`。
-- `projects`（或由 `security_tenants` 迁移扩展）：cluster、displayName、description、quotas、conditions。
-- `project_namespaces` / `namespace_quota` / `project_resource_quota`。
-- `cluster_registration_tokens`、`cluster_agents`（或等价 Agent 注册/心跳模型）。
-- `catalog_repos`、`helm_apps`/`helm_operations`、Fleet 资源映射。
-- `monitoring_configs`/`logging_configs`（或通过真实 CRD API 不落本地表，按外部资源统一管理）。
+| 项 | 内容 |
+|---|---|
+| 后端文件 | `kcloude-delivery/cmd/server/gitops.go`（672 行）、`gitops_loop.go`（111 行）、`k8s.go`（共用 helper，242 行）、`main.go:17-34`（资源定义） |
+| 路由 | CRUD `/api/delivery/gitops-apps[...]`（`crud.go:414-422`）；动作 `POST /api/delivery/gitops-apps/:id/diff`、`/sync`、`/rollback`（`main.go:29-33`） |
+| 后台循环 | `startGitOpsAutoSync`（`gitops_loop.go:32-47`）：`GITOPS_SYNC_INTERVAL` 默认 5m、最小 1m、`0` 关闭（`:18-29`），启动后等 45s（`:40`）；`runAutoGitOpsSync`（`:50-111`）遍历 `autoSync != false` 的记录，整轮 15m、单应用 3m（`:51,88`），逐条 `performGitOpsSync` 后写回 |
+| 引擎做什么 | `materializeGit` 直接 `exec` 系统 `git` clone/checkout（`gitops.go:120-168`；`exec.CommandContext` `:134,150,162`）；本地路径需 `GITOPS_ALLOW_LOCAL=1`（`:30-45`）；`loadGitManifests` 解析 YAML（`:213`）；`applyManifest` 走 dynamic client（diff 时 dry-run）（`:367`）；`pruneGitOpsResources` 删除"上次应用过、本次 Git 已不存在"的资源（`:400-431`）；`performGitOpsSync`（`:433-549`）：逐个 apply → 健康度只看 Deployment 就绪（`:490-509`）→ 可选 prune（`:511-521`）→ 写回 `appliedResources/syncedCommit/previousRevision/sync/health/lastSyncAt/lastAppliedCount/lastSyncErrorCount`；回滚 = 用 `previousRevision` 重新同步（`:575-598`）；diff = dry-run 与 live 深比较（`:600-671`）；系统命名空间禁止写入（`:358,376`）。未见 Helm/Kustomize 处理 |
+| 表 / `data` 字段 | `delivery_gitops_apps`（`01_schema.sql:515-525`；identity `cluster/namespace/name`）：`name, cluster, namespace, repo, path, revision, autoSync(默认 true), prune(默认 true), untrusted(默认 !管理员), sync, health, appliedResources(Hidden), syncedCommit, previousRevision, lastSyncAt, lastAppliedCount, lastSyncErrorCount, updated` |
+| 前端 | 页面 `kcloude-web/src/pages/delivery.jsx` 的 `GitOps`（`:18-101`）：`ServerTable module="delivery" resource="gitops-apps"`（`:82-83`）；行操作 查看差异对比(diff)/编辑/同步(sync)/回滚到上一提交(rollback)/查看 YAML/删除（`:70-72`）；路由 `/delivery/gitops`（`App.jsx:112`）；菜单「Kcloude GitOps（自有）」（`menu.jsx:126`）。API 仅用通用 `api/client.js`（`createResource/updateResource/removeResource/runResourceAction`，无专用 client 函数） |
+| 副作用 / 其他引用 | 同步后 `TriggerClusterSync`（`gitops.go:561`）；Redis 失效键 `kcloudde:crud:delivery_gitops_apps:ver`（`gitops_loop.go:108-109`）；网关通用审计（非 GET）；RBAC 别名 `gitops-apps → gitrepos`（`kcloude-auth/internal/rbac/permission.go:43`），内置角色规则含 `"gitrepos"`（`builtin.go:14,322`；`:164,178,196` 的 gitrepos 属 Fleet API 组，勿误删）；`developerWritePrefixes` 含 `/api/delivery/`（`kcloude-gateway/cmd/server/authorize.go:50`）；作用域 `delivery → project`（`permission.go` `resourceScope`）；通用集群清理（`main.go:24` ClusterScoped）；`invalidateResourceCache` 表清单（`kcloude-cluster/cmd/server/main.go:1947`）。Agent informer：无专用 |
 
-### 6.3 需要保留的 Kcloude 现有能力
+#### 发布管理（kcloude-delivery）
 
-- MFA、许可证、密码策略、登录限流、个人资料、MFA 强制绑定。
-- 成本/账单/发票/工单/巡检/发布管理。
-- 卷快照备份策略与恢复。
-- 现有 Kcloude 风格前端和 Ant Design 组件体系。
+| 项 | 内容 |
+|---|---|
+| 后端文件 | `kcloude-delivery/cmd/server/release_loop.go`（146 行）；发布逻辑在 `k8s.go`：`releaseScope :30`、`releaseRevision :41`、`releaseValidateCreate :48`、`releaseBeforeCreate :67`、`releaseRollbackAction :106`、`releasePauseAction :154`、`releaseLogsAction :197`；`main.go:35-53` 资源、`migrateReleaseIdentity :57-89`（启动时改 `identity_key` 生成表达式） |
+| 路由 | CRUD `/api/delivery/releases[...]`（`BeforeUpdate` 一律拒绝「发布记录是历史存档」`main.go:49-51`）；动作 `POST /api/delivery/releases/:id/logs`、`/rollback`、`/pause`（`:52-56`） |
+| 后台循环 | `startReleaseReconcileLoop`（`release_loop.go:22-38`）：默认 30s（`RELEASE_RECONCILE_INTERVAL`，最小 10s），启动后等 30s；`reconcileReleases`（`:40-135`）：读 Deployment 镜像与状态；live 镜像 ≠ 记录镜像 → 标「已被取代」（`:94-101`）；「发布中/已回滚到此版本」就绪 → 「已发布」并写 `progress/finishedAt`（`:118-127`）。**只读** K8s |
+| K8s 操作 | 创建发布 = 改 Deployment `containers[0].image` 并 Update（`k8s.go:87-88`）；回滚 = 把镜像改回记录值 + Update（`:126-127`）；暂停 = 翻转 `deployment.spec.paused` + Update（`:173-174`）；日志 = 读 Pod 日志（`:197`）。**没有 scale、没有 rollout restart**；`strategy` 只是记录/筛选字段（仅出现在 `main.go:40` 的 Filter），未见按策略执行的不同代码路径 |
+| 表 / `data` 字段 | `delivery_releases`（`01_schema.sql:526-536`；identity `cluster/namespace/name(app)/revision`）：`app, namespace, cluster, revision, image, status(发布中/已发布/已回滚到此版本/已暂停/已被取代), progress, operator, time, finishedAt, rollbackAt, rollbackBy, pausedAt, supersededAt, strategy` |
+| 前端 | `delivery.jsx` 的 `Releases`（`:103-225`）：`ServerTable module="delivery" resource="releases"`（`:211`）；「创建发布单」Modal（`:213`）；行操作 暂停/恢复(pause)、回滚、日志（`:174-175`）；路由 `/delivery/releases`（`App.jsx:113`）；菜单「Kcloude 发布（自有）」（`menu.jsx:127`） |
+| 副作用 / 其他引用 | `TriggerClusterSync`（`k8s.go:103`）；Redis 键 `kcloudde:crud:delivery_releases:ver`（`release_loop.go:132-133`）；RBAC 别名 `releases → releases`（`permission.go:43`），内置规则 `"releases"`（`builtin.go:14,322`）；`readOnlyPostActions` 含 `logs`（`permission.go:9`）；通用集群清理；`invalidateResourceCache`（`main.go:1947`）。注意 C1 与 C2 共用同一服务与 `k8s.go` 的 `fieldText` helper |
 
-## 7. P0 待确认事项
+#### HPA 本地评估（kcloude-config）
 
-### 7.1 租户多集群映射（需要确认）
+| 项 | 内容 |
+|---|---|
+| 后端文件 | `kcloude-config/cmd/server/main.go`：`evaluateHPA :155`、`evaluateAllHPAs :274`、`hpaAutoEvaluateLoop :334`、`start()` 中 `go hpaAutoEvaluateLoop(conn)` `:364`、`hpas` 资源 `:406-423`；`k8s.go`：`collectHPAMetric :49`、`applyHPAScale :157`、`hpaBeforeUpdate :590`、`applyNativeHPA :647`、`liveTargetReplicas :764`、`deleteKubeHPA :785` |
+| 路由 / 动作 | CRUD `/api/config/hpas[...]`；动作 `POST /api/config/hpas/:id/evaluate`（`main.go:421`） |
+| 后台循环 | `hpaAutoEvaluateLoop`：每 30s（`HPA_EVAL_INTERVAL`，最小 1s，`main.go:335-339`）调 `evaluateAllHPAs`（全表，整轮 2m、单条 15s，`:274-331`） |
+| 语义 | 平台侧按 `data.metrics[]`（`type/threshold/targetReplicas`）读真实指标做阈值判断；超阈值 → 目标副本 = 命中规则最大值，夹在 `[min,max]` → `applyHPAScale` **直接改 `Deployment.spec.replicas`**（`k8s.go:157-183`）；无真实数据的指标跳过。同时又创建/更新原生 `autoscaling/v2` HPA（`applyNativeHPA`，注释自述"不替代 Kubernetes 控制器状态"），两套机制可能互相拉扯 |
+| 写入的 DB 字段 | `evaluatedAt`、`current`、`status`(Scaling/Stable)、`lastScaleAt`、`lastScaleFrom`、`lastScaleTo`、`lastScaleReason`（`main.go:226-247,258`）。表 `config_hpas`（`01_schema.sql:251-261`；identity `cluster/namespace/name`）；其余字段：`name, namespace, cluster, target, min, max, metrics[], type` |
+| 前端 | `kcloude-web/src/pages/config.jsx` 的 `Autoscaling`（`:319-589`）：`evaluateHpa → runResourceAction('config','hpas',row,'evaluate')`（`:377-379`）；创建/更新后自动评估（`:424-430`）；`ServerTable module="config" resource="hpas"`（`:524`）；路由 `/config/autoscaling`（`App.jsx:85`）；菜单「弹性伸缩」（`menu.jsx:75`） |
+| Agent informer | 监听 `autoscaling/v2 horizontalpodautoscalers`（`kcloude-agent/cmd/agent/informers.go:45`），能力名 `"hpa"` |
+| 保留 vs 退役 | `config_hpas` 同时是集群同步表（cluster 服务同步时写入，`kubeHPA` 结构 `kcloude-cluster/cmd/server/main.go:450`；删除记录会删集群对象 `kcloude-config/cmd/server/main.go:418-419`）。**只应退役** `evaluate` 动作 + 循环 + `metrics` 策略字段 + 原生 HPA 双写里与 Rancher 冲突的部分；同步与 CRUD 保留 |
+| 其他引用 | RBAC 别名 `hpas → horizontalpodautoscalers`（`permission.go:30`），内置规则（`builtin.go:12,320`）；Redis 键 `kcloudde:crud:config_hpas:ver`（`main.go:352`）；通用集群清理 |
 
-如 6.1 所述，Rancher Project 是集群级对象，而 Kcloude 现有租户字段允许跨多个集群。请确认采用以下哪种：
+#### 巡检任务（kcloude-ops）
 
-1. **推荐**：逻辑租户 1:1 映射到 Project 标识；在租户绑定的每个集群内各物化一个同名 Project，Namespace 归属于对应集群的 Project。
-2. 严格限制一个租户只能绑定一个集群，租户与 Project 永远 1:1。
-3. 其他约定（请说明）。
+| 项 | 内容 |
+|---|---|
+| 后端文件 | `kcloude-ops/cmd/server/inspect.go`（249 行）、`scheduler.go`（147 行）、`main.go:46-61`（资源）、`:120-122`（启动调度器） |
+| 表 / `data` 字段 | `ops_inspections`（`01_schema.sql:504-514`；identity `cluster/name`）：`name, cluster, schedule(5 段 cron), status(完成/有警告/需关注), lastRun, duration, passed, warnings, failed, lastDetails[], lastItems` |
+| 规则集结构 | **没有规则 id / 分类**：6 项检查硬编码在 `collectInspectionItems`（`inspect.go:59-165`）——节点就绪、节点资源压力、异常 Pod、重启超过 10 次的 Pod、未就绪 Deployment、未绑定 PVC；每项产出 `inspectionItem{scope, status(passed/warning/failed), detail}` |
+| 如何执行 | `performInspection`（`:166-229`）用 `ClientsForCluster`（**平台身份**，非调用者身份，`:61`）列资源 → 汇总 → 写回字段。触发：动作 `POST /api/ops/inspections/:id/run`（`runInspectionAction :231`；注册 `main.go:95`）；`report` 动作返回文本行（`main.go:61-94`）；调度器 `runDueInspections`（`scheduler.go:75-114`，60s 超时） |
+| 调度器 | `startInspectionScheduler`：30s tick（`scheduler.go:18-35`），`cron.ParseStandard` 判断 `(since, now]` 内是否到期（`:66-73`） |
+| 路由 | CRUD `/api/ops/inspections[...]` + `run`、`report` |
+| 前端 | `kcloude-web/src/pages/ops.jsx` 的 `Inspection`（`:75-155`）：`ServerTable module="ops" resource="inspections"`（`:144`）；「创建巡检任务」Modal（`:146`）；路由 `/ops/inspection`（`App.jsx:110`）；菜单「巡检任务」（`menu.jsx:118`） |
+| 其他引用 | RBAC 别名 `inspections → inspections`（`permission.go:42`），内置规则（`builtin.go:17,325`）；网关与 RBAC 的 `readOnlyPostActions` 含 `report`（`kcloude-gateway/cmd/server/authorize.go:34`；`permission.go:10`）；Redis 键 `kcloudde:crud:ops_inspections:ver`（`scheduler.go:110`）；通用集群清理；`invalidateResourceCache`（`main.go:1946`） |
 
-### 7.2 认证 Provider 测试资源
+#### 自研安全扫描（kcloude-auth）
 
-实现全部 Provider 时，需要测试用 IDP/AD/LDAP/OIDC/SAML 配置。默认策略：
+| 项 | 内容 |
+|---|---|
+| 后端文件 | `kcloude-auth/cmd/server/scan.go`（323 行）：`scanCheck :21`、`listScanClusters :30`、`scanSystemNamespace :64`、`replaceScanChecks :69`、`scanClusterChecks :97`、`runSecurityScan :265`；资源 `checks` `main.go:399-409` |
+| 路由 | `POST /api/security/scan`（`main.go:994-995`）；CRUD `/api/security/checks[...]`（无动作） |
+| 后台循环 | **不存在**（`runSecurityScan` 只被 HTTP handler 调用） |
+| 表 / `data` 字段 | `security_checks`（`01_schema.sql:449-459`；identity `target/item`）：`category, item, target(集群), severity(高危/中危/低危), status(Fail/Warn/Pass), finding, suggestion, scannedAt` |
+| 规则 | **无规则 id**：每集群 6 项硬编码于 `scanClusterChecks`——集群连通性检查(集群安全/高危, `:98-115`)、特权容器与宿主机命名空间检查(Pod 安全/高危)、容器镜像标签检查(镜像安全/中危)、容器 Root 用户检查(Pod 安全/中危, `:200-213`)、容器资源限制检查(资源配置/中危)、命名空间网络策略检查(网络安全/低危, `:232-260`)。每次扫描整体替换该集群的行（`:69-95`），并删掉已移除集群的残留（`:282`） |
+| 前端 | `kcloude-web/src/pages/security.jsx` 的 `SecurityChecks`（`:410-465`）：`postJson('/security/scan')`（`:425`）；`ServerTable module="security" resource="checks"`（`:461`）；路由 `/security/checks`（`App.jsx:100`）；菜单「安全检查」（`menu.jsx:96`）；非管理员隐藏（`layout/AppLayout.jsx:192`） |
+| 其他引用 | 网关 `adminOnlyReadPrefixes` 含 `/api/security/checks`（`kcloude-gateway/cmd/server/authorize.go:59`）；RBAC 特例 `/api/security/scan → securitychecks create, ScopeCluster`（`permission.go:114-115`）；别名 `checks → securitychecks`（`:32`），内置规则 `"securitychecks"`（`builtin.go:33`）；集群清理时随集群删除（`cluster_cleanup.go:60`）；集群列表来源 `GET /api/cluster/clusters`（`scan.go:30-60`） |
 
-- 代码、配置模型、回调、同步、测试接口全部实现。
-- 没有真实 IdP 的 Provider，使用本地 mock 服务/单元测试验证协议流程。
-- 有真实 IdP 时，再在本地 K8s 集群环境做端到端登录测试。
+#### 卷快照备份策略（kcloude-ops）
 
-如已有可用测试 IdP，请在进入 P1 前提供 endpoint/配置方式。
+| 项 | 内容 |
+|---|---|
+| 后端文件 | `kcloude-ops/cmd/server/backup.go`（547 行）、`scheduler.go:116-147`（`runDueBackups`）、`main.go:26-45`（资源）、`:123-143`（`GET /api/ops/backup-repository`） |
+| 表 / `data` 字段 | `ops_backups`（`01_schema.sql:493-503`；identity `cluster/namespace/name`）：`name, cluster, namespace("全部"=所有命名空间, backupNamespaceScope :167-176), schedule(5 段 cron), retention(自由文本 "7 天/30d/2 周/永久", parseRetentionDays :82-100), status(含 Paused), lastBackup, nextBackup(nextBackupTime :63-73), lastRunAt, lastResult, lastSnapshots, lastBatch, lastPruned, size, lastRestore, lastRestoreResult, lastRestoreAt, lastRestoredPVCs` |
+| 路由 / 动作 | CRUD `/api/ops/backups[...]`；动作 `run`（`runBackupAction :396`）、`restore`（`restoreBackupAction :409`）、`toggle`（`toggleBackupAction :538`）（注册 `main.go:40-44`）；`GET /api/ops/backup-repository`（`main.go:123`） |
+| 调度 | 与巡检共用 `startInspectionScheduler` 的 30s tick（`scheduler.go:18-35`）；`runDueBackups` 跳过 `Paused`、cron 到期即 `startBackupJob`，上一轮未结束则跳过（`:116-147`） |
+| 一次运行 | `run` → `startBackupJob`（`:360`）后台执行 → `performBackup`（`:224-338`）：`ClientsForCluster`（平台身份）列 PVC → 每个 PVC 建一个 `snapshot.storage.k8s.io/v1 VolumeSnapshot`，标签 `kcloudde.io/backup=<策略>`、`kcloudde.io/backup-batch=<unix>`（`:30-35,249-274`）→ 等 `readyToUse`（`:295`，≤2 分钟）→ 按 retention 删旧快照（`:314-321`，`pruneBackupSnapshots :192-211`）→ 写统计（`:328-335`）。任务超时 10m（`:38`）。是否指定 `volumeSnapshotClassName` 未核实 |
+| 一次恢复 | `restore`（`:409-536`）：找最新批次快照，为每个源 PVC 新建 PVC `<pvc>-r-<batch>`（`dataSource` = VolumeSnapshot，标签 `kcloudde.io/restored-from`，`:480-516`）；已存在的 PVC 跳过、不覆盖（`:504`） |
+| 前端 | `ops.jsx` 的 `Backup`（`:16-74`）：`ServerTable module="ops" resource="backups"`（`:56-57`）；创建表单 name/namespace/cluster/schedule/retention（`:64-68`）；行操作 run/restore/toggle（`:48`）；路由 `/ops/backup`（`App.jsx:109`）；菜单「备份恢复」（`menu.jsx:117`） |
+| 其他引用 | RBAC 别名 `backups → backups`（`permission.go:42`），内置规则（`builtin.go:17,325`）；`/api/ops/backup-repository → backups get, ScopeProject`（`permission.go:128-129`）；Redis 键 `kcloudde:crud:ops_backups:ver`；通用集群清理。`cluster.jsx` 集群运维台账里的「备份恢复」统计（`:546,605`）统计的是 `cluster_ops` 记录，与本功能无关 |
 
-### 7.3 本地测试集群的重依赖
 
-OrbStack 单节点适合验证：
+## 8. 设置与 Feature Flag 对照
 
-- 集群导入/Agent/成员/RBAC；
-- Workload/Network/Config/Storage 基础；
-- Helm、Fleet、Prometheus、Grafana、Fluent Bit、Velero 的功能链路；
-- Kafka/Redis/ES 可与本地 Compose 联调。
+- Kcloude 20 个设置键、消费方与是否生效：见 §8.1。
+- Rancher 156 个设置键：见附录 A；Kcloude 明确不实现的部分（RKE1、Harvester、UI 扩展、MCM、遥测、CSP adapter）已在附录 A 备注。
+- Kcloude 没有通用 Feature Flag 机制。与功能开关相关的事实只有：`mfa` 设置键（唯一真正的平台级开关）、许可证到期门控、Fleet/Observability 的 chart values 级别开关、RBAC 中悬空的 `features` 权限名、前端「未接入」的禁用开关。
 
-Longhorn 在单节点 OrbStack 上可能受 hostPath/iSCSI 等能力限制。默认按“CSI 接口与 Longhorn 兼容，测试环境用可用 CSI/hostpath 驱动验证；Longhorn 真实集群验证列为环境依赖”处理。如要求本机必须跑通 Longhorn，请在 P3/P6 前确认可用存储环境。
+### 8.1 Kcloude 设置键（20 个）
 
-## 8. P0 结论
+| 设置键 | 是否生效 | 说明 |
+| --- | --- | --- |
+| platformName | 生效（仅 UI） | 品牌名显示 |
+| defaultCluster | 生效（UI） | 默认集群 |
+| sessionTimeout | 生效 | 登录与 SSO 的 Token TTL |
+| auditRetention | 生效，默认值不一致 | UI 显示 365 天，未保存时 Go 返回 0 = 永不清理 |
+| autoRefresh | 生效（UI） | 自动刷新 |
+| passwordPolicy | 生效 | 初始 admin 密码仍用硬编码规则 |
+| mfa | 生效，默认值不一致 | UI 默认开，未保存时实际不强制 |
+| oidc、oidcIssuer | 存了但没人用 | UI 标注「未接入」 |
+| ldap、saml | 存了但没人用 | 真实登录走 `security_auth_configs` |
+| admission | 存了但没人用 | 无任何读取 |
+| apiTokens | 存了但没人用 | 遗留键，Token 实际在 `system_token_secrets` |
+| notifyChannels | 生效 | 通知渠道 |
+| webhookUrl | 生效 | 网关写操作投递 |
+| license | 部分生效 | 仅到期状态被强制 |
+| auditForward、auditForwardType、auditForwardUrl | 生效 | 只覆盖网关审计路径 |
+| systemNamespaces | 生效（隐藏设置） | 无前端，只能通用 CRUD 写入 |
 
-当前 Kcloude 适合继续作为“Kubernetes 管理控制台”演进，但要对齐 Rancher 业务，必须先完成 P1 的 RBAC/Project/认证模型重构，否则在此之上继续堆叠 Helm、Fleet、Monitoring 等功能，会导致权限与资源归属持续偏离 Rancher。
+## 9. 审计差距
 
-建议顺序保持不变：
+Rancher：所有经 Rancher 的请求按级别（0–3）以 JSON 行写入审计日志文件，含授权拒绝的请求，带头部剔除与 Secret 脱敏，留存由 maxage/maxbackup/maxsize 控制。
 
-1. P1：认证 Provider、RBAC、租户/Project/Namespace/Quota。
-2. P2：导入集群注册/Agent、成员与 kubeconfig。
-3. P3：K8s 资源面完整化、watch/informer、Project 资源。
-4. P4：Helm/Catalog/Fleet 与 Kcloude 自定义 GitOps/发布并存。
-5. P5：Monitoring/Alertmanager/Logging/Events。
-6. P6：Velero/CIS/PSA/运维与安全。
-7. P7：Global Settings/Feature Flags/审计/Support Bundle/清理收尾。
+Kcloude：
 
+1. 两条写入路径行为不同：网关走 Kitex `WriteAudit`（MySQL + ES + Kafka + 转发），其他服务走 `POST /internal/audit` 只进 MySQL。
+2. 授权拒绝（401/403）直接 Abort，不记录。
+3. kubeconfig 直连代理与 Agent 公共入口不审计：kubectl 直改、exec 终端、集群 shell 无记录。
+4. 资源级审计覆盖不全：网关只记方法 + 路径；workload/network/storage/config 的专用写路径无资源级记录，network 模块零审计。
+5. 无脱敏：拒绝响应体与内部审计原样入库。
+6. 留存默认值前后端不一致；ES 不清理。
+
+## 10. 复核结果汇总
+
+静态复核（只读源码，未运行测试或集群命令）。证据全文见附录 C、D。
+
+| 范围 | 项数 | 确认 | 部分属实 | 不属实 |
+| --- | --- | --- | --- | --- |
+| 认证 / RBAC / Project / 导入集群 | 19 | 13 | 5 | 1（过期 Token 清理任务不存在） |
+| 资源 / 应用 / Fleet | 15 | 9 | 6 | 0 |
+| 可观测性 | P5 子计划 Task 1–10 | Task 1–9 代码完成 | Task 10 未做 | 无真实验收记录 |
+
+资源 / 应用复核发现的风险（均已在对应行标注）：
+
+1. HPA 本地评估循环与原生 HPA 抢写副本数；无缩容逻辑、无开关（F13）。
+2. Fleet 的 correct-drift 只是切换开关，不是立即纠正漂移（G03）。
+3. Deployment 回滚接受但忽略 `revision`；无暂停；表单不能加 sidecar（E01）。
+4. 工作负载页「YAML 导入」没有 dry-run；diff 是朴素 JSON 比较（E09）。
+5. 只写数据库的 scale/restart/rollback 分支目前不可达，是潜伏的假成功路径（E01）。
+6. `terminal` 动作名不副实，只是一次性只读命令（E02）。
+7. Secret 明文读取靠「config 模块写权限」与角色名约定把关（F12）。
+8. StorageClass 切换默认类非原子；只配 IO 指标会生成没有 metrics 的 HPA（F09、F13）。
+9. 同一集群可被注册到多个 Fleet workspace（G03）。
+10. Helm 的 wait/timeout/create-namespace 写死，Rancher 的 16 项操作选项缺失（G02）。
+
+未能确定：`RedactKubernetesObject` 是否剔除 status 等只读字段；`helmBeforeDelete` 是否在直接删记录时卸载 release；从集群同步的 HPA 记录是否会被本地循环接管；CronJob 挂起/恢复按钮是否存在。
+
+## 11. 主要缺口与风险
+
+1. 新增范围（L、M、O、I01–I03、J08、J11）全部缺失，且大多没有真实环境验收。
+2. 权限模型有四处与 Rancher 不同：Token 的 scope 是角色名列表；新用户默认全局角色没有应用；内置角色不全；管理员操作下游集群不走 impersonation。另有一个隐患：`resourceScope` 对未识别模块默认返回全局授权（B16），新增模块前必须先改成默认拒绝。后续新功能都建在这个底座上，应尽早修。
+3. 两套评估机制并存且无开关：HPA 本地评估直接改副本数并与原生 HPA 抢写；告警本地评估与 PrometheusRule 并存。按处置表在 P4b、P5 下线。
+4. 审计盲区与无脱敏是合规风险（§9）。
+5. P5 代码未经真实集群验收；卸载监控/日志组件会删除整个系统命名空间，有破坏性风险。
+6. 独有功能改造会整体下线自有 GitOps；发布管理与 HPA 只下线重叠部分。
+7. 集群删除漏清理 fleet 与 system（D26），仅 Agent 模式集群拿不到 kubeconfig，三份 Helm 封装重复。
+
+## 12. 外部依赖与验收边界
+
+| 依赖 | 状态 |
+| --- | --- |
+| rancher-webhook v0.7.0 | 已克隆 |
+| rancher-charts release-v2.11（稀疏，11 个 chart 目录） | 已克隆；rancher-gatekeeper(+crd)、harvester-*、rancher-csp-adapter 在分支中但未检出 |
+| rancher-backup-restore-operator v7.0.0 | 已克隆 |
+| rancher-cis-operator v1.4.0 | 已克隆；扫描逻辑另有 `rancher/security-scan` v0.6.0，未克隆 |
+| rancher-dashboard v2.11.0（稀疏） | 已克隆 |
+| KDM 数据（`releases.rancher.com/.../data.json`） | P8 设计时获取 |
+| 第二个本地集群 | P4b 多集群验收时用 OrbStack 新建 |
+| 云/虚拟化/托管集群真实环境 | 无，相关功能标注「已实现、未真实验收」 |
+## 附录 A Rancher v2.11.0 设置表（156 键）
+
+来源：`pkg/settings/setting.go`。「备注」列是 Kcloude 明确不实现的部分。
+
+来源：`pkg/settings/setting.go`（156 个 `NewSetting("…")`），`pkg/settings/agent_customization.go`（仅提供 4 个默认值常量，不含设置键），`pkg/auth/settings/settings.go`（5 个占位 `newSetting`，**不是独立键**，在 `setting.go:390-396` 的 `init()` 中绑定到同名的 5 个真实设置）。
+
+机制说明：
+- `NewSetting(name, def)` 把设置注册进全局 map（`setting.go:496-503`）；`Get()` 无 provider 时返回 Default，有 provider 时读 Setting CR（`setting.go:461-467`）。
+- 环境变量默认值：5 个键直接用 `os.Getenv` 作默认（表中“备注”列标 **ENV**）。
+- `InjectDefaults`（`setting.go:31,398-412`）可在启动时用 JSON 覆盖任意键的默认值。
+- 行号为 `pkg/settings/setting.go` 的行。
+
+| # | 设置键 | 默认值 | 用途 | 备注 |
+|---|---|---|---|---|
+| 58 | agent-image | rancher/rancher-agent:head | rancher-agent 镜像 | |
+| 59 | agent-rollout-timeout | 300s | agent 滚动更新超时 | |
+| 60 | agent-rollout-wait | true | 滚动更新时是否等待 agent 就绪 | |
+| 62 | agent-tls-mode | strict（升级安装默认 system-store） | 渲染 cluster/node agent 清单时转成 STRICT_VERIFY | `WithDefaultOnUpgrade`（:506-510） |
+| 63 | auth-image | ToolsSystemImages.AuthSystemImages.KubeAPIAuth | kube-api-auth 镜像 | |
+| 64 | authorization-cache-ttl-seconds | 10 | 授权缓存 TTL | |
+| 65 | authorization-deny-cache-ttl-seconds | 10 | 拒绝结果缓存 TTL | |
+| 66 | azure-group-cache-size | 10000 | Azure AD 组缓存大小（`pkg/auth/providers/azure`） | |
+| 67 | cacerts | "" | 下发给 agent 的 CA 证书 | |
+| 68 | cli-url-darwin | https://releases.rancher.com/cli/v1.0.0-alpha8/rancher-darwin-amd64-…tar.gz | 下载 rancher CLI 的地址 | |
+| 69 | cli-url-linux | https://releases.rancher.com/cli/…/rancher-linux-amd64-…tar.gz | 同上 | |
+| 70 | cli-url-windows | https://releases.rancher.com/cli/…/rancher-windows-386-…zip | 同上 | |
+| 71 | cluster-controller-start-count | 50 | cluster controller 并发启动数（`pkg/clustermanager`） | |
+| 72 | engine-install-url | https://releases.rancher.com/install-docker/27.5.sh | 节点安装 Docker 的脚本 | **RKE1**（docker engine） |
+| 73 | engine-iso-url | https://releases.rancher.com/os/latest/rancheros-vmware.iso | RancherOS ISO | **RKE1** |
+| 74 | engine-newest-version | v17.12.0 | 允许的最新 Docker 版本 | **RKE1** |
+| 75 | engine-supported-range | ~v1.11.2 ‖ ~v1.12.0 ‖ … ‖ ~v27.5.0 | 支持的 Docker 版本区间 | **RKE1** |
+| 76 | first-login | true | 是否已有用户登录过（首登录引导） | `pkg/auth/api/user` |
+| 77 | global-registry-enabled | false | 是否启用全局私有仓库 | |
+| 78 | github-proxy-api-url | https://api.github.com | GitHub API 代理地址 | 无服务端消费方（非测试代码无引用） |
+| 79 | helm-version | dev | Helm 版本 | |
+| 80 | helm-max-history | 10 | Helm 发布历史保留数 | |
+| 81 | ingress-ip-domain | sslip.io | 未配 server-url 时推导访问域名的后缀 | |
+| 82 | install-uuid | "" | 安装唯一 ID | |
+| 83 | internal-server-url | "" | 集群内访问 server 的地址 | |
+| 84 | internal-cacerts | "" | internal-server-url 对应的 CA | |
+| 85 | is-rke | "" | 标记是否 RKE（`pkg/controllers/managementagent/endpoints`） | **RKE1** |
+| 86 | jailer-timeout | 60 | 节点上 jailed 命令超时（`pkg/jailer`） | **RKE1**（自定义节点命令执行） |
+| 87 | k8s-version | "" | Kubernetes 版本 | |
+| 88 | k8s-version-to-service-options | "" | K8s 版本 → RKE service options 映射（`pkg/kontainerdrivermetadata`） | **RKE1** |
+| 89 | k8s-version-to-images | "" | K8s 版本 → RKE 系统镜像映射 | **RKE1** |
+| 90 | k8s-versions-current | "" | 当前推荐版本列表 | |
+| 91 | k8s-versions-deprecated | "" | 已弃用版本列表 | |
+| 92 | kdm-branch | release-v2.11 | KDM 分支 | |
+| 93 | machine-version | dev | rancher/machine 版本 | |
+| 94 | namespace | $CATTLE_NAMESPACE | Rancher 所在命名空间 | **ENV** |
+| 95 | password-min-length | 12 | 密码最小长度 | |
+| 96 | peer-service | $CATTLE_PEER_SERVICE | HA 对端 service（`pkg/metrics`、`pkg/tunnelserver`） | **ENV** |
+| 97 | rke-version | "" | RKE 版本 | **RKE1** |
+| 98 | rke-metadata-config | {"url":"https://releases.rancher.com/kontainer-driver-metadata/release-v2.11/data.json","refresh-interval-minutes":"1440"} | KDM 元数据源（`:517-529`） | **RKE1** |
+| 99 | server-image | rancher/rancher | server 镜像 | |
+| 100 | server-url | "" | Rancher 对外 URL | |
+| 101 | server-version | dev | server 版本 | |
+| 102 | system-agent-version | "" | system-agent 版本 | |
+| 103 | wins-agent-version | "" | Windows wins agent 版本 | |
+| 104 | csi-proxy-agent-version | "" | csi-proxy 版本 | |
+| 105 | csi-proxy-agent-url | https://acs-mirror.azureedge.net/csi-proxy/%[1]s/…tar.gz | csi-proxy 下载地址 | |
+| 106 | system-agent-install-script | https://github.com/rancher/system-agent/releases/download/v0.3.12/install.sh | system-agent 安装脚本 | |
+| 107 | wins-agent-install-script | https://raw.githubusercontent.com/rancher/wins/v0.5.0/install.ps1 | wins 安装脚本 | |
+| 108 | system-agent-installer-image | "" | 镜像（注释仅说明由环境变量定义） | **ENV**（注释：Defined via environment variable） |
+| 109 | system-agent-upgrade-image | "" | 同上 | **ENV** |
+| 110 | wins-agent-upgrade-image | "" | Windows 升级镜像 | |
+| 111 | system-namespaces | kube-system,kube-public,cattle-system,cattle-alerting,cattle-logging,cattle-prometheus,ingress-nginx,cattle-global-data,cattle-istio,kube-node-lease,cert-manager,cattle-global-nt,security-scan,cattle-fleet-system,cattle-fleet-local-system,calico-system,tigera-operator,cattle-impersonation-system,rancher-operator-system,cattle-csp-adapter-system,calico-apiserver,cattle-elemental-system | 系统命名空间列表（`:33-56`） | 含 csp-adapter、elemental 等 Rancher 专有 ns |
+| 112 | system-upgrade-controller-chart-version | "" | system-upgrade-controller chart 版本 | |
+| 113 | tls-min-version | 1.2 | server TLS 最低版本 | |
+| 114 | tls-ciphers | TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,…（6 个） | server TLS 密码套件 | |
+| 115 | whitelist-domain | forums.rancher.com | 允许 UI 访问的域名白名单（`pkg/multiclustermanager/whitelist`） | |
+| 116 | whitelist-envvars | HTTP_PROXY,HTTPS_PROXY,NO_PROXY | 透传给 agent 的环境变量白名单（`:587-597`） | |
+| 117 | auth-user-info-resync-cron | 0 0 * * * | 用户组信息定时同步 cron | |
+| 118 | api-ui-version | 1.1.11 | API UI（swagger 风格）版本 | |
+| 119 | rotate-certs-if-expiring-in-days | 7 | Rancher **自身** CA 证书临期轮换阈值（`pkg/tls/tls.go:235`） | 非 RKE1（已核实是 server 证书） |
+| 120 | cluster-template-enforcement | false | 强制使用集群模板（`pkg/api/norman/customization/cluster/validator.go:107`） | |
+| 121 | initial-docker-root-dir | /var/lib/docker | Docker 根目录 | **RKE1** |
+| 122 | system-catalog | external | 系统 chart 来源：external / bundled（`pkg/catalogv2`） | |
+| 123 | chart-default-branch | release-v2.11 | 系统 chart 仓库分支 | |
+| 124 | system-managed-charts-operation-timeout | 300s | 系统_chart 操作超时 | |
+| 125 | fleet-default-workspace-name | fleetconst.ClustersDefaultNamespace | 未指定 workspace 的集群默认 Fleet workspace | |
+| 126 | shell-image | buildconfig.DefaultShellVersion | rancher-shell 镜像 | |
+| 127 | ignore-node-name | "" | 同步 v1.node → v3.node 时忽略的节点（`pkg/node`） | **MCM**（注释明确写 v3.node） |
+| 128 | no-default-admin | "" | 不创建默认 admin | |
+| 129 | aks-refresh | 300 | AKS 上游刷新间隔（秒） | |
+| 130 | eks-refresh-cron | */5 * * * * | 已弃用，被 eks-refresh 取代 | |
+| 131 | eks-refresh | 300 | EKS 刷新间隔 | |
+| 132 | gke-refresh | 300 | GKE 刷新间隔 | |
+| 133 | hide-local-cluster | false | UI 是否隐藏 local 集群 | 无服务端消费方 |
+| 134 | machine-provision-image | rancher/machine:v0.15.0-rancher125 | machine-provision Job 镜像 | |
+| 135 | system-feature-chart-refresh-seconds | 21600 | 系统 feature chart 刷新间隔 | |
+| 136 | cluster-agent-default-affinity | 大段 JSON（`agent_customization.go:6-103`） | cluster agent 默认 affinity | |
+| 137 | fleet-agent-default-affinity | JSON（`agent_customization.go:106-125`） | fleet agent 默认 affinity | |
+| 138 | max-ui-plugin-file-byte-size | 31457280（30MB） | UI 插件最大文件大小 | **UI 扩展/插件** |
+| 140 | cluster-agent-default-priority-class | {"preemptionPolicy":"PreemptLowerPriority","value":1000000000} | cluster agent PriorityClass | |
+| 141 | cluster-agent-default-pod-disruption-budget | {"minAvailable":"1","maxUnavailable":"0"} | cluster agent PDB | |
+| 143 | rke2-default-version | "" | RKE2 默认版本 | |
+| 144 | k3s-default-version | "" | K3s 默认版本 | |
+| 147 | auth-token-max-ttl-minutes | 129600（90 天） | token 最大 TTL（UI 会话除外） | |
+| 150 | auth-user-info-max-age-seconds | 3600 | 触发组同步的 token 最大年龄 | |
+| 153 | auth-user-session-ttl-minutes | 960（16 小时） | 登录会话 token TTL | |
+| 159 | auth-user-session-idle-ttl-minutes | 960 | 会话空闲 TTL（必须 ≤ 上一项） | |
+| 163 | chart-default-url | https://git.rancher.io/ | 系统 chart 仓库 URL（仅测试用） | |
+| 168 | disable-inactive-user-after | "" | 不活跃用户多久后禁用（空=关闭） | |
+| 174 | delete-inactive-user-after | "" | 不活跃用户多久后删除（空=关闭） | |
+| 178 | user-retention-dry-run | false | 用户保留流程 dry-run | |
+| 183 | user-last-login-default | "" | 无 LastLogin 时使用的默认时间 | |
+| 187 | user-retention-cron | "" | 用户保留流程 cron | |
+| 191 | config-map-name | rancher-config | 旧配置 configmap 名 | 注释：Deprecated, 2.8.0 移除 |
+| 195 | csp-adapter-min-version | "" | CSP adapter 最低版本（`pkg/controllers/dashboard/cspadaptercharts`） | **CSP adapter** |
+| 199 | fleet-min-version | "" | Fleet chart 最低版本 | 已弃用，被 fleet-version 取代 |
+| 202 | fleet-version | "" | Fleet chart 精确版本 | |
+| 205 | aks-operator-version | "" | aks-operator chart 版本 | |
+| 208 | eks-operator-version | "" | eks-operator chart 版本 | |
+| 211 | gke-operator-version | "" | gke-operator chart 版本 | |
+| 215 | kubeconfig-default-token-ttl-minutes | 43200（30 天） | 用户 kubeconfig 的 token TTL | |
+| 219 | kubeconfig-generate-token | true | kubeconfig 是否内嵌 token（否则内嵌 login 命令） | |
+| 222 | partner-chart-default-branch | main | partner chart 分支 | |
+| 226 | partner-chart-default-url | https://git.rancher.io/ | partner chart URL | |
+| 229 | rancher-webhook-version | "" | rancher-webhook 版本 | |
+| 232 | remodialer-proxy-version | "" | remote-dialer-proxy 版本 | 键名本身拼写错误（remodialer） |
+| 235 | rancher-provisioning-capi-version | "" | CAPI controller chart 版本 | |
+| 238 | rke2-chart-default-branch | main | RKE2 chart 分支 | |
+| 242 | rke2-chart-default-url | https://git.rancher.io/ | RKE2 chart URL | |
+| 246 | s3-bucket-check-timeout | 30s | etcd 备份 S3 桶存在性检查超时（`pkg/api/norman/store/cluster/cluster_store.go:1443`） | **候选 RKE1**（norman cluster store 的 etcd 备份） |
+| 250 | system-default-registry | $CATTLE_BASE_REGISTRY | 全局私有仓库前缀（`PrefixPrivateRegistry` :377-383） | **ENV** |
+| 254 | k3s-based-upgrader-uninstall-concurrency | 5 | 卸载旧版 k3s-based-upgrade app 的并发数 | 旧 K3s 升级 app 残留 |
+| 257 | ui-banners | {} | 页头/页脚自定义横幅 | |
+| 261 | ui-brand | $CATTLE_BASE_UI_BRAND | 品牌值（如 suse，用于 Prime） | **ENV** |
+| 265 | ui-community-links | true | UI 显示社区链接 | 已弃用，被 ui-custom-links 取代 |
+| 268 | ui-custom-links | "" | 自定义链接（首页/支持页） | |
+| 271 | ui-dashboard-path | /usr/share/rancher/ui-dashboard | dashboard 静态文件路径 | |
+| 274 | ui-dashboard-index | https://releases.rancher.com/dashboard/release-2.11/index.html | 远程 dashboard index | |
+| 277 | ui-dashboard-harvester-legacy-plugin | https://releases.rancher.com/harvester-ui/plugin/harvester-1.0.3-head/…umd.min.js | Harvester 集群缺少自带插件时使用的插件 | **Harvester + UI 插件** |
+| 280 | ui-default-landing | vue | 登录后默认落地页 | |
+| 283 | ui-favicon | "" | 自定义 favicon | |
+| 286 | ui-feedback-form | "" | 反馈表单 | Ember UI 专用（注释） |
+| 289 | ui-index | https://releases.rancher.com/ui/release-2.11/index.html | 旧 Ember UI index | |
+| 293 | ui-issues | "" | “提 Issue”跳转地址 | 已弃用 |
+| 296 | ui-k8s-default-version-range | <=1.14.x | UI 默认 K8s 版本范围 | Ember UI 专用（注释） |
+| 299 | ui-k8s-supported-versions-range | >= 1.11.0 <=1.14.x | UI 支持的 K8s 版本范围 | Ember UI 专用（注释） |
+| 303 | ui-offline-preferred | dynamic | UI 资源本地/远程（true/false/dynamic） | |
+| 306 | ui-path | /usr/share/rancher/ui | Ember UI 路径 | |
+| 309 | ui-performance | "" | 大资源量下的实验性 UI 性能设置 | |
+| 312 | ui-pl | rancher | 厂商名 | |
+| 315 | ui-primary-color | "" | UI 主色 | |
+| 318 | ui-link-color | "" | 链接色 | |
+| 321 | ui-login-background-light | "" | 登录页浅色背景 | |
+| 322 | ui-login-background-dark | "" | 登录页深色背景 | |
+| 325 | ui-banner-light | "" | 首页浅色横幅背景 | |
+| 326 | ui-banner-dark | "" | 首页深色横幅背景 | |
+| 329 | ui-extensions | "" | 配置 UI Extensions | **UI 扩展/插件** |
+| 332 | ui-banner-header | "" | 页头横幅 | |
+| 333 | ui-banner-footer | "" | 页脚横幅 | |
+| 334 | ui-banner-login-consent | "" | 登录同意横幅 | |
+| 337 | ui-preferred | vue | 默认 UI 为 dashboard | |
+| 341 | skip-hosted-cluster-chart-installation | $CATTLE_SKIP_HOSTED_CLUSTER_CHART_INSTALLATION | 跳过安装 hosted cluster chart（仅开发用） | **ENV** |
+| 342 | machine-provision-image-pull-policy | Always | machine-provision 镜像拉取策略（`:601-614`） | |
+| 347 | eula-agreed | "" | 仅 UI 使用，服务端只注册以防被清理（`:344-346`） | UI 专用 |
+| 348 | display-add-extension-repos-banner | "" | 同上 | UI 专用 + **UI 扩展** |
+| 349 | ui-logo-light | "" | 同上 | UI 专用 |
+| 350 | ui-logo-dark | "" | 同上 | UI 专用 |
+| 351 | ui-theme | "" | 同上 | UI 专用 |
+| 352 | cli-version | "" | 同上 | UI 专用 |
+| 353 | has-support | "" | 同上 | UI 专用 |
+| 354 | auth-password-requirements-description | "" | 同上 | UI 专用 |
+| 355 | api-host | "" | 同上 | UI 专用 |
+| 359 | unprivileged-jail-user | true | jailed 命令是否用非 root 用户执行（`pkg/jailer`、`pkg/controllers/management/node`） | **RKE1** |
+| 368 | imported-cluster-version-management | true | 导入的 RKE2/K3s 集群启用版本管理 | |
+
+**计数：156 个设置键**（`grep -c 'NewSetting("' pkg/settings/setting.go` = 156；函数定义 `func NewSetting(name, def string)` 后无引号，不计入）。全仓库其他 `NewSetting(` 命中仅为 k8s 生成代码的构造函数（`pkg/generated/norman/.../zz_generated_setting_controller.go:48`、`pkg/apis/.../zz_generated_list_types.go:853`），不是设置键。
+
+### A.1 备注（Kcloude 明确不实现的部分）
+
+| 类别 | 涉及设置键 | 依据 |
+|---|---|---|
+| **RKE1** | engine-install-url, engine-iso-url, engine-newest-version, engine-supported-range, is-rke, rke-version, rke-metadata-config, k8s-version-to-service-options, k8s-version-to-images, initial-docker-root-dir, jailer-timeout, unprivileged-jail-user | 键名 `engine-*`/`rke-*`、默认值为 docker/rancheros、消费方为 `pkg/jailer`、`pkg/controllers/managementagent/endpoints`、`pkg/kontainerdrivermetadata` |
+| **候选 RKE1**（未完全确认） | s3-bucket-check-timeout（etcd 备份 S3 检查，norman cluster store）, k3s-based-upgrader-uninstall-concurrency（旧 k3s 升级 app） | 仅凭注释与消费包判断 |
+| **Harvester** | ui-dashboard-harvester-legacy-plugin | 注释原文 “Harvester Cluster … Harvester plugin” |
+| **UI 扩展/插件** | max-ui-plugin-file-byte-size, ui-extensions, display-add-extension-repos-banner | 注释原文 “ui plugins” / “UI Extensions” |
+| **CSP adapter** | csp-adapter-min-version；system-namespaces 中的 `cattle-csp-adapter-system` | 注释原文 “CSP adapter” |
+| **MCM 遗留** | ignore-node-name | 注释原文 “syncing v1.node to v3.node” |
+| **Telemetry** | 无 | `pkg/` 下非生成 Go 代码中无任何 “telemetry” 引用；telemetry 只存在于 UI dashboard |
+| **Rancher 自有 UI/品牌/Ember 切换**（非任务候选，但对 Kcloude 无意义） | ui-dashboard-path, ui-dashboard-index, ui-index, ui-path, ui-offline-preferred, ui-default-landing, ui-preferred, ui-feedback-form, ui-issues, ui-k8s-*-range, api-ui-version, ui-brand, ui-pl, ui-*color, ui-*background, ui-banner-*, 以及 9 个“UI 专用”键 | 注释多为 “Ember UI specific” |
+
+---
+
+## 附录 B Rancher v2.11.0 Feature Flag（26 个）
+
+来源：`pkg/features/feature.go`。签名 `newFeature(name, description, def, dynamic, install)`（`feature.go:390-405`）。
+- `dynamic=false` 表示改值后必须重启 Rancher（`feature.go:186-187, 353-357`）。
+- `install=false` 表示 Rancher 不创建 Feature CR，由别处安装管理（`feature.go:188-189`）。
+- 有效值优先级：`LockedValue > Spec.Value > Status.Default`（`feature.go:181-183, 376-387`）。
+- 启动参数 `--features=a=true,b=false`（`CATTLE_FEATURES`）可覆盖默认值（`feature.go:303-339`，`main.go` 的 `features` flag）。
+- `.Disable()` 在非测试代码中**无任何调用**（已 grep `pkg` 与 `cmd`），因此所有 feature 都会注册。
+
+| 名称（Go 变量） | flag | 说明 | 默认 | dynamic | install |
+|---|---|---|---|---|---|
+| UnsupportedStorageDrivers | unsupported-storage-drivers | 允许使用未默认启用的存储 provider/provisioner 类型 | false | true | true |
+| IstioVirtualServiceUI | istio-virtual-service-ui | 暴露 Istio VirtualService/DestinationRule 的增删改查 UI | true | true | true |
+| MCM | multi-cluster-management | 多集群 provisioning 与管理 | true | false | true |
+| MCMAgent | multi-cluster-management-agent | 在下游集群运行 MCM 的下游控制器 | false | false | false |
+| Fleet | fleet | 启动 Rancher 时安装 Fleet | true | false | true |
+| Gitops | continuous-delivery | Fleet 中的 GitOps 组件 | true | false | true |
+| Auth | auth | 启用认证 | true | false | false |
+| EmbeddedClusterAPI | embedded-cluster-api | 启用 Rancher 管理的 cluster-api 核心 controller | true | false | false |
+| ManagedSystemUpgradeController | managed-system-upgrade-controller | 以 managed system chart 方式安装 system-upgrade-controller | true | false | false |
+| RKE2 | rke2 | 启用 RKE2 provisioning | true | false | true |
+| Legacy | legacy | 启用 legacy 功能 | false | true | true |
+| ProvisioningV2 | provisioningv2 | 启用基于 cluster-api 的 provisioning 框架 | true | false | false |
+| TokenHashing | token-hashing | token 单向哈希（一旦开启不可关闭） | false | true | true |
+| Harvester | harvester | 启用 Harvester 集成（导入/管理 Harvester 集群） | true | true | true |
+| RKE1CustomNodeCleanup | rke1-custom-node-cleanup | 删除 RKE1 自定义集群时清理节点 | true | true | true |
+| HarvesterBaremetalContainerWorkload | harvester-baremetal-container-workload | [Experimental] 向底层 Harvester 集群部署容器工作负载 | false | true | true |
+| ProvisioningV2FleetWorkspaceBackPopulation | provisioningv2-fleet-workspace-back-population | [Experimental] 允许修改 provisioning v2 集群的 Fleet workspace 名 | false | false | true |
+| UIExtension | uiextension | 启动时启用 UI Extensions | true | false | true |
+| UISQLCache | ui-sql-cache | [Experimental] SQLite 缓存以提升 UI 性能 | false | false | true |
+| RKE1UI | rke1-ui | UI 中启用 RKE1 provisioning | true | true | true |
+| ProvisioningPreBootstrap | provisioningprebootstrap | 支持在下游集群运行 pre-bootstrap 工作负载 | false | false | true |
+| CleanStaleSecrets | clean-stale-secrets | 清理 cattle-impersonation 命名空间中未使用的 impersonation secret | true | false | true |
+| AggregatedRoleTemplates | aggregatedroletemplates | [Experimental] RoleTemplate 生成的 RBAC 使用 aggregation（安装后锁定） | false | false | true |
+| ClusterAgentSchedulingCustomization | cluster-agent-scheduling-customization | 部署 cattle-cluster-agent 时自动创建 PDB 与 PriorityClass | false | true | true |
+| ImperativeApiExtension | imperative-api-extension | 以 k8s aggregation layer 启用 imperative API 扩展 | true | false | true |
+| Provisioningv2ETCDSnapshotBackPopulation | v2prov-etcd-snapshot-backpopulate | 为下游集群在 local 集群创建 ETCD Snapshot CR | true | false | true |
+
+**计数：26 个 feature。**
+
+Kcloude 明确不实现的 feature：`rke1-ui`、`rke1-custom-node-cleanup`（RKE1）；`harvester`、`harvester-baremetal-container-workload`（Harvester）；`uiextension`（UI 扩展）。`legacy` 默认 false 且 `MigrateFeatures`（`pkg/features/migrate.go:41-50`）在无记录时把它创建为 true。`istio-virtual-service-ui` 是 Istio，非上述候选类别，未标注。
+
+---
+
+---
+
+## 附录 C 资源 / 应用复核报告（2026-12-26）
+
+> 路径缩写见报告开头。报告里引用的「项目差距文档第 389 行」是修订前的旧行号，对应现在处置表第 3 行。
+
+# Kcloude 功能声明静态核验（verify-v2）
+
+核验方式：只读。Rancher 参考为 /Users/atap/Code/project/web/rancher（v2.11.0）。未运行构建、测试或任何集群命令，结论全部来自源码阅读。
+
+路径缩写（根目录 /Users/atap/Code/project/web/kcloude/）：
+
+| 缩写 | 目录 |
+|---|---|
+| WL | kcloude-workload/cmd/server |
+| NW | kcloude-network/cmd/server |
+| ST | kcloude-storage/cmd/server |
+| CF | kcloude-config/cmd/server |
+| FL | kcloude-fleet/cmd/server |
+| AG | kcloude-agent/cmd/agent |
+| CL | kcloude-cluster/cmd/server |
+| CM | kcloude-common |
+| GW | kcloude-gateway/cmd/server |
+| AU | kcloude-auth/cmd/server |
+| WEB | kcloude-web/src |
+| RN | /Users/atap/Code/project/web/rancher |
+
+### C.1 逐项结论
+
+统计：15 项中 CONFIRMED 9，PARTIAL 6，OVERCLAIMED 0。F6 的两个机制都存在，但其本地评估循环与 Rancher 语义有明显偏差，见该行和 (b) 第 2 条。
+
+| 编号 | 结论 | 证据 (file:line) | 缺口或偏差 |
+|---|---|---|---|
+| E1 | PARTIAL | 动作注册 WL main.go:146-262；Deployment 增改 WL k8s.go:290-385；scale :418-434；restart :436-454；rollback :456-514；image :516-534；logs :536-572。结构化字段 WL pod_spec.go:17-221（command/args/env/envFrom/ports/resources/volumeMounts/三类 Probe/securityContext/initContainers/serviceAccountName/nodeSelector/tolerations/affinity/podSecurityContext/imagePullSecrets/volumes/priorityClassName），WL controller_spec.go:14-214（strategy/maxSurge/maxUnavailable/minReadySeconds/revisionHistoryLimit/progressDeadlineSeconds，STS updateStrategy/updatePartition/podManagementPolicy/volumeClaimTemplates，CronJob concurrencyPolicy/timeZone/suspend 等） | ① 主容器只有一个：所有路径都写 `Containers[0]`（k8s.go:308,371,529,865,1047,1132,1306），`containers` 键不存在，表单无法加 sidecar（只能加 initContainers 或走 YAML）。② 没有"暂停 Deployment"：动作表只有 scale/restart/rollback/image/logs（main.go:158-173），全仓库无 `spec.paused`；前端也没有暂停按钮（WEB workloads.jsx:304）。③ 回滚不能指定 revision：`rollbackAction` 对 Deployment 直接调 `kubectlRollbackDeployment`，不读 `Body["revision"]`（main.go:108-114）；实现是列出属于该 Deployment 的 ReplicaSet，取"小于当前 revision 的最大值"，把它的 `Spec.Template` 拷回 Deployment 后 Update（k8s.go:466-513），等价于 `kubectl rollout undo`（不带 --to-revision），由控制器生成新 revision。前端"回滚版本"也不传 revision（workloads.jsx:304-306）。④ rollback/image/logs 只有 Deployment 有。各资源动作见下表。 |
+| E2 | CONFIRMED | 日志 WL k8s.go:578-619（container、tailLines 1~2000 默认 200、timestamps、previous、sinceSeconds）、:640-665；events :667-705；删除 :623-638；一次性 ticket WL terminal.go:62（60s 过期）、:68-79（取出即删除）、:194-214；WebSocket `/v1/pod-terminal` main.go:291，exec `/bin/sh` 带 TTY，终端 ticket 动作 main.go:196 | 命名有误导：`terminal` 动作（k8s.go:707-759）不是终端，只是一次性的只读 `id; hostname`，真正终端走 `terminalTicket`。ticket 存在进程内存（terminal.go:38-43），重启即丢、多副本不共享。Shell 固定 `/bin/sh`，不可选。Deployment 级日志只取第一个 Pod、固定 200 行（k8s.go:562-567）。 |
+| E3 | PARTIAL | 多文档 apply：WL k8s.go:1457-1617（`YAMLOrJSONDecoder` 循环解码 :1481-1549，SSA `ApplyPatchType`+Force :1592-1594）。dry-run 与 diff 不在 workload 服务，而在 kcloude-cluster 通用资源接口：CL generic_resources.go:572-586（`dryRun` 字段）、:647-665、:786-790（`metav1.DryRunAll`）；diff :693-741，比较函数 :161-199。前端 WEB k8s_resources.jsx:139,284 | ① workload 的 `/api/workload/yaml` 请求体只有 yaml 和 cluster（k8s.go:1459-1462），没有 dry-run 也没有 diff；工作负载页"YAML 导入"直接调用它（workloads.jsx:169），是立即生效的 apply。② diff 是朴素的递归 JSON 比较：数组整体比较（顺序敏感），没有经过服务端合并或默认值，不等于 Rancher 的 server-side dry-run 效果。③ 多文档非原子：中途失败时前面的已生效，接口会如实报告"已应用 N 个"（k8s.go:1596-1614）。④ FieldManager 拼写为 `kcloudde-yaml`（k8s.go:1567）。 |
+| E4 | CONFIRMED | 监听列表 AG informers.go:25-48；informer 创建 :166-196（`NewSharedIndexInformer(..., 0, ...)` :178）；事件合并 :88-123；错误限频 :71-81；心跳 AG main.go:116 | 共 22 种：nodes、pods、deployments、statefulsets、daemonsets、replicasets、jobs、cronjobs、services、ingresses、networkpolicies、configmaps、secrets、persistentvolumeclaims、persistentvolumes、storageclasses、volumesnapshots、volumesnapshotclasses、horizontalpodautoscalers、poddisruptionbudgets、limitranges、resourcequotas。一句话：所有 informer 的 resync 周期都是 0（不做周期性 relist），事件进入容量 256 的通道（满则丢弃），首个事件开启 500ms 合并窗口，窗口内事件全部并入后向控制面 `/__kcloude/event` 发一次 POST，另有每 15s 心跳。注意这是固定 500ms 节流，不是后续事件会顺延的 trailing debounce。没有监听 events、namespaces、serviceaccounts 等。 |
+| F1 | CONFIRMED | 请求是自由 map，无结构体。端口 NW network_spec.go:25-57（`portSpecs` 直接解码为 `[]corev1.ServicePort`，因此 name/protocol/port/targetPort/nodePort/appProtocol 都支持，nodePort 限定 30000-32767）；type/selector/clusterIP/Headless NW k8s.go:157-194、:224-237；externalTrafficPolicy/internalTrafficPolicy :60-80；sessionAffinity(+timeout) :81-103；externalIPs :104-114；loadBalancerSourceRanges :115-125；loadBalancerClass :126-133；另支持 publishNotReadyAddresses、allocateLoadBalancerNodePorts、ipFamilies、ipFamilyPolicy | 不支持 `ExternalName` 类型（k8s.go:224-237）。selector 只支持 `k=v` 字符串（仅 MatchLabels，k8s.go:86-95）。Service 自身的 metadata.labels 被直接设成 pod selector（k8s.go:183）。Headless 与非 Headless 之间不允许直接转换（k8s.go:286-299）。 |
+| F2 | CONFIRMED | NW network_spec.go:185-220（`rules` 为完整 `[]networkingv1.IngressRule`、`tlsSpec` 为 `[]networkingv1.IngressTLS`、`defaultBackend`）；ingressClassName 字段名 `class` NW k8s.go:404-406，更新 :605-612；简化模式 hosts/backend/tlsSecret k8s.go:388-443 | 无实质缺口。 |
+| F3 | PARTIAL | PVC 创建 ST k8s.go:80-148：capacity、accessMode（可逗号多选，:54-77）、storageClass（:105-107）；扩容 `expandVolumeAction` :219-266（校验 StorageClass 的 allowVolumeExpansion :244-252），编辑 capacity 也可扩 :166-178；快照恢复 `restoreSnapshotAction` :644-723（新 PVC 的 DataSource 为 VolumeSnapshot :706） | PVC 创建不支持 `volumeMode`（只在快照恢复时从源 PVC 继承 :674-704）、不支持 `dataSource`（从 PVC 克隆不存在）、不支持 `selector`。"从快照恢复"只能通过快照页的 restore 动作，不能在创建 PVC 时选 dataSource。编辑接口会把 accessMode/storageClass 发给 API（:179-188），对已绑定 PVC 会被 K8s 拒绝。 |
+| F4 | CONFIRMED | 创建 ST k8s.go:269-343（provisioner 必填、reclaimPolicy Retain/Delete、bindingMode、allowExpansion、parameters JSON 字符串 :345-356、isDefault）；更新 :383-475（provisioner 不可改 :398-399）；`setDefault` 动作 :493-520；注册 ST main.go:43 | "设为默认"的做法：给本类加注解 `storageclass.kubernetes.io/is-default-class=true`，并把其它类的该注解改成 `"false"`（:359-378、:512-513），不是删除注解；取消默认时才删除本类注解（:448）。对 API Server 效果等价（只有 "true" 算默认）。缺口：不支持 mountOptions、allowedTopologies；创建时先清掉其它默认类再创建，创建失败会留下"无默认类"（:317-327）。Rancher 后端 Go 代码里没有对该注解的处理（RN/pkg 无命中），此项 Kcloude 是超集。 |
+| F5 | CONFIRMED | 明文接口 CF k8s.go:436-460（`values` 动作，解码 data 与 stringData），注册 CF main.go:401。权限：`values` 不在只读白名单 GW authorize.go:26-41、CM crud/actions.go:173-188，因此要求 config 模块的写权限：admin、developer，或角色名含 "config"/"配置" 且不含只读字样的自定义角色（GW authorize.go:113-150）；非管理员还会以用户身份 impersonate 访问集群，受 K8s RBAC 约束（CM k8s/kubeconfig.go:318-325）。immutable：`secretImmutableGuard` CF k8s.go:277-296（已 immutable 时禁止携带 data/stringData，且不能改回 false），创建/更新写入 immutable :500-505、:567-572 | 没有独立的"查看 Secret 明文"权限，写权限与读明文绑在一起，粒度比 Rancher 的 K8s RBAC（能 get secrets 即可看）粗；角色权限靠角色名约定判断。管理员不走 impersonation（kubeconfig.go:320-321），用平台凭据读取。`yaml` 只读动作已屏蔽 data（CM crud/yaml.go:230-233）。 |
+| F6 | CONFIRMED（两个机制都存在） | (a) 原生 HPA：`applyNativeHPA` CF k8s.go:649-735（autoscaling/v2，scaleTargetRef、min/max、CPU/内存 utilization 指标），由 `hpaBeforeUpdate` :640 和 BeforeCreate main.go:414-416 调用；删除时删集群对象 :785-800。(b) 本地循环：`evaluateHPA` CF main.go:155-271，`evaluateAllHPAs` :274-332，`hpaAutoEvaluateLoop` :334-355，启动 :364 | 本地循环的精确行为：服务启动时无条件开启（main.go:364），默认每 30s 一轮（`HPA_EVAL_INTERVAL` 可调，最小 1s），遍历 `config_hpas` 表中带 `metrics` 数组的全部记录。指标来源是 metrics.k8s.io 的 Pod 用量相对 Deployment 模板 requests 的平均占用率（CF k8s.go:49-155），只有 CPU 和内存，"IO读取占用"无来源会被跳过。规则是阈值触发的阶梯式：任一指标超过阈值就把副本写成该指标配置的固定目标值（clamp 到 min/max），通过 `applyHPAScale` 直接 Update Deployment 的 `spec.replicas`（k8s.go:157-184），同时把数据库状态写成 Scaling/Stable。没有任何关闭开关。偏差见 (b) 第 2 条。原生 HPA 只生成 Resource 指标，不支持 custom/external/pods/object 指标和 behavior（tolerance、stabilizationWindow）。若只配了 IO 指标，会创建一个没有 metrics 的 HPA（k8s.go:676-712）。 |
+| G1 | PARTIAL（仅全局） | 表 `workload_catalog_repos` WL catalog_repos.go:20-27，`IdentityFields: ["name"]`，未设置 `ClusterScoped`；该文件与 catalog_sources.go 中没有 cluster 字段；前端 helm_catalog.jsx 无 cluster 引用 | 只有全局仓库，没有 Rancher v2.11 的集群级 `catalog.cattle.io/v1 Repo`。支持类型：HTTP Helm、OCI、Git（catalog_repos.go:122-149，前端 helm_catalog.jsx）。 |
+| G2 | PARTIAL | 队列 WL helm_operations.go:24-31（容量 256、2 worker、单次 4 分钟超时）、:166-195、:369-430；操作落库 `workload_helm_operations`，重启后 Pending 重排、Running 置 Failed :226-237；impersonation :288-292 → CM k8s/kubeconfig.go:318-325；安装 WL helm.go:140-179，升级 :185-231，回滚 :250-284，卸载 :299-322 | Kcloude 支持的 Helm 选项见下方"Kcloude 支持的选项"；与 Rancher 的差距见"Rancher 有而 Kcloude 缺的 Helm 选项"。绝大多数选项被写死，用户只能传 values、chart 来源、description 和回滚的 revision。管理员执行时不 impersonate（kubeconfig.go:320-321）。 |
+| G3 | CONFIRMED | CL main.go:1306-1361：遍历集群全部 Secret，解码 `helm.sh/release.v1`，每个 release 取最高版本，同步进 `workload_helm_apps`；筛选 namespace/cluster/status WL main.go:270 | 列的是集群里全部 Helm release，不限于 Kcloude 安装的。外部安装的 release `repo` 显示 "-"。按 namespace 的视图就是 namespace 筛选和列；没有按 Project 的视图（helm_apps.jsx 中无 project）。 |
+| G4 | PARTIAL | 路由 FL fleet_handlers.go:671-694：workspaces（增删查）、git-repos（增删改查 + sync/pause/resume）、bundles（查）、bundle-deployments（查 + correct-drift）、clusters（查/注册/删除）、cluster-groups（增删改查）；Fleet 组件安装/状态/卸载 FL fleet_management.go:120-153。Workspace 即带 `kcloude.io/fleet-workspace=true` 标签的 Namespace（fleet_resources.go:26,575-605），`fleet-local` 保留 | (a) 可以：`POST /api/fleet/clusters` → `registerFleetCluster` fleet_resources.go:631-710，读取目标集群 kubeconfig 存为 workspace 内的 Secret，再创建 `fleet.cattle.io/v1alpha1 Cluster`（kubeConfigSecret）；前端"注册现有集群"从已导入集群中选择（WEB fleet.jsx:744,765）。(b) 可以：target 支持 clusterName、clusterGroup、clusterSelector、clusterGroupSelector，且必须指定其一（fleet_resources.go:61-75）。(c) 部分暴露：GitRepo 的 `correctDriftEnabled` 只映射为 `spec.correctDrift.enabled`（:502-506），或原样透传 `correctDrift` 对象；BundleDeployment 的 correct-drift 动作只是切换这个开关（:349-377），不是"立即纠正漂移"。(d) 有：AU fleet_workspace_rbac.go:32-53 从 GlobalRole 的 inheritedFleetWorkspacePermissions 取规则，:116-200 在每个 workspace namespace 内创建 Role 和 RoleBinding（fleet-local 除外），创建 workspace 后触发同步（fleet_handlers.go:189-202）；执行靠 impersonation 后的 K8s RBAC，Forbidden 返回 403（fleet_handlers.go:53-64,108-112）。(e) 有：把集群注册进某个 workspace 即完成分配，管理集群的本地目标由 bootstrap 自动注册且不能改绑（:637-641）。 |
+| U1 | CONFIRMED（无缺失 API 函数） | 各页 tab 与按钮见下表；所有从 `../api/client` 导入的函数都在 WEB api/client.js 中有定义（workloads.jsx:19、k8s_resources.jsx:5、helm_apps.jsx:16-22、helm_catalog.jsx:5、fleet.jsx:27、config.jsx:5，以及 components/ui.jsx:4） | 工作负载页没有"暂停"按钮，与后端一致；"回滚版本"不选 revision。 |
+
+#### E1 各资源动作一览
+
+| 资源 | 创建/编辑 | scale | restart | rollback | 改镜像 | logs | 其它 |
+|---|---|---|---|---|---|---|---|
+| Deployment | 有（k8s.go:290-385） | 有 | 有（restartedAt 注解） | 有，仅回退到上一版本 | 有 | 有（取第一个 Pod） | 无 pause |
+| StatefulSet | 有（k8s.go:777 起） | 有（:932） | 有（:966） | 无 | 无（编辑可改） | 无 | — |
+| DaemonSet | 有 | 无 | 有（:1079） | 无 | 无 | 无 | — |
+| Job | 有（更新 :1156） | — | 无（有 rerun :1204） | 无 | 无 | 有（:1179） | rerun |
+| CronJob | 有 | — | 无 | 无 | 无 | 无 | trigger（:1345）、toggle 挂起/恢复（:1385-1396） |
+| Pod | 禁止直接创建和编辑（main.go:184-190） | — | "restart" 即删除 Pod（k8s.go:761-773） | — | — | 有 | events、terminal、terminalTicket |
+
+#### G2 Kcloude 支持的 Helm 选项（精确清单）
+
+| 操作 | 用户可传 | 写死 |
+|---|---|---|
+| install（WL helm.go:159-167） | release 名、namespace、values、chart 来源（repo/chart/version、chartUrl、chartName、Git）、description（默认 "Installed by Kcloude"） | Wait=true、WaitForJobs=false、Timeout=3m、CreateNamespace=false |
+| upgrade（helm.go:211-217） | values、chart 来源、description | Wait=true、Timeout=3m、ReuseValues = 请求未带 values |
+| rollback（helm.go:261-265；revision 必填 helm_operations.go:735-739） | revision | Wait=true、Timeout=3m |
+| uninstall（helm.go:310-314） | 无 | Wait=true、Timeout=3m、IgnoreNotFound=true |
+
+#### G2 Rancher 有而 Kcloude 缺的 Helm 选项
+
+Rancher 依据：RN pkg/api/steve/catalog/types/rest.go:28-48（ChartInstall、ChartInstallAction）、:59-67（ChartUninstallAction）、:70-95（ChartUpgradeAction、ChartUpgrade）；RN pkg/catalogv2/helmop/operation.go:444-447（MaxHistory 默认 5、Install=true）、:792-819（多 chart、generateName、labels）、:845-899（操作 Pod 与 impersonation）、:718-732（kustomize）。
+
+| Rancher 选项 | Kcloude |
+|---|---|
+| timeout（用户可设） | 固定 3 分钟，不可设 |
+| wait（可开关） | 固定 true，不可关 |
+| noHooks（跳过 hooks） | 缺 |
+| disableOpenAPIValidation | 缺 |
+| force（upgrade） | 缺 |
+| takeOwnership | 缺 |
+| historyMax（默认 5） | 缺，走 SDK 默认值 |
+| cleanupOnFail | 缺 |
+| resetValues | 缺；ReuseValues 是自动推导的，不可显式指定 |
+| upgrade 自动带 install=true（不存在则安装） | 缺，upgrade 只对已存在的 release |
+| projectId 与自动建 namespace（含 project 注解） | 缺，CreateNamespace 固定 false |
+| operationTolerations、automaticCPTolerations | 缺（Kcloude 在服务进程内执行，没有操作 Pod） |
+| charts[] 一次装多个 chart（CRD chart + 主 chart） | 缺，一次一个 |
+| generateName（自动生成 release 名） | 缺 |
+| annotations（注入 Chart.yaml）、labels | 缺 |
+| uninstall 的 dryRun / keepHistory / noHooks / description | 缺 |
+| kustomize post-renderer（迁移应用） | 缺 |
+| 操作 Pod 日志实时流（helm-cmd） | 以数据库里的 logs 数组代替，不是等价实现 |
+| 回滚 | 反向差异：Kcloude 有独立的 rollback 操作，Rancher 没有单独的 rollback，走 upgrade 指定版本 |
+
+atomic 与 dependency update 两边都没有暴露，不计入缺口。
+
+#### U1 各页 tab 与主要动作
+
+| 页面 | tab / 主要动作 |
+|---|---|
+| workloads.jsx | Deployment、Pod、StatefulSet、DaemonSet、Job、CronJob；创建负载、YAML 导入、扩缩容、编辑镜像、查看日志、重启、回滚版本、查看 YAML、编辑配置、删除；Pod 的交互终端、容器信息、日志、查看事件、重启 Pod、删除；Job 的创建任务、日志；CronJob 的立即执行（:301-306,491-493） |
+| k8s_resources.jsx | 编辑、事件、删除、刷新、Dry-run / Diff、Apply（:139,284） |
+| helm_apps.jsx | 应用列表与操作列表两个视图；安装 Helm 应用、刷新、日志、重试、回滚到此版本、卸载、刷新操作 |
+| helm_catalog.jsx | 仓库表与 Chart 表；添加仓库（HTTP Helm / OCI Registry / Git Catalog）、刷新列表、Charts、刷新、编辑、删除、查看 |
+| fleet.jsx | Workspace 新建/删除当前；tab：GitRepo、Bundle、BundleDeployment、集群与分组；GitRepo 的同步、暂停/恢复、漂移纠正开关、删除；注册现有集群、创建 ClusterGroup、从 Workspace 移除集群；Fleet 组件安装/状态/卸载（:229,546-551,701-749） |
+| config.jsx | ConfigMap、Secret、HPA；创建、立即评估、创建 HPA、添加指标、删除（:377-430） |
+
+### C.2 假成功 / 风险发现
+
+1. **HPA 本地评估循环与原生 HPA 抢写副本数**（CF main.go:334-364，k8s.go:157-184）。同一条记录既创建原生 HPA，又被本地循环每 30s 直接改 Deployment 的 `spec.replicas`，两个控制面会互相覆盖。本地循环只会按阈值调到固定副本数，没有缩容逻辑：指标回落后保持当前副本（main.go:247-270），不会回到 min。只支持 Deployment 目标。服务启动即开启，没有关闭开关。项目自己的差距文档也计划删除它（/Users/atap/Code/project/web/kcloude/docs/RANCHER_FEATURE_GAP_ANALYSIS.md:389），但代码仍在。这是与 Rancher 语义最明显的偏差。
+2. **Fleet "correct-drift" 不是纠正漂移**（FL fleet_resources.go:349-377）。它只切换 `spec.correctDrift.enabled`。当 BundleDeployment 带有 repo-name 标签时，改的是父 GitRepo，等于一次性改变了该 GitRepo 在所有集群上所有部署的漂移策略。Fleet 真正的"立即重新部署"是递增 BundleDeployment 上的 `fleet.cattle.io/force-sync-generation` 注解，这里没有做（GitRepo 的 sync 有递增 forceSyncGeneration，:333-347）。前端文案"已启用/关闭自动纠正漂移"（fleet.jsx:406）是准确的，但路由名容易误解。
+3. **Deployment 回滚接受但不使用 `revision` 参数**（WL main.go:108-114）。API 收下这个参数后总是回退到上一版本。
+4. **"重启 Pod" 对独立 Pod 是永久删除**（WL k8s.go:761-773）。实现是删除 Pod 并删除数据库行，只有受控制器管理的 Pod 才会重建。
+5. **只写数据库的 scale/restart/rollback 分支**（WL main.go:71-78、:89-104、:115-124）。非 Deployment 资源走这些分支时只改状态字段并返回成功。目前只有 deployments 注册了这三个动作（main.go:158-173），所以不可达，属于潜伏的假成功路径。
+6. **`terminal` 动作名不副实**（WL k8s.go:707-759）。它只执行一次只读的 `id; hostname`，并且在只读白名单里（CM crud/actions.go:178，GW authorize.go:30）。
+7. **Secret 明文的权限门较粗**（GW authorize.go:113-150）。读明文用的是"config 模块写权限"，靠角色名约定判断，没有单独的查看权限。
+8. **StorageClass 设默认不是原子操作**（ST k8s.go:317-327）。先撤销其它默认类再创建新类，创建失败后集群可能没有任何默认类。
+9. **只配 IO 指标会创建没有 metrics 的 HPA**（CF k8s.go:676-712）。
+10. **同一集群可能被注册到多个 Fleet workspace**（FL fleet_resources.go:631-710）。`registerFleetCluster` 只校验非管理集群、workspace 存在且带标签、本 workspace 内重名，没有跨 workspace 去重。仅从代码阅读得出，未实测。
+
+未发现接口返回成功却完全不做事的情况：workload、network、storage、config 的增删改和动作都调用了真实的 Kubernetes API，Helm 操作在 SDK 执行成功后才标记 Succeeded。
+
+### C.3 未能确定
+
+- `RedactKubernetesObject`（CM k8s/resource.go:43 起）是否剔除 `status` 等只读字段。如果没有，通用 diff 会把 live 对象独有的字段都报成"removed"。
+- Rancher Dashboard 一侧是否处理默认 StorageClass 注解。只确认了 RN/pkg 的 Go 代码里没有命中。
+- `helmBeforeDelete`（WL main.go:275）的实现未读，未确认直接删除记录时是否卸载 release。
+- Kcloude 是否内置与 Rancher 对应的 Fleet workspace 角色模板（fleet-workspace-admin、fleet-workspace-readonly 等）。只读了同步机制（AU fleet_workspace_rbac.go），未读角色种子数据。
+- 从集群同步进 `config_hpas` 的原生 HPA 记录是否带 `metrics[].target > 0`。如果带，本地循环会对非 Kcloude 创建的 HPA 也生效（CF main.go:192-194,294-297）。
+- 工作负载页 CronJob 的挂起/恢复按钮是否存在（后端 toggle 动作存在，前端只确认了"立即执行"）。
+
+---
+
+## 附录 D 认证 / RBAC / Project / 导入集群复核（2026-12-26）
+
+
+方法：只读 `/usr/bin/grep` + 定点阅读。结论：CONFIRMED / PARTIAL / OVERCLAIMED。
+
+### D.1 认证与 Token
+
+| 编号 | 结论 | 证据 | 缺口 |
+| --- | --- | --- | --- |
+| A1 用户 CRUD/启停/重置密码/管理员保护/bcrypt | CONFIRMED | `kcloude-auth/cmd/server/main.go:209,217,221`（disable/enable/resetPassword）；`:67,93,226` bcrypt；`:211,299` 内置管理员不可禁用/删除 | — |
+| A2 全部 Provider、加密、脱敏 | CONFIRMED | provider 类型串：local、github、googleoauth、activedirectory、openldap、freeipa、ping、adfs、keycloak、okta、shibboleth、oidc、keycloakoidc、genericoidc（azure 另处定义）；AES-GCM 在 `kcloude-common/k8s/crypto.go:17,33,37`（`enc:v1:`） | 生产真实 IdP 验收未做 |
+| A3 登出失效 | CONFIRMED | JWT claim `tv`（`kcloude-common/auth/jwt.go:21`）；逐请求比较 `kcloude-auth/internal/rpc/handler.go:218`；禁用/重置/改密时递增 `main.go:72,193,214,231,240` | — |
+| A4 API Token | PARTIAL（逻辑不同） | sha256 哈希 `kcloude-system/cmd/server/tokens.go:39`；过期检查 `:253-254`；网关校验 `kcloude-gateway/cmd/server/proxy.go:28` | `scope` 是角色名列表（默认 `developer`，`admin`/`*` 为管理员，`tokens.go:122-124,259-263`），不是 Rancher 的「继承用户权限 + 可选 clusterId 范围」 |
+| A5 过期 Token 清理 | OVERCLAIMED（缺失） | 全仓库无 purge/过期清理任务 | 需新增 |
+
+### D.2 RBAC
+
+| 编号 | 结论 | 证据 | 缺口 |
+| --- | --- | --- | --- |
+| B1 RoleTemplate 模型 | PARTIAL | `kcloude-auth/internal/rbac/types.go:31-40`：name/displayName/context/rules/inheritedRoleTemplates/builtin/locked/description | 缺 administrative、hidden、labels（聚合）、projectCreatorDefault/clusterCreatorDefault |
+| B3 GlobalRole/Binding | PARTIAL | `types.go:42-66`：GlobalRole 含 rules/inheritedClusterRoles/inheritedFleetWorkspacePermissions/newUserDefault；Binding 主体支持 userName 与 groupPrincipalName | `newUserDefault` 只有字段和前端列（`rbac.jsx:68`），**没有代码在创建用户时应用** |
+| B4 CRTB | CONFIRMED | `types.go:78-84`；下游 ClusterRoleBinding `downstream_rbac.go:204-229`；不可达时 Pending `:96,126` | — |
+| B5 PRTB | PARTIAL | `types.go:86-93`；Pending `downstream_rbac.go:137` | 主体不支持 ServiceAccount（Rancher 支持） |
+| B6 下游 RBAC 同步 | PARTIAL | `downstream_reconcile.go` 含 21 处 reconcile | 自定义 RoleTemplate 的下游规则覆盖范围未能确定 |
+| B6 impersonation | CONFIRMED | `kcloude-common/k8s/kubeconfig.go:297-302` 按用户与组复制 ImpersonationConfig | — |
+| B9 创建者成为 owner | CONFIRMED（Project） | `project_resources.go:1629` ensureProjectOwnerBinding；条件 `project_conditions.go:13,175` | — |
+
+#### 内置角色覆盖
+
+Kcloude 已有 GlobalRole：admin、developer、viewer、standard-user、user、users-manage、roles-manage、authn-manage、settings-manage、catalog-manage、fleetworkspaces-manage、fleetworkspace-admin/member/readonly、nodes-manage、nodes-view、projects-create、projects-view、clusterroletemplatebindings-manage/view、storage-manage、cluster-owner、cluster-member、cluster-admin、project-owner、project-member、read-only。
+缺：restricted-admin、user-base、clusters-create、nodedrivers-manage、kontainerdrivers-manage、features-manage、clustertemplates-create、clustertemplaterevisions-create、view-rancher-metrics。
+
+Kcloude 已有 RoleTemplate：cluster-admin、cluster-owner、cluster-member、clusterroletemplatebindings-manage/view、nodes-manage/view、projects-create/view、storage-manage、project-owner、project-member、read-only、admin、edit、view、workloads-manage。
+缺：backups-manage、clustercatalogs-manage/view、create-ns、workloads-view、ingress-manage/view、services-manage/view、secrets-manage/view、configmaps-manage/view、persistentvolumeclaims-manage/view、serviceaccounts-manage/view、projectroletemplatebindings-manage/view、project-monitoring-readonly、monitoring-ui-view、events-view（navlinks-* 属 UI 扩展，不纳入）。
+
+### D.3 Project / 配额
+
+| 编号 | 结论 | 证据 | 缺口 |
+| --- | --- | --- | --- |
+| C2 Default/System Project、creator owner | CONFIRMED | `project_conditions.go`；现有计划 §4.0 | — |
+| C3 Project 总配额校验 | CONFIRMED | `project_resources.go:1068-1114`（Namespace 配额之和不得超过 Project 总量） | — |
+
+### D.4 导入集群
+
+| 编号 | 结论 | 证据 | 缺口 |
+| --- | --- | --- | --- |
+| D1 注册 Token | CONFIRMED | `kcloude-cluster/cmd/server/registration.go:29-31`（1 分钟–7 天，默认 1 小时）、`:63` sha256、`:135` 一次性消费 | — |
+| D2 kubeconfig Token | CONFIRMED | `kcloude-system/cmd/server/kubeconfig_tokens.go:24-25,61`（30 天/最长 90 天）；网关逐请求校验 `kcloude-gateway/cmd/server/kubeconfig_proxy.go:44,155`，注入可信身份 `:231-234` | — |
+| D3 删除清理 | CONFIRMED | `kcloude-cluster/cmd/server/cleanup_p2.go:23-47`（重试 3 次）、`:56-58` 删除 Agent CRB | — |
+| D4 drain | CONFIRMED | `kcloude-cluster/cmd/server/k8s.go:150-173`（blockedReasons、429/Conflict 退避） | — |
+| D5 K3s/RKE2 升级 | CONFIRMED | `kcloude-cluster/cmd/server/upgrade_actions.go:25-30,142,162,228`（未装 system-upgrade-controller 明确报错） | Rancher 在开启 managed-system-upgrade-controller 时会自动安装，Kcloude 只拒绝（见 D21） |

@@ -1,5 +1,82 @@
 # Kcloude × Rancher v2.11.0 业务对齐实施计划
 
+## P0+ 复核与规划更新（2026-12-26）
+
+> 自本节起，阶段、决策与验收标准以 `/Users/atap/Code/project/web/计划.md` 为准；本文件继续记录各阶段的进度与证据。功能矩阵见 `RANCHER_FEATURE_GAP_ANALYSIS.md`（P0+ 修订版）。下文第 1–14 节是 P0 时期的历史计划与 P1–P4 的进度记录，其中与新计划冲突的地方（集群创建范围、独有功能处置、Velero、P6–P7 的范围）以新计划为准。
+
+### S0 结果
+
+| 项 | 结果 |
+| --- | --- |
+| 基线提交 | `6e1ed3f`（分支 `rancher-v2.11-alignment`，250 个文件，+55607 / −2290）；`server` 二进制已加入忽略 |
+| Rancher 工作区 | 已切到 tag `v2.11.0`（`4b8ab8c`） |
+| 编译 / 测试 / 前端构建 | 16 个模块编译通过；`test-all` 24 个包 ok、0 失败；`npm run build` 通过 |
+| 外部参考源码 | `rancher-webhook` v0.7.0、`rancher-charts` release-v2.11（稀疏）、`rancher-backup-restore-operator` v7.0.0、`rancher-cis-operator` v1.4.0、`rancher-dashboard` v2.11.0（稀疏），均在 `/Users/atap/Code/project/web/` 下 |
+| OrbStack 现场 | rancher-monitoring `106.0.0+up66.7.1-rancher.2` 已安装（P5 遗留）；Logging 未安装；`p5-obs-test` 待 P5 验收后清理 |
+
+### 执行顺序与状态
+
+| 顺序 | 阶段 | 状态 |
+| --- | --- | --- |
+| 1 | S0 开工准备 | 完成 |
+| 2 | P0+ 清单刷新 | 完成 |
+| 3 | P5 可观测性与通知（续） | 代码基本完成，待修正、验收、收尾 |
+| 4 | P4b 应用/GitOps 收尾与独有功能改造 | 待开始 |
+| 5 | P6 备份、CIS、PSA、运维安全 | 待开始 |
+| 6 | P8 集群供给（RKE2/K3s） | 待开始，先出设计稿 |
+| 7 | P9 托管集群与集群驱动 | 待开始 |
+| 8 | P10 集群工具与默认仓库 | 待开始 |
+| 9 | P7 系统设置、审计、Support Bundle、收尾 | 待开始 |
+
+### 旧矩阵的重新定级
+
+- D13（集群创建、云凭据、驱动）、D14（ETCD 备份、证书轮换、加密密钥轮换）：由不纳入改为纳入，拆到 L、M。
+- I01：原写「Velero 或兼容备份组件」，Rancher v2.11.0 没有 Velero，改为 Rancher Backups。
+- G04（自有 GitOps）、G05（发布管理）、F13（HPA）：由「保留」改为下线或改造，见差距分析 §7。
+- H04、H05、H07：告警评估、静默、通知渠道由本地实现改为 Alertmanager 模型。
+- J05：审计为「逻辑不同」，不是「部分实现」。
+
+### 全局注意事项（来自盘点，影响所有后续阶段）
+
+1. **数据模型**：53 张表都是 `id + name + data JSON + created_at + updated_at + identity_key`，字段都在 `data` 里。schema 与种子由 `backend/deploy/scripts/gen-seed.mjs` 生成，不要手改 `01_schema.sql`；各服务的 `migrations/` 目录是空的，目前靠 `CREATE TABLE IF NOT EXISTS`。
+2. **授权默认值是隐患**：`resourceScope` 对未知模块返回全局作用域（`kcloude-auth/internal/rbac/permission.go:320-321`）。新增任何模块（供给、托管集群、集群工具、备份）前必须先加作用域分支，否则会被当成全局资源授权。建议在 P5 开头就把默认分支改为拒绝。
+3. **集群删除漏清理**：`cleanupServiceURLs()` 没有包含 fleet 与 system（`kcloude-cluster/cmd/server/cleanup_p2.go:91-94`），删除集群会留下 Fleet 侧的 Secret/Cluster。
+4. **三份 Helm 封装**（observability、fleet、workload）几乎相同，chart 来源都是硬编码 URL。做通用「集群工具」安装器时合并，并改走 Catalog 仓库。
+5. **`config_hpas` 一表两用**：既是本地阈值策略表，又是原生 HPA 的同步表。下线本地评估时不能整表删除。
+6. **仅 Agent 模式的集群拿不到 kubeconfig**，依赖 `FetchClusterKubeconfig` 的功能（Fleet 注册、网关 kubeconfig 代理路径）对这类集群不可用，需要统一走隧道。
+7. **单实例假设**：Agent 注册表、可观测性安装任务、备份任务都是进程内 map，对应服务只能单实例。
+8. **集群记录能力有限**：`cluster_clusters` 没有 labels/annotations，条件只有 `Ready`、`AgentConnected`、`Upgraded`；通用创建接口被禁用，只有 Agent 导入和 kubeconfig 导入两条路径。
+
+### 设计要点
+
+#### P6 备份、CIS、PSA
+
+- **Rancher Backups**：Rancher 的对象是它自己的 K8s 资源。Backup 字段为 storageLocation、resourceSetName、encryptionConfigSecretName、schedule、retentionCount；Restore 为 backupFilename、storageLocation、prune、deleteTimeoutSeconds、encryptionConfigSecretName、ignoreErrors；ResourceSet 为 resourceSelectors、controllerReferences。Kcloude 的等价对象是平台自身数据（MySQL 业务表、加密密钥材料、设置）。沿用这套字段语义；存储用 S3 兼容接口，本地验收用 MinIO；`prune` 恢复会删除备份之后新增的记录，必须二次确认。
+- **CIS Benchmark**：Rancher 的模型是 `cis.cattle.io/v1` 的 ClusterScan、ClusterScanProfile（benchmarkVersion、skipTests）、ClusterScanBenchmark、ClusterScanReport（reportJSON）；Benchmark 由 chart 预置（rke2/k3s cis-1.8/1.9 的 hardened/permissive，以及 eks/aks/gke）；执行链是 cis-operator → sonobuoy → security-scan（kube-bench）；失败告警靠 Monitoring 的 PrometheusRule/PodMonitor。
+  - 待定（P6 开始前确认）：直接安装 rancher-cis-benchmark chart 复用 operator，还是自研执行器。倾向复用 chart，业务结果等价且成本最低；扫描逻辑还有 `rancher/security-scan` v0.6.0 未克隆。
+  - 自定义 Benchmark（巡检、安全扫描的硬编码规则）在平台进程内执行，产出同结构 Report；两者现在用平台身份执行，要改为调用者身份。
+- **PSA**：PSACT 增删改查、设为集群默认、Namespace PSA 标签、模板校验；内置 `rancher-privileged`、`rancher-restricted`。
+
+#### P8 集群供给
+
+- 先出设计稿再编码。设计稿必须回答：服务归属；节点侧 bootstrap 方案（Rancher 用 system-agent + `plan.cattle.io` Plan，Kcloude 候选是复用现有 `kcloude-agent` 的注册与隧道）；云驱动的实现方式（候选：复用 Rancher 同源的驱动模型/驱动库，使内置驱动全部可达并逐个标注验收状态）；集群模型如何扩展。
+- 集群模型要补：labels/annotations、cloudCredentialSecretName、kubernetesVersion、rkeConfig（machinePools、machineGlobalConfig、machineSelectorConfig、registries、upgradeStrategy、additionalManifest）、defaultPodSecurityAdmissionConfigurationTemplateName、fleetWorkspaceName、enableNetworkPolicy、agentEnvVars、Agent 定制、paused；集群条件按 Rancher 的全集对齐（Provisioned、Updated、Waiting、Upgraded、CertsGenerated、etcd、PreBootstrapped 等）。
+- KDM：版本、驱动定义、系统组件版本；地址可配、带缓存和离线兜底。
+- 安全前置：先修全局注意事项第 2、3 条。
+- 验收边界：无真实云环境。Custom 注册在 OrbStack/容器内用模拟节点验证；云驱动、S3、KMS 标注「已实现、未真实验收」。
+
+#### P9 托管集群与集群驱动
+
+- Rancher 用 operator chart + `aks/eks/gke.cattle.io` CRD 实现 AKS/EKS/GKE，operator 源码（rancher/aks-operator 等）未克隆，P9 开始前再取。
+- Kcloude：自研控制器调云 SDK，或安装 operator chart；无真实环境，用模拟云 API 做单测，界面标注未验收。
+- 刷新周期对应 Rancher 的 `aks-refresh`、`eks-refresh`、`gke-refresh` 设置。
+
+#### P10 集群工具与默认仓库
+
+- 以 observability 的 Helm 封装为基座做统一安装器，chart 走 Catalog 仓库，release 记录入库，状态按需计算。
+- 工具与 v2.11.0 首批版本：Monitoring、Logging（P5 已有）、Istio 1.22.1、OPA Gatekeeper、NeuVector 5.4.3、Longhorn 1.6.4。Kubewarden 不在 release-v2.11，不纳入。
+- 每个工具：安装选项（对照 chart values 与 rancher-dashboard 的表单）、专属资源页面、内置角色与 Feature Flag。
+
 ## 1. 计划概述
 
 本计划承接 `docs/RANCHER_FEATURE_GAP_ANALYSIS.md`，以 Rancher `v2.11.0` 源码为业务基准，按阶段修改 Kcloude。
@@ -739,4 +816,250 @@ P2 已按已确认的单活 Agent、平台代理 kubeconfig、一次性注册 To
 3. **本机 Longhorn 约束**：是否接受测试环境用可用 CSI/hostpath 驱动验证存储/快照接口，Longhorn 真实集群另验；或者要求本机 OrbStack 必须跑通 Longhorn。
 
 确认后从 P1-A/P1-B 开始实现。
+
+
+---
+
+## 附录：Kcloude 接入点清单（P0+ 只读盘点，2026-12-26）
+
+> 路径相对 `kcloude/`。这是新阶段（P6、P8、P9、P10）接入现有代码时的定位索引。
+
+### 0. 全局模式（影响所有后续阶段）
+
+| 事实 | 证据 |
+|---|---|
+| 所有表都是同一形态：`id, name, data JSON, created_at, updated_at, identity_key(生成列)`，业务字段全部在 `data` JSON 内 | `backend/deploy/mysql/init/01_schema.sql:5-591`（共 53 张表，无一张有业务列）；`kcloude-common/crud/crud.go:282` AutoMigrate |
+| schema/seed 由脚本生成，禁止手改 | `01_schema.sql:1`；`backend/deploy/scripts/gen-seed.mjs:11-63, 200-220` → `02_seed.sql` |
+| 数据库名是 `kcloudde`（两个 d），缓存键前缀也是 `kcloudde:crud:<table>:ver` | `01_schema.sql:2`；`kcloude-cluster/cmd/server/main.go:1951` |
+| 每个模块通过 `crud.Serve(module, addr, resources, start)` 暴露统一 REST：`GET/POST /api/<module>/<resource>`、`GET/PUT/DELETE /api/<module>/<resource>/:id`、`POST /api/<module>/<resource>/:id/:action` | `kcloude-common/crud/crud.go:414-422` |
+| 所有模块自动带 `POST /internal/cleanup-cluster` | `kcloude-common/crud/crud.go:197` |
+| 多个调度器/注册表是进程内内存态（agent 隧道注册表、可观测栈任务表、备份任务表），隐含单实例假设 | `kcloude-cluster/cmd/server/agent_tunnel.go:27-32`；`kcloude-observability/cmd/server/stack.go:53-54`；`kcloude-ops/cmd/server/backup.go:40-61` |
+
+服务端口（`crud.Serve` 调用处）：cluster 9001 `kcloude-cluster/cmd/server/main.go:2095`；workload 9002 `kcloude-workload/cmd/server/main.go:320`；network 9003 `kcloude-network/cmd/server/main.go:182`；storage 9004 `kcloude-storage/cmd/server/main.go:64`；config 9005 `kcloude-config/cmd/server/main.go:427`；security/auth 9006 `kcloude-auth/cmd/server/main.go:623`；observability 9007 `kcloude-observability/cmd/server/main.go:218`；ops 9008 `kcloude-ops/cmd/server/main.go:144`；delivery 9009 `kcloude-delivery/cmd/server/main.go:94`；operation 9010 `kcloude-operation/cmd/server/main.go:106`；system 9011 `kcloude-system/cmd/server/main.go:501`；fleet 9012 `kcloude-fleet/cmd/server/main.go:38`；gateway 8080 `kcloude-gateway/cmd/server/main.go:33`。
+
+---
+
+### A. 缺失确认（EXISTS / NOT FOUND）
+
+| # | 关键词组 | 结论 | 证据 |
+|---|---|---|---|
+| A1 | cloud credential / cloudcredential | **NOT FOUND** | 全范围 0 命中 |
+| A2 | node driver / nodedriver / KDM / rke-metadata / kontainer driver | **NOT FOUND** | 全范围 0 命中。仅有间接 Rancher 引用：升级镜像 `rancher/k3s-upgrade`、`rancher/rke2-upgrade`（`kcloude-cluster/cmd/server/upgrade_actions.go:22-23`）；Rancher 系统命名空间列表（`kcloude-auth/cmd/server/downstream_reconcile.go:71-95`）；Rancher chart 资产地址（`kcloude-observability/cmd/server/stack.go:38`） |
+| A3 | machine pool / machine config / system-agent / "创建集群"注册命令 | **NOT FOUND**（provisioning 侧） | 仅 `upgrade.cattle.io/v1 Plan` 存在，用于升级已导入的 K3s/RKE2（`upgrade_actions.go:29-31,162`）。现有"注册"只是把 Agent 装进**已存在**集群（见 B3）。通用创建接口被显式封死：`kcloude-cluster/cmd/server/main.go:59-61`（"集群只能通过 Agent 注册或导入 kubeconfig 接入"）；UI 按钮文案「接入已有集群」`kcloude-web/src/pages/cluster.jsx:247` |
+| A4 | cluster template / clustertemplate | **NOT FOUND** | 全范围 0 命中 |
+| A5 | AKS / EKS / GKE / hosted / managed cluster | **NOT FOUND** | 全范围 0 命中 |
+| A6a | etcd snapshot（创建/恢复） | **NOT FOUND**（功能） | "etcd 备份"只是人工运维台账的一种记录类型：`cluster.jsx:568,603`；`cluster_ops` 表 `01_schema.sql:53-63`；另有监控 values 里 `kubeEtcd: enabled:false` `stack.go:130` |
+| A6b | rotate certificate | **NOT FOUND**（功能） | 仅台账类型"证书轮换" `cluster.jsx:568,604`。凭据"轮换"另有两处无关功能：Project 凭据轮换 `kcloude-web/src/pages/project_credentials.jsx:114-160`；Agent 注册时换发凭据 `registration.go:136` |
+| A6c | rotate encryption key / KMS / 集群 secret encryption | **NOT FOUND** | `KUBECONFIG_ENC_KEY`（`kcloude-common/k8s/crypto.go:20`）是平台存 kubeconfig 的 AES 密钥，不是集群数据加密 |
+| A7 | PodSecurityAdmission 配置模板 / PSA | **NOT FOUND** | 仅有工作负载表单的 `podSecurityContext` 字段（`kcloude-web/src/components/workload_spec.jsx:37,158,457`）与自研扫描里的 `runAsNonRoot` 判断（`kcloude-auth/cmd/server/scan.go:125-134`） |
+| A8 | ClusterScan / CIS / kube-bench | **NOT FOUND** | 全范围 0 命中 |
+| A9 | Rancher Backup / backup-restore / ResourceSet | **NOT FOUND** | 全范围 0 命中。**Velero 也 NOT FOUND**。现有"备份"= PVC 卷快照（`kcloude-ops/cmd/server/backup.go:30,224-338`，见 C6） |
+| A10 | support bundle | **NOT FOUND** | 全范围 0 命中 |
+| A11 | Istio / Gatekeeper / Kubewarden / NeuVector / Longhorn（工具安装） | **NOT FOUND** | 仅出现为系统命名空间名单里的字符串 `cattle-istio`、`cert-manager`（`downstream_reconcile.go:81,83`）和监控 values `rancherMonitoring.enabled:false`（`stack.go:126`）。现有可安装的"工具"只有 rancher-monitoring / rancher-logging（`stack.go:95-115`）和 Fleet（`kcloude-fleet/cmd/server/fleet_helm.go:183`） |
+| A12 | Fleet workspace 与集群的归属 | **EXISTS**（手动、弱关联） | `POST /api/fleet/clusters`（路由 `kcloude-fleet/cmd/server/fleet_handlers.go:688`，处理 `:496-525`）→ `registerFleetCluster`（`kcloude-fleet/cmd/server/fleet_resources.go:631-711`）：校验 workspace 命名空间带 `fleetWorkspaceLabel` 标签，读取目标集群明文 kubeconfig（`FetchClusterKubeconfig`，约 `:656`），在该 workspace 建 Secret `kcloude-fleet-target-<hash>` 并创建 Fleet `Cluster` CR（约 `:688-702`）。解除：`DELETE /api/fleet/clusters/:namespace/:name`（`fleet_handlers.go:689,527-541`） |
+
+A12 补充：
+- `cluster_clusters.data` **没有** workspace 字段；集群创建时**不会**自动归属 workspace。
+- `fleet_settings.defaultWorkspace`（`kcloude-fleet/cmd/server/fleet_management.go:90-103`）只是 Fleet 安装/默认命名空间，不是"集群 → workspace"关系。
+- 推论：仅 Agent 模式（无 `kubeconfigEnc`）的集群无法注册到 Fleet —— `FetchClusterKubeconfig` 在 404 时报"未保存 kubeconfig"（`kcloude-common/k8s/kubeconfig.go:226-228`；服务端 `kcloude-cluster/cmd/server/main.go:2027-2030`）。
+- workspace 维度 RBAC 已存在：`kcloude-auth/internal/rbac/authorize.go:75-76,348-`；`kcloude-auth/cmd/server/fleet_workspace_rbac.go`。
+
+---
+
+### B. 集成锚点
+
+### B1. `cluster_clusters` 与集群记录
+
+**表**（`01_schema.sql:16-28`）：`id`、`name VARCHAR(255)`、`cluster_id VARCHAR(64) NULL`（唯一键 `uniq_cluster_id`）、`data JSON`、`created_at`、`updated_at`、`identity_key`（生成列 `CONCAT_WS('/', name)`，唯一）。
+**clusterId 格式**：`c-` + 16 位 hex，导入后不可变（`kcloude-cluster/cmd/server/cluster_identity.go:14-25`；启动时 `ensureClusterIdentitySchema` 回填 `:27-`，`main.go:1956`）。
+
+**`data` 里的重要 JSON 字段**（按写入点）：
+
+| 分组 | 字段 | 取值 / 写入点 |
+|---|---|---|
+| 身份 | `id`(=name), `name`, `clusterId`, `owner`, `description` | `registration.go:305-313,448-450` |
+| 模式 | `importMode` = `agent` \| `kubeconfig`；`driver` = `imported` | `registration.go:308-309`；`main.go:1702-1703,1783-1788` |
+| 元数据 | `provider`, `region`, `env` | `registration.go:310-312`；`main.go:1775-1782` |
+| kubeconfig 凭据 | `kubeconfigEnc`(AES，响应隐藏), `kubeconfigContext`, `kubeconfigCluster`, `apiServer` | `main.go:1704-1707,1828-1830`；`Hidden` `main.go:56` |
+| Agent | `agentCredentialHash`(隐藏), `agentStatus`(Waiting→Registered→Connected/Disconnected), `agentVersion`, `kubernetesVersion`, `agentCapabilities`, `agentNodeCount`, `agentLastHeartbeatAt`, `agentRegisteredAt` | `registration.go:316,443-451`；`cluster_status.go:56-61,83-95,104` |
+| 状态 | `status`(Pending/Healthy/Degraded/Syncing/Disconnected), `version`, `nodes`, `readyNodes`, `pods`, `cpu`, `mem`, `disk` | `registration.go:314,317-322`；`main.go:1766-1769,1814-1823`；`cluster_status.go:66,105` |
+| 同步 | `syncStatus`(Pending/Running/Success/Failed/Disconnected), `syncError`, `lastSyncAt` | `main.go:1825-1827`；`sync.go:101-110`；`cluster_status.go:68,106` |
+| 自检 | `lastCheckAt`, `lastCheckResult` | `selfCheckClusterAction` `kcloude-cluster/cmd/server/k8s.go:18` |
+| 条件 | `conditions[] = {type,status,reason,message,lastUpdateTime,lastTransitionTime}`；已用类型 **Ready / AgentConnected / Upgraded** | `registration.go:325-328,655-`（`updateClusterConditionList`）；`main.go:1806-1813`；`cluster_status.go:70-73,108-110`；`upgrade_actions.go:301-303` |
+| 升级 | `kubernetesUpgrade = {phase(Rolling/Completed/Failed), distribution, currentVersion, targetVersion, plans[], startedAt, updatedAt, message}` | `upgrade_actions.go:295-300,338-356` |
+| 时间 | `createdAt`, `updatedAt` | `registration.go:323-324` |
+
+**labels / annotations**：集群记录上**不存在**（没有任何代码写 `cluster["labels"]`）。只有节点（`nodes_p2.go:139-193`）和通用 k8s 资源（`generic_resources.go:115-123`）有。
+**通用编辑保护**：`BeforeWrite` 删除请求体里的 `kubeconfigEnc, agentCredentialHash, clusterId, importMode, driver, agentStatus, agentLastHeartbeatAt`（`main.go:62-71`）——新字段若不应被通用 PUT 覆盖，要加到这里。
+
+**创建集群记录的函数**（仅两条路）：
+1. Agent 导入：`POST /api/cluster/import`（路由 `main.go:1973`；handler `registration_routes.go:62`）→ `createAgentImport`（`registration.go:281-357`）直接 `INSERT`，状态 `Pending`/`agentStatus=Waiting`，并签发一次性 Token（`issueRegistrationToken` `registration.go:93`，表 `cluster_registration_tokens` `01_schema.sql:29-41`）。
+2. kubeconfig 导入：`POST /api/cluster/import-kubeconfig`（`main.go:1981-2002`）→ `importKubeconfig`（`main.go:1670-1708`）→ `syncClusterNow`。
+- 唯一的 INSERT/UPDATE 封装：`upsertCluster`（`main.go:1631-1663`）；按 clusterId 行锁改写：`updateClusterRecord`（`cluster_status.go:16-51`）。
+- 通用 `POST /api/cluster/clusters` 被 `BeforeCreate` 拒绝（`main.go:59-61`）。
+
+**计算/列出状态的函数**：
+- `syncClusterNow`（`main.go:1726-1844`）：一次事务里同步各模块表 + 节点，算出 `status`（有节点且全 Ready=Healthy，否则 Degraded `:1766-1769`）、计数、`conditions`，`upsertCluster` 写回。
+- 触发：`triggerClusterSync`（`sync.go:113-145`，同一集群去重，Agent 未连接直接标 Disconnected `:118-120`）← `syncClusterByName`（`sync.go:150-157`）；定时 `startClusterSyncLoop`（`sync.go:160-181`，`CLUSTER_SYNC_INTERVAL` 默认 5m，`0` 关闭，启动后等 20s）；Agent watch 事件 2s 防抖 `scheduleClusterSync`（`sync.go:35-51`）；手动 `POST /api/cluster/clusters/:id/sync`（`sync.go:184-208`）；其他模块 `POST /internal/sync-cluster`（`main.go:2073-2088`）。
+- Agent 在线状态：`markAgentConnected/Heartbeat/Disconnected`（`cluster_status.go:53,79,101`）；超时循环 `startAgentTimeoutLoop` 5s tick、45s 无心跳判离线（`cluster_status.go:115-133`）。
+- 升级状态在同步时顺带收敛：`reconcileKubernetesUpgradeState`（`upgrade_actions.go:319-362`，调用点 `main.go:1797-1809`）。
+- 列表 = 通用 `Registry.List`（`crud.go:564`），按 JSON 字段搜索/过滤/排序（`main.go:52-55`），**没有读时计算**；前端另用 `GET /api/cluster/clusters/:id/kubeconfigs`（`main.go:1978`）取用户 kubeconfig 列表。
+- 现有集群动作（`main.go:75-85`）：`selfcheck`、`upgrade`（`k8s.go:72`）、`upgradeKubernetes`、`upgradeAgent`、`sync`、`resetRegistration`、`generateKubeconfig`（`kubeconfig_actions.go:129`）、`revokeKubeconfig`（`:186`）、`shellTicket`（`shell.go:98`）。
+
+### B2. 集群删除与清理钩子
+
+**调用顺序**（`DELETE /api/cluster/clusters/:id` → `Registry.Delete` `kcloude-common/crud/crud.go:975-1051`）：
+1. `BeforeDelete`（clusters 未设置）→ 2. `BeforeDeleteDB` = `cleanupClusterData`（`main.go:72-74`）→ 3. `DELETE FROM cluster_clusters WHERE id=?`（`crud.go:1031`）→ 4. `AfterDelete`（未设置）。即：**模块清理发生在集群行被删之前**，凭据仍可用；`BeforeDeleteDB` 返回错误则整体 500「清理关联数据失败」（`crud.go:1022-1025`）。
+
+**`cleanupClusterData`**（`main.go:1847-1934`）：
+1. 事务删除 `cluster_nodes`(`$.cluster`) 与 `cluster_ops`(`$.target`)（`:1860-1873`）。
+2. `DELETE FROM cluster_registration_tokens WHERE cluster_id=?`（`:1879`）。
+3. 调 kcloude-system `POST /internal/kubeconfig-tokens/revoke-cluster`（`:1882-1886`；对端 `kcloude-system/cmd/server/main.go:468`）。
+4. 依次调用 `cleanupServiceURLs()` 列出的每个服务：`POST <svc>/internal/cleanup-cluster`，body `{"cluster": name}`，内部头，10s 超时，`retryCleanup` 3 次（`:1890-1918`；`cleanup_p2.go:23-40`）。错误**聚合**进 `cleanupErrors`，不中断。
+5. 容错分支：`cleanupFailuresTolerated(importMode)` 仅 Agent 模式为真（`cleanup_p2.go:19-21`）→ 删目标集群里的 `kcloude-system` 命名空间与 CRB `kcloude-system-<clusterId>`（`deleteAgentSystemNamespace` `cleanup_p2.go:46-65`）→ 把失败写成一条 `cluster_ops`「集群清理警告」（`recordClusterCleanupWarning` `cleanup_p2.go:67-88`）→ 返回 nil。kubeconfig 模式则返回「清理部分业务模块失败，可重试删除集群」（`main.go:1930-1932`）。
+
+**服务表**（`cleanup_p2.go:90-103`，顺序即调用顺序）：`SVC_WORKLOAD`(9002)、`SVC_NETWORK`(9003)、`SVC_STORAGE`(9004)、`SVC_CONFIG`(9005)、`SVC_OBSERVABILITY`(9007)、`SVC_OPS`(9008)、`SVC_DELIVERY`(9009)、`SVC_OPERATION`(9010)、`SVC_SECURITY`(9006)。
+**不在列表里**：`kcloude-fleet`(9012) 与 `kcloude-system`(9011，只走第 3 步的专用接口)。
+
+**钩子接口**：`crud.Resource.ClusterCleanup func(ctx, conn *sql.DB, cluster string) (int64, error)`（`crud.go:91-94`）——覆盖通用清理、先于通用清理执行。
+**服务端实现** `Registry.cleanupCluster`（`crud.go:211-279`）：先遍历所有 `ClusterScoped && ClusterCleanup != nil` 的资源跑自定义钩子，**首个失败即 500 返回**（`:230-245`）；再对 `ClusterScoped` 且无自定义钩子的资源做通用删除 `DELETE FROM <table> WHERE JSON_UNQUOTE(JSON_EXTRACT(data,'$.<ClusterField>')) = ?`（`:246-270`；`cluster/clusters` 自身跳过 `:247`）；失效缓存；返回 `{cluster, deleted}`（`:278`）。
+
+**自定义钩子的实现者（全仓库唯一一个）**：kcloude-auth `cleanupAuthCluster`（`kcloude-auth/cmd/server/cluster_cleanup.go:17-75`，挂在 `projects` 资源上 `project_resources.go:117`）：
+- 每个 Project → `deleteProjectMaterialization`（下游尽力而为 `:28-37`）；每条 CRTB → `deleteClusterRoleTemplateBinding`（尽力而为 `:39-49`）。
+- 强制 DB 删除（`:51-67`）：`security_cluster_role_template_bindings`(`clusterName`)、`security_project_role_template_bindings`(`clusterName`)、`security_project_namespaces`(`cluster`)、`security_project_quotas`(`cluster`)、`security_projects`(`cluster`)、`security_checks`(`target`)。
+- 从租户的 clusters 列表里摘除该集群（`removeDeletedClusterFromTenants` `:89-117`）。
+
+**各模块被通用清理的 ClusterScoped 资源**：workload：deployments/pods/statefulsets/daemonsets/jobs/cronjobs/helm-apps/helm-operations；network：services/ingresses/policies；storage：volumes/classes/snapshots；config：configmaps/secrets/hpas；observability：alert-rules/alert-events/logs；ops：backups/inspections；delivery：gitops-apps/releases；operation：cost-rows；security：见上。
+
+**新服务接入清单**：(a) 加入 `cleanupServiceURLs()`；(b) 资源标 `ClusterScoped: true` 或实现 `ClusterCleanup`；(c) 若依赖同步后缓存失效，把表加进 `invalidateResourceCache` 列表（`main.go:1939-1949`）；(d) 见 B8 的网关/RBAC 项。
+
+### B3. 集群级 Kubernetes 访问路径
+
+**公共库** `kcloude-common/k8s/kubeconfig.go`：
+- `ClientsForCluster(ctx, clusterName) (*Clients, error)`（`:253-263`）→ `internalProxyConfig`（`:183-200`）：`rest.Config.Host = ${SVC_CLUSTER:-http://127.0.0.1:9001}/internal/k8s-proxy/<clusterName>`，**不带任何下游凭据**；`WrapTransport` 给每个请求加内部头（`middleware.ApplyInternalHeaders`，`:190-198`）；QPS 50/Burst 100/Timeout 15s（`:186-188`）。
+- 模拟用户：`(*Clients).AsUser(username, groups)`（`:279-312`）复制 RestConfig 并设 `Impersonate` → client-go 发 `Impersonate-User/Group`；`ClientsForClusterAs`（`:269-275`）。
+- **业务模块应使用** `ClientsForClusterFromContext`（`:318-325`）：有调用者身份且非管理员 → 用调用者身份模拟；否则（后台任务/管理员）用平台身份。groups = `system:authenticated` + 身份 groups。
+- 本机 KUBECONFIG 回退仅当 `KUBECONFIG_ALLOW_LOCAL=1`（`:351-354`）。
+- 其他入口：`FetchClusterKubeconfig`（`:209-248`，`GET /internal/kubeconfig?name=`，无 kubeconfig 时 404）；`TriggerClusterSync`（`:329-349`，`POST /internal/sync-cluster`，尽力而为）。
+
+**平台侧代理** `internalK8sProxy`（`kcloude-cluster/cmd/server/k8s_proxy.go:80-174`；路由 `h.Any("/internal/k8s-proxy/:clusterRef/*target")` `main.go:1977`）：
+- `clusterRef` = 集群名或 `c-xxxx` clusterId（`resolveClusterRef` `:45-68`）。
+- 选路（`:108-115`）：`importMode=="agent"`（或无 importMode 且无 `kubeconfigEnc`）→ 走隧道；注册表里没有会话 → 503「集群 Agent 未连接」；transport = `tunnel.NewTransport(registry.Resolver(clusterID))`，目标 `http://agent.internal`（`:114-115`）。
+- kubeconfig 模式：解密 → `NewClients` → 读请求头 `Impersonate-User`/`Impersonate-Group` 重新 `AsUser`（`:132-139`）→ 反代到 API Server；支持 exec/websocket 升级（`:30-43,140-141`）；转发前删 `X-Internal-Token`、`X-Gateway-Auth`、`Authorization`（`:165-167`）。
+- **两种模式都保留模拟头**：Agent 端反代时注入自己的 SA token 并保留 `Impersonate-*`（`kcloude-agent/cmd/agent/proxy.go:34-50`）；Agent 的 SA 被授予 `cluster-admin` ClusterRoleBinding（manifest `registration.go:547-565`）。
+
+**隧道**：`kcloude-common/tunnel/tunnel.go` —— WebSocket + yamux 多路复用（`:17-20`），`Accept`（`:75`），`NewTransport(resolver)` 每个请求新开一个 yamux 流（`:216-243`）。注册表 `agentRegistry` 是 cluster 服务进程内 map（`agent_tunnel.go:27-108`，`Replace/Get/Touch/Expire/Resolver`）。控制流：`/__kcloude/heartbeat`、`/__kcloude/event`（`agent_routes.go:108-151`）；事件触发集群同步（`:140-144`）并发布到事件中心（`:145`）。
+
+**Agent 注册流程**（≤10 行）：
+1. 前端 `POST /api/cluster/import` {name, env, provider, region, description, ttl}（`cluster.jsx:90-97`；`main.go:1973`）。
+2. `createAgentImport` 写入 `Pending` 集群行并签发一次性 Token `crt_…`（哈希存 `cluster_registration_tokens`，TTL 取 `KCLOUDE_REGISTRATION_TOKEN_TTL`）（`registration.go:281-357,93,259-261`）。
+3. 返回 Token 与 manifest 地址 `{PUBLIC_URL}/v1/import/<clusterId>/<token>.yaml`（`registration_routes.go:33-49`）；manifest = Namespace `kcloude-system` + SA + CRB(cluster-admin) + Secret + Deployment（镜像 `KCLOUDE_AGENT_IMAGE` 默认 `kcloude-agent:dev`，地址 `KCLOUDE_AGENT_SERVER_URL`/`PUBLIC_URL` → ws(s)://，生产强制 wss）（`registration.go:494-635`）。
+4. 用户 `kubectl apply -f <url>`（`cluster_detail.jsx:83`）；该 URL 由网关 `publicProxy` 免登录转发到 cluster（`kcloude-gateway/cmd/server/main.go:83`；`main.go:1976`）。
+5. Agent 启动后 `POST /v1/agent/register` {clusterId, token, agentVersion, kubernetesVersion, capabilities}（网关 `main.go:84`；`agent_routes.go:24-61`）。
+6. `registerAgent` 消费一次性 Token（防重放），换发长期凭据 `ka_…`，只存哈希到 `agentCredentialHash`（`registration.go:426-466`）。
+7. Agent `GET /v1/agent/connect`（`Authorization: Bearer ka_…`）→ `agentConnectHandler` 升级为 WebSocket+yamux、替换旧会话、标记 AgentConnected、触发首次同步、补建 cluster-owner CRTB（`agent_routes.go:63-106`；`ensureInitialClusterOwner` `:174-202`）。
+8. 之后平台对该集群的所有 K8s 访问都经隧道；心跳 45s 无上报即标 Disconnected。
+
+### B4. 现有 K3s/RKE2 升级代码
+
+文件：`kcloude-cluster/cmd/server/upgrade_actions.go`（414 行）。
+- 入口动作 `upgradeKubernetesAction`（`:197-308`），路由 `POST /api/cluster/clusters/:id/upgradeKubernetes`（`main.go:78`）。请求体：`targetVersion`、`serverConcurrency`、`workerConcurrency`（1–100，默认 1）、`drainServerNodes`、`drainWorkerNodes`（`:203,212-221`）。**目标版本由用户手填，不存在版本列表接口。**
+- 发行版识别 `detectKubernetesDistribution`：按 kubelet 版本串含 `+k3s`/`+rke2`/`+orbstack`（`:33-47`）；仅 k3s/rke2 放行，其余明确报错（`:57-65`）。
+- 版本校验 `validateKubernetesUpgrade`：只要求目标 > 当前（允许跨 minor，无 KDM/偏差规则）（`:57-81`）；`normalizeKubernetesUpgradeTarget` 继承当前版本后缀（`+k3s1`/`+rke2N`）（`:83-97`）。
+- 前置条件：集群里必须已有 `upgrade.cattle.io/v1 Plan` CRD（system-upgrade-controller 由用户自装），否则报错（`:226-231`）；缺 `cattle-system` 命名空间则创建（`:232-238`）。
+- **master/worker 判定**：仅靠节点标签 `node-role.kubernetes.io/master` `In` / `DoesNotExist`（`upgradeNodeSelector` `:110-126`）。动作会给**所有节点**打 `upgrade.cattle.io/kubernetes-upgrade=true`，并把 `control-plane` 标签复制为 `master`（`:243-264`）。没有节点池/分组概念，并发度只有 server/worker 两档。
+- Plan 生成 `buildKubernetesUpgradePlans`（`:131-172`）：两个 Plan `<distro>-master-plan`、`<distro>-worker-plan`（后者 `prepare` init 容器等待 master plan，`:156-159`）；镜像 `rancher/k3s-upgrade`/`rancher/rke2-upgrade`，tag 为版本把 `+` 换 `-`（`:22-23,99-108`）；spec：`concurrency`、`serviceAccountName: system-upgrade-controller`、`cordon: true`、`version`、`drain{force}` 可选、`tolerations: [{operator: Exists}]`（`:139-153`）；标签 `rancher-managed: "true"`、`kcloude.io/managed: "true"`（`:166`），注解 `kcloude.io/upgrade-started-at`（`:276`）；存在则 Update，否则 Create（`:279-291`）。
+- 状态跟踪：动作写入 `cluster.data.kubernetesUpgrade.phase=Rolling` 与条件 `Upgraded=False/Reason=Rolling`（`:295-303`）。之后**只在集群同步时**收敛：`reconcileKubernetesUpgradeState`（`:319-362`）——所有节点 kubelet 版本 == 目标 → `Completed`（`:329-342`）；任一 Plan 的 `status.conditions` 有 `type=Failed && status=True` → `Failed`（`:343-359`）；否则不变。调用点 `main.go:1797-1809` 同时写条件 `Upgraded` True/False（reason `Upgraded`/`UpgradeFailed`）。没有专用控制器、没有逐节点进度、完成后不清理 Plan。
+- Agent 自升级：`upgradeAgentAction`（`:364-414`）改 `kcloude-system/kcloude-agent` Deployment 镜像。另有旧动作 `upgrade`（`k8s.go:72`，未细读）。
+
+### B5. Helm 安装助手（P5 候选基座）
+
+文件：`kcloude-observability/cmd/server/helm.go`（323 行）、`stack.go`（843 行）。SDK：`helm.sh/helm/v3/pkg/action` 进程内调用（`helm.go:12-14`）。
+
+| 关注点 | 签名 / 实现 | 位置 |
+|---|---|---|
+| 构造配置 | `newStackHelmConfiguration(ctx, cluster, namespace string) (*action.Configuration, error)`：`ClientsForClusterFromContext` → `stackRESTClientGetter`（实现 `RESTClientGetter`，Timeout 置 0，内存缓存 discovery，延迟 RESTMapper）→ `cfg.Init(getter, namespace, "secrets", logger)` | `helm.go:101-114`；getter `:32-99` |
+| 取 chart | `downloadObservabilityChart(ctx, spec chartSpec) (*chart.Chart, error)`：先 `netguard.ValidateURL`（SSRF 校验），`netguard.SafeHTTPClient(60s)` 直接 GET `.tgz`，上限 32 MiB，`loader.LoadArchive` | `helm.go:116-141` |
+| chart 地址 | `{OBSERVABILITY_CHART_BASE_URL \| https://charts.rancher.io/assets}/{name}/{name}-{version}.tgz`；`chartSpec{Name, Version, URL, Namespace}` | `stack.go:38,57-61,87-104` |
+| 版本 | 硬编码：rancher-monitoring `106.0.0+up66.7.1-rancher.2`、rancher-logging `106.0.0+up4.10.0-rancher.1`；CRD chart 在前 | `stack.go:35-36,95-118` |
+| 安装/升级 | `ensureObservabilityChart(ctx, cluster, spec, loaded, values) error`：`action.NewHistory` 判断是否存在 → `action.NewInstall`（Wait、CreateNamespace、Timeout 10m）或 `action.NewUpgrade`（Wait、ResetValues、MaxHistory 5） | `helm.go:143-176` |
+| 组件封装 | `installObservabilityComponent(ctx, cluster, component, version) error`（version 必须等于锁定值）；`uninstallObservabilityComponent(ctx, cluster, component) error`（逆序卸载、`action.NewUninstall` Wait+IgnoreNotFound、去 CRD finalizer、命名空间空则删） | `helm.go:182-210,212-259` |
+| 用户身份 | handler 用 `middleware.WithIdentityGroups` 从网关头还原身份放进 ctx（`stack.go:343-350`），后台任务携带 identity（`:408-413`）→ `ClientsForClusterFromContext` → 模拟；安装/卸载仅管理员（`:258`） | 见左 |
+| 路由 | `GET /api/observability/stacks?cluster=`；`POST /api/observability/stacks/install`、`/uninstall` | `stack.go:222-225` |
+| 状态计算 | `queryComponentStatus(ctx, clients, component)`：discovery 判断必需 CRD → `installed/crds`；Deployment/StatefulSet/DaemonSet 就绪 → `ready`；`helmReleaseVersion` 读 release Secret → `version/status`；**不落库，按请求计算** | `stack.go:466-558,560-615,617-677` |
+| 任务表 | 进程内 `stackJobs`（key `cluster|component`），同 key 只允许一个 Pending；重启即丢 | `stack.go:53-54,352-406` |
+
+**做成通用"集群工具"安装器的缺口**：不走仓库抽象（未使用 `workload_catalog_repos`），只支持固定 URL 的 `.tgz`；无 values schema 发现；无每个 release 的 DB 记录；无版本枚举；新 chart 域名需过 `netguard` 校验。
+**已存在的重复实现**（可一并收敛）：`kcloude-fleet/cmd/server/fleet_helm.go:101-250`（`newFleetHelmConfiguration/downloadFleetChart/ensureFleetChart/installFleetCharts/uninstallFleetCharts`，近似拷贝）；`kcloude-workload/cmd/server/helm.go`（应用级：`performHelmInstall :140`、`performHelmUpgrade :185`、`performHelmRollback :250`、`helmUninstallRelease :299`）。
+
+### B6. Catalog 仓库
+
+- **表** `workload_catalog_repos`（`01_schema.sql:130-140`）：通用列，按 `name` 唯一。**全局作用域**（非集群级）。
+- **资源定义** `catalogRepoResource()`（`kcloude-workload/cmd/server/catalog_repos.go:17-45`）：`Hidden: passwordEnc, sshPrivateKeyEnc`；Search `name,url,type,status,description`；Filter `type,status`；Sort `name,status,chartCount,lastSyncAt`；动作 `refresh`、`info`（`:40-43`）。
+- **路由**（经 crud）：`/api/workload/catalog-repos[...]`；图标 `GET /api/workload/catalog-repos/:id/icon`（`kcloude-workload/cmd/server/main.go:290`）。
+- **`data` 字段**：`name`、`type`（`helm`|`oci`|`git`，`http`→`helm`）、`url`、`gitRepo`、`gitBranch`（请求别名 `branch`）、`description`、`caBundle`、`username`、`passwordEnc`、`sshPrivateKeyEnc`、`sshKnownHosts`、`insecurePlainHttp`、`insecureSkipTLSVerify`、`disableSameOriginCheck`、`createdAt`、`updatedAt`、`lastSyncAt`、`status`（Active|Error）、`error`、`charts[]`、`chartCount`、`versionCount`（`normalizeCatalogRepo :64-170`；`catalogConfigFromRepo :177-214`；`refreshCatalogRepo :227-263`）。
+- **刷新函数**：`refreshCatalogRepo(ctx, body map[string]any) error`（`:227-263`）按类型分派到 `fetchHelmCatalogChartsWithConfig` / `fetchOCICatalogCharts` / `fetchGitCatalogCharts`（`catalog_sources.go`）。触发点只有：创建/更新时同步执行（`prepareCatalogRepo :216-225`）与手动动作 `POST /api/workload/catalog-repos/:id/refresh`（`catalogRepoRefreshAction :265-273`）。**没有后台定时刷新循环**（`start()` 只注册路由，`main.go:286-316`）。
+- **启动期 seed：不存在**（针对 catalog 仓库）。现有 seed 只在部署期：`gen-seed.mjs` 的 `SEED_ROWS`（`:124-140`，仅 1 条 `security_roles` + 10 条 `system_settings`）→ `02_seed.sql`（11 条 INSERT）。
+- **可复用的 Go 启动 seed 模式**：`ensureBootstrapAdmin`（`kcloude-auth/cmd/server/main.go:42`）、`ensureDefaultAuthConfigs`（`kcloude-auth/cmd/server/auth_providers.go:550`）、`ensureDefaultSettings`（`kcloude-system/cmd/server/main.go:115`）。注入点建议：`kcloude-workload` 的 `start()`（`main.go:286`），插入后对每条尽力而为调用 `refreshCatalogRepo`（刷新依赖网络，失败应降级为 `status=Error` 而不是阻断启动）。
+
+### B7. 前端结构
+
+**`kcloude-web/src/pages/cluster.jsx`（654 行）**，导出三个页面组件：
+- `Clusters`（`:48-365`）：`DataTablePage` 标题「集群管理」，`module="cluster" resource="clusters"`（`:238-248`）。列：集群(名+clusterId)、导入方式、状态、Agent(agentStatus/版本/心跳)、条件、Kubernetes、环境、节点、CPU、内存、最近同步（`:150-210`）；筛选 状态/环境（`:246`）。头部按钮「接入已有集群」→ Modal（`:247-349`）内 `Tabs`：`agent`（name/env/ttl/provider/region/description → `POST /cluster/import` → `AgentManifestModal`）、`kubeconfig`（「解析可用上下文」→ `POST /cluster/kubeconfig-contexts`；→ `POST /cluster/import-kubeconfig`，同名不同 server 弹覆盖确认）。行操作：集群详情 / 集群自检(selfcheck) / 立即同步(sync) / 节点管理(跳 `/nodes`) / 查看 YAML / 删除（`:216-233`）。抽屉/弹窗：`AgentManifestModal`（`:350-356`）、`ClusterDetailDrawer`（`:357-362`）。
+- `Nodes`（`:367-542`）：行操作 cordon/uncordon/drain/编辑标签污点/查看 YAML（`:472`）。
+- `ClusterOps`（`:544-654`）：人工运维台账；`OPS_TYPES`（`:568`）；统计卡（`:546-605`）；「登记运维记录」Modal（`:638`）。
+
+**`kcloude-web/src/pages/cluster_detail.jsx`（580 行）**：`AgentManifestModal`（`:42`）、`KubeconfigResultModal`（`:92`）、`KubectlShellModal`（`:123`）、`ClusterDetailDrawer`（`:163-580`）。
+Drawer 面板（`:439-533`）：
+1. 「集群概况」Descriptions（clusterId、importMode、driver、agent 状态/版本/心跳、K8s 版本、节点、最近同步、来源/环境/地域）。
+2. 「集群条件」条件表。
+3. 「Agent 与集群升级」：按钮 重置注册(`resetRegistration`) / 升级 Agent(`upgradeAgent`，Modal `:547`) / kubectl Shell(`shellTicket` → `/v1/cluster-shell`) / Kubernetes 升级(`upgradeKubernetes`，Modal `:556`)；展示 `kubernetesUpgrade` 阶段/发行版/版本。
+4. 「集群成员（CRTB）」：`/security/cluster-role-template-bindings` 增删。
+5. 「用户 kubeconfig」：`generateKubeconfig`(30d) + `GET /cluster/clusters/:id/kubeconfigs` + `revokeKubeconfig`。
+- 详情只有抽屉，**没有**独立路由的集群详情页（`App.jsx` 无 `/clusters/:id`）。
+
+**`kcloude-web/src/menu.jsx` 顶层分组（完整）**（`menuGroups` `:21-143`）：
+- `g-overview`（label 空）：/overview 概览
+- `g-cluster` 集群：/clusters 集群管理；/k8s-resources Kubernetes 资源；/nodes 节点管理；/cluster-ops 集群运维
+- `g-workload` 工作负载：/workloads/deployments 无状态负载；/workloads/pods Pod；/workloads/stateful 有状态与守护；/workloads/replicasets ReplicaSet；/workloads/jobs 任务；/workloads/helm Helm 应用；/workloads/catalog Chart 仓库
+- `g-network` 网络：/network/services Service；/network/ingress Ingress；/network/policies 网络策略
+- `g-storage` 存储：/storage/volumes 存储卷（PVC）；/storage/persistent-volumes 持久卷（PV）；/storage/classes StorageClass；/storage/snapshot-classes 快照类；/storage/snapshots 卷快照
+- `g-config` 配置：/config/configs 配置与密钥；/config/autoscaling 弹性伸缩；/config/policies 策略与配额；/config/project-resources Project 凭据
+- `g-security` 权限与安全：/security/users 用户与角色；/security/role-templates 角色模板；/security/global-roles 全局角色；/security/global-bindings 全局绑定；/security/cluster-bindings 集群成员；/security/project-bindings 项目成员；/security/auth-providers 认证源；/security/tenants 多租户；/security/projects 项目；/security/project-namespaces 项目命名空间；/security/project-quotas 项目配额；/security/audit 审计日志；/security/checks 安全检查
+- `g-observability` 可观测性：/observability/monitoring 监控中心；/observability/alerts 告警规则；/observability/alertmanager Alertmanager；/observability/events 告警事件；/observability/monitoring-resources 监控资源；/observability/logging 日志采集；/observability/logs 日志中心；/observability/k8s-events 事件中心
+- `g-ops` 运维与容灾：/ops/backup 备份恢复；/ops/inspection 巡检任务
+- `g-delivery` 应用交付：/delivery/fleet Fleet 多集群 GitOps；/delivery/gitops Kcloude GitOps（自有）；/delivery/releases Kcloude 发布（自有）
+- `g-operation` 运营：/billing 成本与账单；/tickets 工单支持
+- `g-system` 系统：/settings 系统设置
+
+菜单对非管理员隐藏 `/settings`、`/security/users`、`/security/tenants`、`/security/checks`（`kcloude-web/src/layout/AppLayout.jsx:186-192`）。路由表 `App.jsx:54-118` 与上述 key 一一对应。
+
+### B8. 网关路由与 RBAC 作用域
+
+**按前缀路由**（`kcloude-gateway/cmd/server/proxy.go:195-317`，`main.go:29-101`）：
+- 服务表 `Gateway.Services map[string]string`（`main.go:49-64`），key = `/api/` 后第一段：`k8s`、`cluster`→SVC_CLUSTER；`workload`、`network`、`storage`、`config`、`security`/`auth`→SVC_SECURITY、`observability`、`ops`、`delivery`、`fleet`、`operation`、`system`。未命中 → 404「未知模块」（`proxy.go:206-210`）。
+- 原样转发 `target + path + query`（`:213-216`）；附加 `X-Internal-Token`、网关签名（`:232-233`）与签名身份头（用户名/角色/可访问 clusters/namespaces/groups，`:234-263`）。
+- 超时（`proxyRequestTimeout` `:319-333`）：GET/HEAD 15s；`/api/cluster/import-kubeconfig` 10m；`DELETE /api/cluster/clusters/*` 10m；节点 drain 65m；其余 60s。
+- 审计：非 GET 成功与所有 ≥400 都写审计（`:281-286`）。兜底路由 `NoRoute → Auth → authorize → proxy`（`main.go:97`）。
+- 免登录入口用 `gw.publicProxy(gw.Services["cluster"])`：`/v1/import/*file`、`/v1/agent/register`、`/v1/agent/connect`、`/v1/cluster-shell`、`/v1/k8s-events`、`/v1/pod-terminal`（`main.go:83-88`）；kubectl kubeconfig 代理 `/k8s/clusters/:clusterId/*path`（`:89`）。
+
+**新增一个服务需要改**：
+1. `Services` 表加一项 `config.Get("SVC_XXX", "http://127.0.0.1:90xx")`（`main.go:49-64`）。
+2. 新服务用 `crud.Serve("<module>", ...)`，路径自然是 `/api/<module>/<resource>`。
+3. 若有 WebSocket/Agent 类免登录端点，显式加 `h.GET/POST("/v1/...", gw.publicProxy(gw.Services["<module>"]))`。
+4. RBAC：`resourceScope` 加分支（`kcloude-auth/internal/rbac/permission.go:267-322`，**未知模块默认 ScopeGlobal**）；`resourceAlias` 加资源别名（`:22-46`）；网关 `isClusterScopedPath`（`kcloude-gateway/cmd/server/authorize.go:203-223`）与前端 `isClusterScoped`/`CLUSTER_SCOPED_MODULES`（`kcloude-web/src/api/client.js:155-163`，注释要求两端保持一致）；`developerWritePrefixes`（`authorize.go:44-52`）；内置角色规则 `kcloude-auth/internal/rbac/builtin.go`。
+5. 集群删除清理：`cleanupServiceURLs()`（见 B2）。
+6. 需要时加长 `proxyRequestTimeout`。
+7. 前端 `menu.jsx` + `App.jsx`。
+
+**RBAC 如何判定 作用域（≤12 行）**：
+1. 网关 `authorize`（`kcloude-gateway/cmd/server/authorize.go:245-310`）：许可证 → 旧版集群白名单（`restrictedClusters` + `isClusterScopedPath`，`:264-283`）→ MFA 门禁 → `authorizeRBAC` 从 query/body 收集 `cluster/namespace/projectId/workspace`（`:323-353`）调安全服务 `POST /internal/rbac/authorize`（`kcloude-auth/cmd/server/project_resources.go:2091`）。
+2. 安全服务 `rbac.Authorize`（`kcloude-auth/internal/rbac/authorize.go:13`）先用 `PermissionForRequest`（`permission.go:59-156`）把 method+path 映射为 `{resource(经 resourceAlias), verb, scope}`。
+3. 作用域是**按模块/资源静态决定**的（`resourceScope` `permission.go:267-322`）：`cluster.*`→cluster（`import-kubeconfig`→global）；`security.project-*`→project，`projects/checks`→cluster，其余→global；`workload/network/storage/config`→project（`catalog-repos`→global，`classes`→cluster）；`observability`→cluster（`logs`→project）；`ops`→cluster（`backups`→project）；`delivery`→project；`operation.cost-rows`→project 否则 global；`k8s`→project；`fleet`→fleet-workspace（`fleet-settings`→global）；`system`→global；未知→global。
+4. 载入三类绑定：全局 GRB、集群 CRTB、项目 PRTB（`authorize.go:49-57`）；fleet-workspace 作用域转 `authorizeFleetWorkspace`（`:75-76,348`）。
+5. global：任一全局角色授予该 resource+verb 即放行（`:139-153`）。
+6. cluster/project 且有具体集群：CRTB 给集群级（`:167`起），PRTB 只给所属 Project 的命名空间（`:184`起）；project 作用域部分资源要求 `projectId`（`:281-284`）；Project 角色不能授予集群级资源（`:291-293`）。
+7. 决策 `{Allowed, Admin, AllClusters, Clusters[], AllNamespaces, Namespaces[], Groups[]}` 回到网关（`authorize.go(gateway):312-321`）→ 签名进 `X-Auth-*` 头 → 各模块在 SQL 层按集群/命名空间过滤行（`proxy.go:309` 注释）。
+
+---
 
