@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, message, Tabs, Modal, Badge, InputNumber, Input, Form, Select } from 'antd'
 import { RocketOutlined, CloudUploadOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import {
@@ -17,11 +17,25 @@ import {
   isSystemNamespace,
 } from '../components/ui.jsx'
 import { createResource, fetchAll, listResource, request, resourceFetcher, runResourceAction, updateResource } from '../api/client'
+import {
+  WorkloadAdvancedFields,
+  WorkloadConfigModal,
+  WorkloadControllerFields,
+  workloadAdvancedDefaults,
+  workloadAdvancedPayload,
+  workloadControllerPayload,
+} from '../components/workload_spec.jsx'
 import { useAppStore } from '../store/useAppStore'
 
 const fetchDeployments = resourceFetcher('workload', 'deployments')
 const fetchPods = resourceFetcher('workload', 'pods')
-const fetchHelmApps = resourceFetcher('workload', 'helm-apps')
+
+/** 从“就绪/期望”副本文本中取出期望副本数，作为扩缩容弹窗的初始值。 */
+const desiredOf = (replicas) => {
+  const parts = String(replicas ?? '').split('/')
+  const n = Number((parts[1] ?? parts[0] ?? '').trim())
+  return Number.isFinite(n) && n >= 0 ? n : 1
+}
 const nowStr = () => new Date().toLocaleString('sv-SE')
 
 async function showLogs(module, resource, row, action, title) {
@@ -71,6 +85,7 @@ export function Deployments() {
   const openCreate = async () => {
     const cluster = useAppStore.getState().clusterId || ''
     createForm.setFieldsValue({
+      ...workloadAdvancedDefaults('app'),
       name: '',
       namespace: 'default',
       cluster,
@@ -100,6 +115,16 @@ export function Deployments() {
     } catch {
       return
     }
+    let advanced
+    try {
+      advanced = {
+        ...workloadAdvancedPayload(v),
+        ...workloadControllerPayload(v, 'deployments'),
+      }
+    } catch (err) {
+      message.error(err.message || '高级容器配置格式无效')
+      return
+    }
     setCreating(true)
     try {
       const created = await createResource('workload', 'deployments', {
@@ -108,6 +133,7 @@ export function Deployments() {
         cluster: v.cluster.trim(),
         image: v.image.trim(),
         replicas: Number(v.replicas) || 0,
+        ...advanced,
       })
       message.success(`Deployment 已部署到集群，当前状态：${created?.status || 'Updating'}`)
       setCreateOpen(false)
@@ -138,9 +164,13 @@ export function Deployments() {
     }
     setYamlSubmitting(true)
     try {
-      const res = await request('/workload/yaml', { method: 'POST', body: { yaml: yamlText, cluster: yamlCluster || useAppStore.getState().clusterId || '' } })
-      message.success('YAML 已导入并创建 Deployment')
-      if (res?.applied) message.success(`已应用 ${res.applied} 个资源`)
+      // 集群级接口必须显式带 cluster 参数，否则集群受限账号会被网关拒绝。
+      const cluster = yamlCluster || useAppStore.getState().clusterId || ''
+      const res = await request('/workload/yaml', { method: 'POST', body: { yaml: yamlText, cluster }, params: cluster ? { cluster } : undefined })
+      if (res?.applied) {
+        message.success(`已应用 ${res.applied} 个资源：${(res.resources || []).slice(0, 3).join('、')}${res.applied > 3 ? ' 等' : ''}`)
+      }
+      window.dispatchEvent(new Event('kcloudde:data-changed'))
       setYamlOpen(false)
       setYamlText('')
     } catch (err) {
@@ -156,6 +186,7 @@ export function Deployments() {
   const [imageTarget, setImageTarget] = useState('deployments')
   const [imageVal, setImageVal] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [configRow, setConfigRow] = useState(null)
 
   const submitScale = async () => {
     setSubmitting(true)
@@ -189,9 +220,8 @@ export function Deployments() {
       if (imageTarget === 'deployments') {
         await runResourceAction('workload', 'deployments', imageRow, 'image', { image: imageVal.trim() })
       } else {
-        const body = { ...imageRow, image: imageVal.trim() }
-        delete body._id
-        await updateResource('workload', imageTarget, imageRow, body)
+        // 只提交镜像字段：整行回传会把“就绪/期望”副本数等展示值一并写回，后端可能把它当成扩缩容指令。
+        await updateResource('workload', imageTarget, imageRow, { image: imageVal.trim() })
       }
       message.success('镜像已更新')
       ok = true
@@ -259,7 +289,7 @@ export function Deployments() {
               size="small"
               onClick={() => {
                 setScaleRow(r)
-                setScaleVal(Number(String(r.replicas).split('/')[0]) || 1)
+                setScaleVal(desiredOf(r.replicas))
                 const m = r.metrics && typeof r.metrics === 'object' ? r.metrics : {}
                 setScaleMetrics({
                   cpu: Number(m.cpu) || 0,
@@ -271,10 +301,14 @@ export function Deployments() {
               扩缩容
             </Button>
             <RowActions
-              items={['查看 YAML', '编辑镜像', '查看日志', '重启', '回滚版本', '删除']}
+              items={['查看 YAML', '编辑配置', '编辑镜像', '查看日志', '重启', '回滚版本', '删除']}
               resource={{ module: 'workload', resource: 'deployments', row: r }}
               actionMap={{ 重启: 'restart', 回滚版本: 'rollback' }}
               onAction={(label) => {
+                if (label === '编辑配置') {
+                  setConfigRow(r)
+                  return true
+                }
                 if (label === '编辑镜像') {
                   setImageRow(r)
                   setImageTarget('deployments')
@@ -368,9 +402,10 @@ export function Deployments() {
         confirmLoading={creating}
         okText="部署"
         cancelText="取消"
+        width={780}
         forceRender
       >
-        <Form form={createForm} layout="vertical" style={{ marginTop: 12 }}>
+        <Form form={createForm} layout="vertical" style={{ marginTop: 12, maxHeight: 620, overflow: 'auto', paddingRight: 6 }}>
           <Form.Item label="名称" name="name" rules={[{ required: true, message: '请输入名称' }]}><Input placeholder="例如 web" /></Form.Item>
           <Form.Item label="命名空间" name="namespace" rules={[{ required: true, message: '请选择命名空间' }]}>
             <Select showSearch options={namespaces.map((n) => ({ label: n, value: n }))} placeholder="选择集群中已存在的命名空间" />
@@ -378,6 +413,8 @@ export function Deployments() {
           <Form.Item label="集群" name="cluster" rules={[{ required: true, message: '请输入集群' }]}><Input /></Form.Item>
           <Form.Item label="镜像" name="image" rules={[{ required: true, message: '请输入镜像' }]}><Input placeholder="nginx:1.25" /></Form.Item>
           <Form.Item label="副本数" name="replicas" rules={[{ required: true, message: '请输入副本数' }]}><InputNumber min={0} max={100} style={{ width: '100%' }} /></Form.Item>
+          <WorkloadAdvancedFields containerName="app" />
+          <WorkloadControllerFields kind="deployments" />
         </Form>
       </Modal>
       <Modal
@@ -395,11 +432,13 @@ export function Deployments() {
         </Form>
         <Input.TextArea rows={12} className="mono" value={yamlText} placeholder={deployYamlHint} onChange={(e) => setYamlText(e.target.value)} style={{ marginTop: 12 }} />
       </Modal>
+      <WorkloadConfigModal row={configRow} resource="deployments" onClose={() => setConfigRow(null)} />
     </>
   )
 }
 
 export function Pods() {
+  const [terminalPod, setTerminalPod] = useState(null)
   const [showSystem, setShowSystem] = useShowSystem()
   const fetchPodsFiltered = useCallback(async (params) => {
     if (showSystem) return fetchPods(params)
@@ -445,8 +484,9 @@ export function Pods() {
         }
         return (
           <div style={{ display: 'flex' }}>
-            <Button type="link" size="small" onClick={() => showLogs('workload', 'pods', r, 'terminal', '容器终端')}>终端</Button>
-            <Button type="link" size="small" onClick={() => showLogs('workload', 'pods', r, 'logs', '实时日志')}>日志</Button>
+            <Button type="link" size="small" onClick={() => setTerminalPod(r)}>交互终端</Button>
+            <Button type="link" size="small" onClick={() => showLogs('workload', 'pods', r, 'terminal', '容器信息（执行只读命令 id; hostname）')}>容器信息</Button>
+            <Button type="link" size="small" onClick={() => showLogs('workload', 'pods', r, 'logs', 'Pod 日志（最近 200 行）')}>日志</Button>
             <RowActions
               items={['查看 YAML', '查看事件', '重启 Pod', '删除']}
               resource={{ module: 'workload', resource: 'pods', row: r }}
@@ -465,17 +505,20 @@ export function Pods() {
     },
   ]
   return (
-    <DataTablePage
-      title="Pod 管理"
-      desc="查看全部 Pod 的运行状态、重启次数与资源使用，支持终端、日志、事件排查。"
-      fetchData={fetchPodsFiltered}
-      module="workload"
-      resource="pods"
-      columns={columns}
-      searchPlaceholder="搜索 Pod / 节点 / IP"
-      filters={[{ key: 'status', label: '状态' }, { key: 'namespace', label: '命名空间' }, { key: 'node', label: '节点' }]}
-      extra={<SystemFilterSwitch checked={showSystem} onChange={setShowSystem} />}
-    />
+    <>
+      <DataTablePage
+        title="Pod 管理"
+        desc="查看全部 Pod 的运行状态、重启次数与资源使用，支持终端、日志、事件排查。"
+        fetchData={fetchPodsFiltered}
+        module="workload"
+        resource="pods"
+        columns={columns}
+        searchPlaceholder="搜索 Pod / 节点 / IP"
+        filters={[{ key: 'status', label: '状态' }, { key: 'namespace', label: '命名空间' }, { key: 'node', label: '节点' }]}
+        extra={<SystemFilterSwitch checked={showSystem} onChange={setShowSystem} />}
+      />
+      <PodTerminalModal pod={terminalPod} onClose={() => setTerminalPod(null)} />
+    </>
   )
 }
 
@@ -492,6 +535,16 @@ export function StatefulAndDaemon() {
     } catch {
       return
     }
+    let advanced
+    try {
+      advanced = {
+        ...workloadAdvancedPayload(v),
+        ...workloadControllerPayload(v, createKind),
+      }
+    } catch (err) {
+      message.error(err.message || '高级容器配置格式无效')
+      return
+    }
     setSubmittingCreate(true)
     try {
       if (createKind === 'statefulsets') {
@@ -499,11 +552,13 @@ export function StatefulAndDaemon() {
         await createResource('workload', 'statefulsets', {
           name: v.name, namespace: v.namespace, cluster: v.cluster, image: v.image, status: 'Running',
           replicas: `${n}/${n}`, storage: v.storage || '10 Gi × 1', updated: nowStr(),
+          ...advanced,
         })
       } else {
         await createResource('workload', 'daemonsets', {
           name: v.name, namespace: v.namespace, cluster: v.cluster, image: v.image, status: 'Running',
           desired: v.desired ?? 1, ready: v.desired ?? 1,
+          ...advanced,
         })
       }
       message.success('负载已创建')
@@ -520,12 +575,37 @@ export function StatefulAndDaemon() {
   const [submitting, setSubmitting] = useState(false)
   const [statefulScaleRow, setStatefulScaleRow] = useState(null)
   const [statefulScaleVal, setStatefulScaleVal] = useState(1)
+  // 编辑镜像的状态必须声明在本组件内：之前借用的是 Deployments 组件里的 setter，点击后只会抛 ReferenceError。
+  const [imageRow, setImageRow] = useState(null)
+  const [imageTarget, setImageTarget] = useState('statefulsets')
+  const [imageVal, setImageVal] = useState('')
+  const [configRow, setConfigRow] = useState(null)
+  const [configResource, setConfigResource] = useState('statefulsets')
 
   const submitScale = async () => {
     setSubmitting(true)
     const ok = await doAction('workload', 'statefulsets', statefulScaleRow, 'scale', { replicas: statefulScaleVal }, '扩缩容成功')
     setSubmitting(false)
     if (ok) setStatefulScaleRow(null)
+  }
+
+  const submitImage = async () => {
+    if (!imageVal.trim()) {
+      message.warning('请输入镜像地址')
+      return
+    }
+    setSubmitting(true)
+    let ok = false
+    try {
+      // 只提交镜像字段：后端 BeforeUpdate 会据此更新 Pod 模板，并保持集群中的期望副本数不变。
+      await updateResource('workload', imageTarget, imageRow, { image: imageVal.trim() })
+      message.success('镜像已更新')
+      ok = true
+    } catch (err) {
+      message.error(err.message || '镜像更新失败')
+    }
+    setSubmitting(false)
+    if (ok) setImageRow(null)
   }
 
   const stsCols = [
@@ -542,13 +622,18 @@ export function StatefulAndDaemon() {
         ? <SystemReadOnlyAction />
         : (
           <RowActions
-            items={['查看 YAML', '扩缩容', '编辑镜像', '重启', '删除']}
+            items={['查看 YAML', '编辑配置', '扩缩容', '编辑镜像', '重启', '删除']}
             resource={{ module: 'workload', resource: 'statefulsets', row: r }}
             actionMap={{ 重启: 'restart' }}
             onAction={(label) => {
+              if (label === '编辑配置') {
+                setConfigRow(r)
+                setConfigResource('statefulsets')
+                return true
+              }
               if (label === '扩缩容') {
                 setStatefulScaleRow(r)
-                setStatefulScaleVal(Number(String(r.replicas).split('/')[0]) || 1)
+                setStatefulScaleVal(desiredOf(r.replicas))
                 return true
               }
               if (label === '编辑镜像') {
@@ -570,7 +655,7 @@ export function StatefulAndDaemon() {
     { title: '镜像', dataIndex: 'image', render: (v) => <span className="mono">{v}</span> },
     { title: '操作', key: 'op', render: (_, r) => (isSystemNamespace(r.namespace)
       ? <SystemReadOnlyAction />
-      : <RowActions items={['查看 YAML', '滚动重启', '编辑镜像', '删除']} resource={{ module: 'workload', resource: 'daemonsets', row: r }} actionMap={{ 滚动重启: 'restart' }} onAction={(label) => { if (label === '编辑镜像') { setImageRow(r); setImageTarget('daemonsets'); setImageVal(r.image || ''); return true } return false }} />) },
+      : <RowActions items={['查看 YAML', '编辑配置', '滚动重启', '编辑镜像', '删除']} resource={{ module: 'workload', resource: 'daemonsets', row: r }} actionMap={{ 滚动重启: 'restart' }} onAction={(label) => { if (label === '编辑配置') { setConfigRow(r); setConfigResource('daemonsets'); return true } if (label === '编辑镜像') { setImageRow(r); setImageTarget('daemonsets'); setImageVal(r.image || ''); return true } return false }} />) },
   ]
   const filterRow = (r) => showSystem || !isSystemNamespace(r.namespace)
   const tabs = [
@@ -614,6 +699,19 @@ export function StatefulAndDaemon() {
         <InputNumber min={0} max={1000} value={statefulScaleVal} onChange={(v) => setStatefulScaleVal(v ?? 0)} style={{ width: '100%' }} />
       </Modal>
       <Modal
+        title={`编辑镜像 · ${imageRow?.name || ''}`}
+        open={Boolean(imageRow)}
+        onCancel={() => setImageRow(null)}
+        onOk={submitImage}
+        confirmLoading={submitting}
+        okText="更新"
+        cancelText="取消"
+        destroyOnClose
+      >
+        <div style={{ margin: '12px 0 4px' }}>镜像地址</div>
+        <Input value={imageVal} onChange={(e) => setImageVal(e.target.value)} placeholder="registry.local/app:v1.0.0" />
+      </Modal>
+      <Modal
         title="创建 StatefulSet / DaemonSet"
         open={createOpen}
         onCancel={() => setCreateOpen(false)}
@@ -621,9 +719,10 @@ export function StatefulAndDaemon() {
         confirmLoading={submittingCreate}
         okText="创建"
         cancelText="取消"
+        width={780}
         destroyOnClose
       >
-        <Form form={createForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ kind: 'statefulsets', namespace: 'default', replicas: 1, desired: 1, storage: '10 Gi × 1' }}>
+        <Form form={createForm} layout="vertical" style={{ marginTop: 12, maxHeight: 620, overflow: 'auto', paddingRight: 6 }} initialValues={{ ...workloadAdvancedDefaults('app'), kind: 'statefulsets', namespace: 'default', replicas: 1, desired: 1, storage: '10 Gi × 1' }}>
           <Form.Item label="类型" name="kind">
             <Select
               options={[{ label: 'StatefulSet', value: 'statefulsets' }, { label: 'DaemonSet', value: 'daemonsets' }]}
@@ -637,8 +736,11 @@ export function StatefulAndDaemon() {
           <Form.Item label="副本数（StatefulSet）" name="replicas"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
           <Form.Item label="存储（StatefulSet）" name="storage"><Input /></Form.Item>
           <Form.Item label="期望节点数（DaemonSet）" name="desired"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
+          <WorkloadAdvancedFields containerName="app" />
+          <WorkloadControllerFields kind={createKind} />
         </Form>
       </Modal>
+      <WorkloadConfigModal row={configRow} resource={configResource} onClose={() => setConfigRow(null)} />
     </>
   )
 }
@@ -649,11 +751,22 @@ export function Jobs() {
   const [createKind, setCreateKind] = useState('jobs')
   const [createForm] = Form.useForm()
   const [submittingCreate, setSubmittingCreate] = useState(false)
+  const [configRow, setConfigRow] = useState(null)
   const submitCreateJob = async () => {
     let v
     try {
       v = await createForm.validateFields()
     } catch {
+      return
+    }
+    let advanced
+    try {
+      advanced = {
+        ...workloadAdvancedPayload(v),
+        ...workloadControllerPayload(v, createKind),
+      }
+    } catch (err) {
+      message.error(err.message || '高级容器配置格式无效')
       return
     }
     setSubmittingCreate(true)
@@ -662,12 +775,16 @@ export function Jobs() {
         await createResource('workload', 'jobs', {
           name: v.name, namespace: v.namespace, cluster: v.cluster,
           image: v.image || 'busybox:1.36',
+          command: v.command,
+          ...advanced,
         })
       } else {
         await createResource('workload', 'cronjobs', {
           name: v.name, namespace: v.namespace, cluster: v.cluster,
           image: v.image || 'busybox:1.36',
+          command: v.command,
           schedule: v.schedule || '0 * * * *',
+          ...advanced,
         })
       }
       message.success('任务已创建')
@@ -696,7 +813,7 @@ export function Jobs() {
     { title: '上次执行', dataIndex: 'lastRun', render: (v) => <span className="muted">{v}</span> },
     { title: '操作', key: 'op', render: (_, r) => (isSystemNamespace(r.namespace)
       ? <SystemReadOnlyAction />
-      : <div style={{ display: 'flex' }}><Button type="link" size="small" icon={<PlayCircleOutlined />} onClick={() => doAction('workload', 'cronjobs', r, 'trigger', undefined, '已触发执行')}>立即执行</Button><RowActions items={['查看 YAML', '暂停 / 恢复', '删除']} resource={{ module: 'workload', resource: 'cronjobs', row: r }} actionMap={{ '暂停 / 恢复': 'toggle' }} /></div>) },
+      : <div style={{ display: 'flex' }}><Button type="link" size="small" icon={<PlayCircleOutlined />} onClick={() => doAction('workload', 'cronjobs', r, 'trigger', undefined, '已触发执行')}>立即执行</Button><RowActions items={['查看 YAML', '编辑配置', '暂停 / 恢复', '删除']} resource={{ module: 'workload', resource: 'cronjobs', row: r }} actionMap={{ '暂停 / 恢复': 'toggle' }} onAction={(label) => { if (label === '编辑配置') { setConfigRow(r); return true } return false }} /></div>) },
   ]
   return (
     <>
@@ -726,9 +843,10 @@ export function Jobs() {
         confirmLoading={submittingCreate}
         okText="创建"
         cancelText="取消"
+        width={780}
         destroyOnClose
       >
-        <Form form={createForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ kind: 'jobs', namespace: 'default', schedule: '0 * * * *', image: 'busybox:1.36' }}>
+        <Form form={createForm} layout="vertical" style={{ marginTop: 12, maxHeight: 620, overflow: 'auto', paddingRight: 6 }} initialValues={{ ...workloadAdvancedDefaults('job'), kind: 'jobs', namespace: 'default', schedule: '0 * * * *', image: 'busybox:1.36' }}>
           <Form.Item label="类型" name="kind">
             <Select
               options={[{ label: 'Job', value: 'jobs' }, { label: 'CronJob', value: 'cronjobs' }]}
@@ -739,139 +857,153 @@ export function Jobs() {
           <Form.Item label="命名空间" name="namespace" rules={[{ required: true, message: '请输入命名空间' }]}><Input /></Form.Item>
           <Form.Item label="集群" name="cluster" rules={[{ required: true, message: '请输入集群' }]}><Input /></Form.Item>
           <Form.Item label="镜像" name="image" rules={[{ required: true, message: '请输入镜像' }]}><Input placeholder="busybox:1.36" /></Form.Item>
+          <Form.Item
+            label="执行命令"
+            name="command"
+            rules={[{ required: true, message: '请输入要执行的命令' }]}
+            extra="以 sh -c 方式在容器内执行；不填命令时容器会立即退出，任务无法产生有意义的结果。"
+          >
+            <Input.TextArea rows={3} className="mono" style={{ fontSize: 12 }} placeholder="echo hello && date" />
+          </Form.Item>
           <Form.Item label="调度表达式（CronJob）" name="schedule"><Input placeholder="0 * * * *" /></Form.Item>
+          <WorkloadAdvancedFields containerName="job" omitCommand />
+          <WorkloadControllerFields kind={createKind} />
         </Form>
       </Modal>
+      <WorkloadConfigModal row={configRow} resource="cronjobs" onClose={() => setConfigRow(null)} />
     </>
   )
 }
 
-export function HelmApps() {
-  const [showSystem, setShowSystem] = useShowSystem()
-  const [installing, setInstalling] = useState(false)
-  const fetchHelmAppsFiltered = useCallback(async (params) => {
-    if (showSystem) return fetchHelmApps(params)
-    const all = await fetchAll('workload', 'helm-apps', {
-      keyword: params.keyword,
-      sortField: params.sortField,
-      sortOrder: params.sortOrder,
-      filters: params.filters,
+function PodTerminalModal({ pod, onClose }) {
+  const [connected, setConnected] = useState(false)
+  const [output, setOutput] = useState('')
+  const [command, setCommand] = useState('')
+  const [containers, setContainers] = useState([])
+  const [container, setContainer] = useState('')
+  const socketRef = useRef(null)
+  const outputRef = useRef(null)
+  const generationRef = useRef(0)
+
+  const closeSocket = useCallback(() => {
+    try { socketRef.current?.close() } catch { /* ignore */ }
+    socketRef.current = null
+  }, [])
+
+  const connectToContainer = useCallback(async (containerName) => {
+    if (!pod) return
+    const generation = ++generationRef.current
+    closeSocket()
+    setConnected(false)
+    setOutput(`正在为${containerName ? `容器 ${containerName}` : '默认容器'}申请一次性终端 ticket…\n`)
+    try {
+      const ticket = await runResourceAction(
+        'workload',
+        'pods',
+        pod,
+        'terminalTicket',
+        containerName ? { container: containerName } : {},
+      )
+      if (generationRef.current !== generation) return
+      const ws = new WebSocket(ticket.wsUrl || `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}${ticket.wsPath}`)
+      socketRef.current = ws
+      ws.binaryType = 'arraybuffer'
+      ws.onopen = () => {
+        if (generationRef.current !== generation) return
+        setConnected(true)
+        setOutput((text) => `${text}已连接 ${ticket.namespace}/${ticket.pod}:${ticket.container}\n`)
+      }
+      ws.onmessage = async (event) => {
+        if (generationRef.current !== generation) return
+        let text = ''
+        if (typeof event.data === 'string') text = event.data
+        else if (event.data instanceof ArrayBuffer) text = new TextDecoder().decode(new Uint8Array(event.data))
+        else if (event.data?.text) text = await event.data.text()
+        setOutput((current) => (current + text).slice(-50000))
+      }
+      ws.onclose = () => {
+        if (generationRef.current === generation) setConnected(false)
+      }
+      ws.onerror = () => {
+        if (generationRef.current === generation) setOutput((text) => `${text}\n# WebSocket 连接失败\n`)
+      }
+    } catch (err) {
+      if (generationRef.current === generation) setOutput(`终端初始化失败：${err.message || '未知错误'}\n`)
+    }
+  }, [pod, closeSocket])
+
+  useEffect(() => {
+    if (!pod) {
+      generationRef.current += 1
+      closeSocket()
+      setContainers([])
+      setContainer('')
+      setConnected(false)
+      setOutput('')
+      return undefined
+    }
+    let cancelled = false
+    setContainers([])
+    setContainer('')
+    setConnected(false)
+    setOutput('正在读取 Pod 容器列表…\n')
+    const cluster = pod.cluster || useAppStore.getState().clusterId || ''
+    request(`/k8s/resources/core/v1/pods/${encodeURIComponent(pod.name)}`, {
+      params: { cluster, namespace: pod.namespace },
+    }).then((res) => {
+      if (cancelled) return
+      const names = (res.data?.spec?.containers || []).map((item) => item.name).filter(Boolean)
+      setContainers(names)
+      const chosen = names[0] || ''
+      setContainer(chosen)
+      connectToContainer(chosen)
+    }).catch(() => {
+      // 容器列表读取失败时仍允许后端按默认首容器建立终端。
+      if (!cancelled) connectToContainer('')
     })
-    const rows = all.filter((r) => !isSystemNamespace(r.namespace))
-    const start = (params.page - 1) * params.pageSize
-    return { data: rows.slice(start, start + params.pageSize), total: rows.length }
-  }, [showSystem])
-  const [installForm] = Form.useForm()
-  const [submitting, setSubmitting] = useState(false)
-  const showRepos = async () => {
-    try {
-      const rows = await listResource('workload', 'helm-apps', { page: 1, pageSize: 100 })
-      const map = new Map()
-      rows.data.forEach((r) => {
-        const key = r.repo || 'default'
-        if (!map.has(key)) map.set(key, new Set())
-        map.get(key).add(r.chart)
-      })
-      Modal.info({
-        title: 'Helm 仓库',
-        width: 560,
-        okText: '关闭',
-        content: (
-          <div style={{ marginTop: 8 }}>
-            {[...map.entries()].map(([repo, charts]) => (
-              <div key={repo} className="status-row">
-                <span className="dot green" />
-                <span className="name mono">{repo}</span>
-                <span className="muted">{[...charts].join(', ')}</span>
-              </div>
-            ))}
-          </div>
-        ),
-      })
-    } catch (err) {
-      message.error(err.message || '加载仓库失败')
+    return () => {
+      cancelled = true
+      generationRef.current += 1
+      closeSocket()
     }
+  }, [pod, connectToContainer, closeSocket])
+
+  useEffect(() => {
+    if (outputRef.current) outputRef.current.scrollTop = outputRef.current.scrollHeight
+  }, [output])
+
+  const sendCommand = () => {
+    if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return
+    socketRef.current.send(`${command}\n`)
+    setCommand('')
   }
-  const submitInstall = async () => {
-    let v
-    try {
-      v = await installForm.validateFields()
-    } catch {
-      return
-    }
-    setSubmitting(true)
-    try {
-      await createResource('workload', 'helm-apps', {
-        name: v.name,
-        namespace: v.namespace,
-        cluster: v.cluster,
-        chart: v.chart,
-        repo: v.repo || 'stable',
-        version: v.version || '1.0.0',
-        appVersion: v.appVersion || v.version || '1.0.0',
-        status: 'deployed',
-        updated: nowStr(),
-      })
-      message.success('应用安装成功')
-      setInstalling(false)
-      installForm.resetFields()
-    } catch (err) {
-      message.error(err.message || '安装失败')
-    } finally {
-      setSubmitting(false)
-    }
-  }
-  const columns = [
-    { title: '应用名称', dataIndex: 'name', render: (v, r) => <div><div style={{ display: 'flex', alignItems: 'center' }}><span style={{ fontWeight: 600 }}>{v}</span><SystemNamespaceTag namespace={r.namespace} /></div><div className="muted" style={{ fontSize: 12 }}>{r.namespace} · {r.cluster}</div></div> },
-    { title: 'Chart', dataIndex: 'chart', render: (v, r) => <span><span className="mono">{v}</span><span className="muted"> · {r.repo}</span></span> },
-    { title: 'Chart 版本', dataIndex: 'version', render: (v) => <span className="mono">{v}</span> },
-    { title: '应用版本', dataIndex: 'appVersion', render: (v) => <span className="mono">{v}</span> },
-    { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
-    { title: '更新时间', dataIndex: 'updated', render: (v) => <span className="muted">{v}</span> },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => (isSystemNamespace(r.namespace)
-      ? <SystemReadOnlyAction />
-      : <RowActions items={['查看 Values', '版本历史', '查看 YAML', '删除']} resource={{ module: 'workload', resource: 'helm-apps', row: r }} onAction={async (label) => { if (label === '查看 Values') { await showActionOutput('workload', 'helm-apps', r, 'values', 'Helm Values'); return true } if (label === '版本历史') { await showActionOutput('workload', 'helm-apps', r, 'history', '版本历史'); return true } return false }} />) },
-  ]
+
   return (
-    <>
-      <DataTablePage
-        title="Helm 应用"
-        desc="查看从集群 Helm Release Secret 同步的应用、参数配置与版本历史。"
-        fetchData={fetchHelmAppsFiltered}
-        module="workload"
-        resource="helm-apps"
-        columns={columns}
-        searchPlaceholder="搜索应用 / Chart"
-        filters={[{ key: 'cluster', label: '集群' }, { key: 'status', label: '状态' }]}
-        extra={
-          <>
-            <SystemFilterSwitch checked={showSystem} onChange={setShowSystem} />
-            <Button icon={<CloudUploadOutlined />} onClick={showRepos}>已同步 Chart</Button>
-          </>
-        }
-      />
-      <Modal
-        title="从应用商店安装"
-        open={installing}
-        onCancel={() => setInstalling(false)}
-        onOk={submitInstall}
-        confirmLoading={submitting}
-        okText="安装"
-        cancelText="取消"
-        destroyOnClose
-      >
-        <Form form={installForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ namespace: 'default' }}>
-          <Form.Item label="应用名称" name="name" rules={[{ required: true, message: '请输入应用名称' }]}><Input placeholder="例如 my-nginx" /></Form.Item>
-          <Form.Item label="Chart" name="chart" rules={[{ required: true, message: '请选择 Chart' }]}>
-            <Select options={['ingress-nginx', 'cert-manager', 'redis', 'mysql', 'prometheus-stack', 'loki'].map((c) => ({ label: c, value: c }))} />
-          </Form.Item>
-          <Form.Item label="仓库" name="repo"><Input /></Form.Item>
-          <Form.Item label="Chart 版本" name="version"><Input /></Form.Item>
-          <Form.Item label="应用版本" name="appVersion"><Input /></Form.Item>
-          <Form.Item label="命名空间" name="namespace" rules={[{ required: true, message: '请输入命名空间' }]}><Input /></Form.Item>
-          <Form.Item label="集群" name="cluster" rules={[{ required: true, message: '请输入集群' }]}><Input /></Form.Item>
-        </Form>
-      </Modal>
-    </>
+    <Modal
+      title={`Pod 交互终端 · ${pod?.namespace || ''}/${pod?.name || ''}`}
+      open={Boolean(pod)}
+      onCancel={onClose}
+      width={920}
+      footer={<Button onClick={onClose}>关闭</Button>}
+    >
+      <div className="muted" style={{ marginBottom: 8, fontSize: 12 }}>终端通过后端 SPDY exec 和当前用户 Kubernetes impersonation 连接 Pod 的 /bin/sh；命令输入按行发送。</div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+        <span className="muted">容器</span>
+        <Select
+          value={container || undefined}
+          onChange={(value) => {
+            setContainer(value)
+            connectToContainer(value)
+          }}
+          options={containers.map((name) => ({ label: name, value: name }))}
+          placeholder={containers.length ? '选择容器' : '默认首容器'}
+          disabled={containers.length < 2}
+          style={{ width: 280 }}
+        />
+        {containers.length < 2 && <span className="muted" style={{ fontSize: 12 }}>单容器或容器列表不可用时使用默认容器</span>}
+      </div>
+      <pre ref={outputRef} className="mono" style={{ minHeight: 320, maxHeight: 440, overflow: 'auto', margin: 0, padding: 12, borderRadius: 8, background: '#101820', color: '#d7e6d0', fontSize: 12, whiteSpace: 'pre-wrap' }}>{output || '等待连接…'}</pre>
+      <Input value={command} onChange={(e) => setCommand(e.target.value)} onPressEnter={sendCommand} disabled={!connected} placeholder="输入命令后按 Enter，例如 ls -la /" style={{ marginTop: 10 }} />
+    </Modal>
   )
 }

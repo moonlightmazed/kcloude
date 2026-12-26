@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Button, Form, Input, Switch, Select, Tabs, message, Table, Tag, Modal } from 'antd'
+import { Button, Form, Input, Switch, Select, Tabs, message, Table, Tag, Modal, Tooltip } from 'antd'
 import { SaveOutlined, SafetyCertificateOutlined, ApiOutlined, BellOutlined, SettingOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons'
 import { PageHead, Panel, StatusTag } from '../components/ui.jsx'
 import { loadSettings, saveSettings, testNotification, fetchApiTokens, createApiToken, revokeApiToken, fetchLicense, saveLicense, removeLicense, testWebhook } from '../api/settings.js'
@@ -19,10 +19,14 @@ export default function Settings() {
   const [saving, setSaving] = useState(false)
   const [channelOpen, setChannelOpen] = useState(false)
   const [channelForm] = Form.useForm()
+  const channelType = Form.useWatch('type', channelForm)
   const [savingChannel, setSavingChannel] = useState(false)
   const [licenseOpen, setLicenseOpen] = useState(false)
   const [licenseForm] = Form.useForm()
   const [savingLicense, setSavingLicense] = useState(false)
+  const [tokenOpen, setTokenOpen] = useState(false)
+  const [tokenForm] = Form.useForm()
+  const [savingToken, setSavingToken] = useState(false)
 
   useEffect(() => {
     let alive = true
@@ -100,8 +104,16 @@ export default function Settings() {
       message.warning('邮件通知目标必须是邮箱地址')
       return
     }
-    if (v.type === 'Webhook' && !/^https?:\/\//.test(target)) {
-      message.warning('Webhook 目标必须是 http(s) 地址')
+    if (['Webhook', '企业微信', 'WeCom', 'Slack'].includes(v.type) && !/^https?:\/\//.test(target)) {
+      message.warning(`${v.type} 目标必须是 http(s) 地址`)
+      return
+    }
+    if (v.type === '短信' && !/^\+?[0-9][0-9 -]{4,}$/.test(target)) {
+      message.warning('短信目标必须是有效手机号')
+      return
+    }
+    if (v.type === 'PagerDuty' && target.length < 8) {
+      message.warning('PagerDuty 目标应为 Events API v2 Routing Key')
       return
     }
     if (channels.some((c) => c.name === name)) {
@@ -134,9 +146,19 @@ export default function Settings() {
     }
   }
 
-  const createToken = async () => {
+  const submitToken = async () => {
+    let v
     try {
-      const res = await createApiToken({ name: `API Token ${tokens.length + 1}`, scope: 'developer', clusters: '全部', expires: '永不' })
+      v = await tokenForm.validateFields()
+    } catch {
+      return
+    }
+    setSavingToken(true)
+    try {
+      const res = await createApiToken({ name: v.name.trim(), scope: v.scope, clusters: v.clusters || '全部', expires: v.expires || '永不' })
+      setTokens(Array.isArray(res.tokens) ? res.tokens : [...tokens, res.token].filter(Boolean))
+      setTokenOpen(false)
+      tokenForm.resetFields()
       setTokens(Array.isArray(res.tokens) ? res.tokens : [...tokens, res.token].filter(Boolean))
       if (res.rawToken) {
         Modal.info({
@@ -149,6 +171,8 @@ export default function Settings() {
       message.success('已创建 API Token')
     } catch (err) {
       message.error(err.message || '创建失败')
+    } finally {
+      setSavingToken(false)
     }
   }
 
@@ -279,7 +303,7 @@ export default function Settings() {
               <Select placeholder="选择真实集群" options={clusters.map((c) => ({ label: c.name, value: c.id || c.name }))} />
             </Form.Item>
             <Form.Item label="会话超时" name="sessionTimeout"><Input /></Form.Item>
-            <Form.Item label="审计日志留存" name="auditRetention"><Input /></Form.Item>
+            <Form.Item label="审计日志留存" name="auditRetention" extra="例如 365 天、90d、2 周；填“永久”则不自动清理。超过留存期的日志每小时清理一次。"><Input placeholder="365 天" /></Form.Item>
             <Form.Item label="界面自动刷新（30 秒）" name="autoRefresh" valuePropName="checked"><Switch /></Form.Item>
             <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>保存设置</Button>
           </Form>
@@ -288,12 +312,20 @@ export default function Settings() {
           <Form form={authForm} layout="vertical" style={{ maxWidth: 560 }} onFinish={saveAuth}>
             <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr', marginBottom: 0 }}>
               <Form.Item label="密码策略" name="passwordPolicy"><Select options={['基础', '标准', '强'].map((v) => ({ label: v, value: v }))} /></Form.Item>
-              <Form.Item label="多因素认证 (MFA)" name="mfa" valuePropName="checked"><Switch /></Form.Item>
+              <Form.Item label="强制所有用户绑定 MFA" name="mfa" valuePropName="checked" extra="开启后，尚未绑定动态码的账号登录后只能进入个人中心完成绑定（含 admin）。">
+                <Switch />
+              </Form.Item>
             </div>
-            <Form.Item label="OIDC / SSO 单点登录" name="oidc" valuePropName="checked"><Switch /></Form.Item>
-            <Form.Item label="OIDC Issuer URL" name="oidcIssuer"><Input /></Form.Item>
-            <Form.Item label="LDAP / SAML" name="ldap" valuePropName="checked"><Switch /></Form.Item>
-            <Form.Item label="Kubernetes 准入策略（OPA / Kyverno）" name="admission" valuePropName="checked"><Switch /></Form.Item>
+            <Tooltip title="单点登录尚未接入，当前仅支持本地账号密码登录">
+              <Form.Item label="OIDC / SSO 单点登录（未接入）" name="oidc" valuePropName="checked"><Switch disabled /></Form.Item>
+            </Tooltip>
+            <Form.Item label="OIDC Issuer URL（未接入）" name="oidcIssuer"><Input disabled /></Form.Item>
+            <Tooltip title="目录服务尚未接入">
+              <Form.Item label="LDAP / SAML（未接入）" name="ldap" valuePropName="checked"><Switch disabled /></Form.Item>
+            </Tooltip>
+            <Tooltip title="准入策略联动尚未接入">
+              <Form.Item label="Kubernetes 准入策略 OPA / Kyverno（未接入）" name="admission" valuePropName="checked"><Switch disabled /></Form.Item>
+            </Tooltip>
             <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>保存</Button>
           </Form>
         )}
@@ -360,7 +392,7 @@ export default function Settings() {
         {tab === 'api' && (
           <div style={{ maxWidth: 720 }}>
             <div className="toolbar">
-              <Button type="primary" icon={<ApiOutlined />} onClick={createToken}>创建 API Token</Button>
+              <Button type="primary" icon={<ApiOutlined />} onClick={() => { tokenForm.resetFields(); setTokenOpen(true) }}>创建 API Token</Button>
               <Button icon={<BellOutlined />} onClick={() => setWebhookOpen(true)}>Webhook 订阅</Button>
               {webhookUrl && <span className="muted" style={{ fontSize: 12 }}>当前 Webhook：{webhookUrl}</span>}
             </div>
@@ -389,6 +421,23 @@ export default function Settings() {
           <Button onClick={sendWebhookTest} loading={webhookTesting}>发送测试</Button>
         </div>
       </Modal>
+      <Modal title="创建 API Token" open={tokenOpen} onCancel={() => setTokenOpen(false)} onOk={submitToken} confirmLoading={savingToken} okText="创建" cancelText="取消" destroyOnClose>
+        <Form form={tokenForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ name: `API Token ${tokens.length + 1}`, scope: 'developer', clusters: '全部', expires: '永不' }}>
+          <Form.Item label="名称" name="name" rules={[{ required: true, message: '请输入 Token 名称' }]}><Input /></Form.Item>
+          <Form.Item label="权限范围" name="scope" extra="developer 可写业务模块；viewer 为只读；admin / * 为管理员。多个角色用逗号分隔。">
+            <Select
+              mode="tags"
+              options={[{ label: 'developer（业务模块读写）', value: 'developer' }, { label: 'viewer（只读）', value: 'viewer' }, { label: 'admin（管理员）', value: 'admin' }]}
+            />
+          </Form.Item>
+          <Form.Item label="可访问集群" name="clusters" extra="多个集群用逗号分隔，填“全部”表示不限制。">
+            <Select mode="tags" options={[{ label: '全部', value: '全部' }, ...clusters.map((c) => ({ label: c.name, value: c.name }))]} />
+          </Form.Item>
+          <Form.Item label="有效期" name="expires">
+            <Select options={['永不', '7 天', '30 天', '90 天', '365 天'].map((x) => ({ label: x, value: x }))} />
+          </Form.Item>
+        </Form>
+      </Modal>
       <Modal title="导入许可证" open={licenseOpen} onCancel={() => setLicenseOpen(false)} onOk={submitLicense} confirmLoading={savingLicense} okText="导入" cancelText="取消" destroyOnClose>
         <Form form={licenseForm} layout="vertical" style={{ marginTop: 12 }}>
           <Form.Item label="授权类型" name="edition" rules={[{ required: true, message: '请输入授权类型' }]}><Input placeholder="例如 企业版" /></Form.Item>
@@ -402,9 +451,24 @@ export default function Settings() {
         <Form form={channelForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ type: '邮件', enabled: true }}>
           <Form.Item label="渠道名称" name="name" rules={[{ required: true, message: '请输入渠道名称' }]}><Input placeholder="例如 运维告警群" /></Form.Item>
           <Form.Item label="类型" name="type" rules={[{ required: true, message: '请选择类型' }]}>
-            <Select options={['邮件', '短信', '企业微信', 'Webhook'].map((x) => ({ label: x, value: x }))} />
+            <Select options={['邮件', '短信', '企业微信', 'WeCom', 'Webhook', 'Slack', 'PagerDuty'].map((x) => ({ label: x, value: x }))} />
           </Form.Item>
-          <Form.Item label="目标" name="target" rules={[{ required: true, message: '请输入目标地址' }]}><Input placeholder="邮箱 / 手机号 / 群名 / http(s) 地址" /></Form.Item>
+          <Form.Item
+            label="目标"
+            name="target"
+            rules={[{ required: true, message: '请输入目标地址' }]}
+            extra={{
+              邮件: '接收通知的邮箱地址；SMTP 依赖由 SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASSWORD/SMTP_FROM 配置。',
+              Webhook: '接收 JSON POST 的 http(s) 地址；URL 中的 token 只用于投递，不会写入审计。',
+              企业微信: '企业微信群机器人 Webhook 地址，请求体使用企业微信 text 消息格式。',
+              WeCom: '与“企业微信”相同的群机器人 Webhook 地址。',
+              Slack: 'Slack Incoming Webhook URL。',
+              PagerDuty: 'PagerDuty Events API v2 Routing Key，测试会发送 trigger 事件。',
+              短信: '手机号；需要通过 SMS_WEBHOOK_URL 配置短信服务商桥接，未配置时测试会返回依赖错误。',
+            }[channelType] || '邮箱 / 手机号 / PagerDuty Routing Key / http(s) Webhook 地址'}
+          >
+            <Input placeholder={channelType === 'PagerDuty' ? 'PagerDuty Routing Key' : '邮箱 / 手机号 / http(s) Webhook 地址'} />
+          </Form.Item>
           <Form.Item label="状态" name="enabled"><Select options={[{ label: '启用', value: true }, { label: '停用', value: false }]} /></Form.Item>
         </Form>
       </Modal>

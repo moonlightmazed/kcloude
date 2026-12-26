@@ -1,6 +1,10 @@
 package main
 
 import (
+	"database/sql"
+
+	"github.com/cloudwego/hertz/pkg/app/server"
+
 	"kcloude/kcloude-common/crud"
 	"kcloude/kcloude-common/logger"
 )
@@ -57,7 +61,12 @@ var resources = []*crud.Resource{
 }
 
 func main() {
-	if err := crud.Serve("storage", "127.0.0.1:9004", resources, nil); err != nil {
+	if err := crud.Serve("storage", "127.0.0.1:9004", resources, start); err != nil {
 		logger.Fatal(err)
 	}
+}
+
+func start(h *server.Hertz, _ *crud.Registry, _ *sql.DB) error {
+	registerLiveResources(h)
+	return nil
 }

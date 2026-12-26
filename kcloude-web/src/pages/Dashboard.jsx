@@ -66,7 +66,8 @@ export default function Dashboard() {
       .then((r) => { if (alive) setClusters(r.data) })
       .catch(() => {})
       .finally(() => { if (alive) setLoaded(true) })
-    listResource('observability', 'alert-events', { page: 1, pageSize: 4 })
+    // 最新告警排在最前（服务端默认按时间倒序，这里显式指定以防万一）。
+    listResource('observability', 'alert-events', { page: 1, pageSize: 4, sortField: 'time', sortOrder: 'descend' })
       .then((r) => { if (alive) setAlertEvents(r.data) })
       .catch(() => {})
     listResource('network', 'services', { page: 1, pageSize: 100 })
@@ -139,11 +140,11 @@ export default function Dashboard() {
           <div>
             <div className="hero-name">{cluster.name}</div>
             <div className="hero-meta">
-              Kubernetes {cluster.version} LTS · {cluster.provider} · {cluster.region}
+              Kubernetes {cluster.version || '-'} · {cluster.provider || '-'} · {cluster.region || '-'}
             </div>
             <div className="hero-meta-row">
               <span><DeploymentUnitOutlined /> 环境 {cluster.env || '-'}</span>
-              <span><SyncOutlined /> 更新于 {String(cluster.updatedAt || '-')}</span>
+              <span><SyncOutlined /> 同步于 {String(cluster.lastSyncAt || cluster.updatedAt || '-')}</span>
             </div>
           </div>
         </div>
@@ -188,21 +189,26 @@ export default function Dashboard() {
             <KV k="来源" v="集群资源监控" />
           </div>
         </StatCard>
-        <StatCard icon={<HddOutlined />} title="磁盘" percent={Number(cluster.disk) || 0} color="#1f8a5b">
-          <div className="stat-title">磁盘使用率 {cluster.disk ?? 0}%</div>
-          <div className="kv-list">
-            <KV k="已使用" v={`${cluster.disk ?? 0}%`} />
-            <KV k="剩余" v={`${Math.max(0, 100 - (Number(cluster.disk) || 0))}%`} />
-            <KV k="集群" v={cluster.name} />
-          </div>
-          <div className="bar"><i style={{ width: `${Number(cluster.disk) || 0}%` }} /></div>
+        <StatCard icon={<HddOutlined />} title="磁盘" percent={Number(cluster.disk) || 0} color="#9aa5b1">
+          {/* 节点磁盘用量尚未接入采集：没有数据时如实显示“未采集”，而不是画一条 0% 的环。 */}
+          {Number(cluster.disk) > 0 ? (
+            <div className="kv-list">
+              <KV k="使用率" v={`${cluster.disk}%`} />
+              <KV k="集群" v={cluster.name} />
+            </div>
+          ) : (
+            <div>
+              <div className="stat-title">未采集</div>
+              <div className="muted" style={{ fontSize: 12 }}>节点磁盘用量尚未接入指标采集</div>
+            </div>
+          )}
         </StatCard>
         <section className="panel stat-card">
-          <div className="stat-card-head"><LineChartOutlined /> 网关指标</div>
+          <div className="stat-card-head"><LineChartOutlined /> 平台 API 网关</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1, justifyContent: 'center' }}>
             <div>
               <div className="net-num">{Number(metrics.qps || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} QPS</div>
-              <div className="net-sub">实时请求速率</div>
+              <div className="net-sub">平台自身 API 请求速率</div>
             </div>
             <div>
               <div className="net-num">{Math.round(Number(metrics.p99) || 0)} ms</div>
@@ -215,6 +221,9 @@ export default function Dashboard() {
 
       <div className="grid two-col" style={{ gridTemplateColumns: '1.55fr 1fr' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
+          {overview.partial && (
+            <div className="muted" style={{ fontSize: 12 }}>部分模块未在限时内返回数据，以上数字可能不完整，请稍后刷新。</div>
+          )}
           <Panel
             title="网络服务"
             icon={<ApiOutlined />}
@@ -248,7 +257,7 @@ export default function Dashboard() {
               <div className="proc-item"><div className="k">版本</div><div className="v">{cluster.version || '-'}</div></div>
               <div className="proc-item"><div className="k">节点</div><div className="v">{cluster.readyNodes} / {cluster.nodes}</div></div>
               <div className="proc-item"><div className="k">Pod</div><div className="v">{cluster.pods ?? '-'}</div></div>
-              <div className="proc-item"><div className="k">最近同步</div><div className="v" style={{ fontSize: 12.5 }}>{cluster.updatedAt || '-'}</div></div>
+              <div className="proc-item"><div className="k">最近同步</div><div className="v" style={{ fontSize: 12.5 }}>{cluster.lastSyncAt || cluster.updatedAt || '-'}</div></div>
             </div>
           </Panel>
         </div>

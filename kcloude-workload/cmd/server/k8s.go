@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
@@ -28,6 +29,8 @@ import (
 
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 )
 
 func mapString(m map[string]any, key, fallback string) string {
@@ -40,7 +43,13 @@ func mapString(m map[string]any, key, fallback string) string {
 	return fallback
 }
 
-func parseReplicaCount(v any) (int, bool) {
+// requestedReplicas 仅在请求体显式给出副本数（数字或纯数字字符串）时返回。
+// 列表里的 replicas 是“就绪/期望”展示值（如 "2/3"），编辑表单原样回传时不能被当成扩缩容指令。
+func requestedReplicas(body map[string]any) (int, bool) {
+	v, has := body["replicas"]
+	if !has || v == nil {
+		return 0, false
+	}
 	switch t := v.(type) {
 	case float64:
 		return int(t), true
@@ -50,25 +59,24 @@ func parseReplicaCount(v any) (int, bool) {
 		return int(t), true
 	case string:
 		s := strings.TrimSpace(t)
-		if i := strings.Index(s, "/"); i >= 0 {
-			s = s[:i]
+		if s == "" || strings.Contains(s, "/") {
+			return 0, false
 		}
-		n, err := strconv.Atoi(strings.TrimSpace(s))
+		n, err := strconv.Atoi(s)
 		if err != nil {
 			return 0, false
 		}
 		return n, true
-	case nil:
-		return 0, false
 	}
 	return 0, false
 }
 
-func replicasFromBody(body map[string]any, fallback int) int {
-	if n, ok := parseReplicaCount(body["replicas"]); ok {
-		return n
+// desiredReplicas 返回工作负载当前的期望副本数。
+func desiredReplicas(v *int32) int {
+	if v == nil {
+		return 1
 	}
-	return fallback
+	return int(*v)
 }
 
 func workloadParams(body map[string]any) (name, namespace, cluster, image string, replicas int, err error) {
@@ -82,7 +90,10 @@ func workloadParams(body map[string]any) (name, namespace, cluster, image string
 	if image == "" {
 		return "", "", "", "", 0, fmt.Errorf("镜像不能为空")
 	}
-	replicas = replicasFromBody(body, 1)
+	replicas = 1
+	if n, ok := requestedReplicas(body); ok {
+		replicas = n
+	}
 	if replicas < 0 || replicas > 1000 {
 		return "", "", "", "", 0, fmt.Errorf("副本数必须在 0 ~ 1000 之间")
 	}
@@ -281,7 +292,7 @@ func deploymentBeforeCreate(ctx context.Context, body map[string]any) error {
 	if err != nil {
 		return err
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -293,6 +304,10 @@ func deploymentBeforeCreate(ctx context.Context, body map[string]any) error {
 	}
 	labels := map[string]string{"app": name}
 	rep := int32(replicas)
+	podSpec := corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: image}}}
+	if err := applyWorkloadPodSpec(body, &podSpec, &podSpec.Containers[0], false); err != nil {
+		return err
+	}
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
 		Spec: appsv1.DeploymentSpec{
@@ -300,11 +315,12 @@ func deploymentBeforeCreate(ctx context.Context, body map[string]any) error {
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "app", Image: image}},
-				},
+				Spec:       podSpec,
 			},
 		},
+	}
+	if err := applyDeploymentControllerSpec(body, &dep.Spec); err != nil {
+		return err
 	}
 	if _, err := clients.Kube.AppsV1().Deployments(namespace).Create(ctx, dep, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -333,7 +349,7 @@ func deploymentBeforeUpdate(ctx context.Context, id uint64, current, body map[st
 	if err != nil {
 		return err
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -344,9 +360,20 @@ func deploymentBeforeUpdate(ctx context.Context, id uint64, current, body map[st
 	if len(dep.Spec.Template.Spec.Containers) == 0 {
 		return fmt.Errorf("Deployment %s 未找到可更新的容器", name)
 	}
+	// 未显式指定副本数时保持集群中的期望副本，只更新镜像；否则每次保存编辑都会把副本数改成“就绪数”。
+	replicas = desiredReplicas(dep.Spec.Replicas)
+	if n, ok := requestedReplicas(body); ok {
+		replicas = n
+	}
 	rep := int32(replicas)
 	dep.Spec.Replicas = &rep
 	dep.Spec.Template.Spec.Containers[0].Image = image
+	if err := applyWorkloadPodSpec(body, &dep.Spec.Template.Spec, &dep.Spec.Template.Spec.Containers[0], true); err != nil {
+		return err
+	}
+	if err := applyDeploymentControllerSpec(body, &dep.Spec); err != nil {
+		return err
+	}
 	updated, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("更新 Deployment 失败: %v", err)
@@ -364,7 +391,7 @@ func deploymentBeforeDelete(ctx context.Context, current map[string]any) error {
 	if name == "" {
 		return fmt.Errorf("缺少 Deployment 名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -376,7 +403,7 @@ func deploymentBeforeDelete(ctx context.Context, current map[string]any) error {
 
 func refreshDeploymentState(ctx context.Context, a *crud.ActionContext) error {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -390,7 +417,7 @@ func refreshDeploymentState(ctx context.Context, a *crud.ActionContext) error {
 
 func kubectlScaleDeployment(ctx context.Context, a *crud.ActionContext, replicas int) error {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -408,7 +435,7 @@ func kubectlScaleDeployment(ctx context.Context, a *crud.ActionContext, replicas
 
 func kubectlRestartDeployment(ctx context.Context, a *crud.ActionContext) error {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -428,7 +455,7 @@ func kubectlRestartDeployment(ctx context.Context, a *crud.ActionContext) error 
 
 func kubectlRollbackDeployment(ctx context.Context, a *crud.ActionContext) error {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -488,7 +515,7 @@ func kubectlRollbackDeployment(ctx context.Context, a *crud.ActionContext) error
 
 func kubectlSetDeploymentImage(ctx context.Context, a *crud.ActionContext, image string) error {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -508,7 +535,7 @@ func kubectlSetDeploymentImage(ctx context.Context, a *crud.ActionContext, image
 
 func deploymentLogsAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -545,10 +572,36 @@ func deploymentLogsAction(ctx context.Context, a *crud.ActionContext) (map[strin
 }
 
 func podLogLines(ctx context.Context, clients *kubeclient.Clients, namespace, podName, container string) ([]string, error) {
-	tail := int64(200)
+	return podLogLinesWithOptions(ctx, clients, namespace, podName, container, nil)
+}
+
+func podLogLinesWithOptions(ctx context.Context, clients *kubeclient.Clients, namespace, podName, container string, body map[string]any) ([]string, error) {
+	tailLines := 200
+	if n, ok := crud.Int(body, "tailLines"); ok {
+		if n < 1 || n > 2000 {
+			return nil, fmt.Errorf("tailLines 必须在 1 到 2000 之间")
+		}
+		tailLines = n
+	}
+	tail := int64(tailLines)
 	opts := &corev1.PodLogOptions{TailLines: &tail}
 	if container != "" {
 		opts.Container = container
+	}
+	if timestamps, ok := crud.Bool(body, "timestamps"); ok {
+		opts.Timestamps = timestamps
+	}
+	if previous, ok := crud.Bool(body, "previous"); ok {
+		opts.Previous = previous
+	}
+	if since, ok := crud.Int(body, "sinceSeconds"); ok {
+		if since < 0 {
+			return nil, fmt.Errorf("sinceSeconds 不能为负数")
+		}
+		if since > 0 {
+			seconds := int64(since)
+			opts.SinceSeconds = &seconds
+		}
 	}
 	raw, err := clients.Kube.CoreV1().Pods(namespace).GetLogs(podName, opts).DoRaw(ctx)
 	if err != nil {
@@ -559,8 +612,8 @@ func podLogLines(ctx context.Context, clients *kubeclient.Clients, namespace, po
 		return []string{}, nil
 	}
 	lines := strings.Split(text, "\n")
-	if len(lines) > 200 {
-		lines = lines[len(lines)-200:]
+	if len(lines) > tailLines {
+		lines = lines[len(lines)-tailLines:]
 	}
 	return lines, nil
 }
@@ -574,7 +627,7 @@ func podBeforeDelete(ctx context.Context, current map[string]any) error {
 	if name == "" {
 		return fmt.Errorf("缺少 Pod 名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -586,7 +639,7 @@ func podBeforeDelete(ctx context.Context, current map[string]any) error {
 
 func podLogsAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -600,16 +653,20 @@ func podLogsAction(ctx context.Context, a *crud.ActionContext) (map[string]any, 
 			container = pod.Spec.Containers[0].Name
 		}
 	}
-	lines, err := podLogLines(ctx, clients, namespace, name, container)
+	lines, err := podLogLinesWithOptions(ctx, clients, namespace, name, container, a.Body)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"name": name, "pod": name, "container": container, "lines": lines}, nil
+	return map[string]any{
+		"name": name, "pod": name, "container": container, "lines": lines,
+		"tailLines": a.Body["tailLines"], "timestamps": a.Body["timestamps"],
+		"previous": a.Body["previous"], "sinceSeconds": a.Body["sinceSeconds"],
+	}, nil
 }
 
 func podEventsAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -649,7 +706,7 @@ func podEventsAction(ctx context.Context, a *crud.ActionContext) (map[string]any
 
 func podTerminalAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -703,7 +760,7 @@ func podTerminalAction(ctx context.Context, a *crud.ActionContext) (map[string]a
 
 func podRestartAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -722,12 +779,16 @@ func statefulSetBeforeCreate(ctx context.Context, body map[string]any) error {
 	if err != nil {
 		return err
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
 	labels := map[string]string{"app": name}
 	rep := int32(replicas)
+	podSpec := corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: image}}}
+	if err := applyWorkloadPodSpec(body, &podSpec, &podSpec.Containers[0], false); err != nil {
+		return err
+	}
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
 		Spec: appsv1.StatefulSetSpec{
@@ -736,13 +797,14 @@ func statefulSetBeforeCreate(ctx context.Context, body map[string]any) error {
 			Selector:    &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "app", Image: image}},
-				},
+				Spec:       podSpec,
 			},
 		},
 	}
-	if rawStorage := mapString(body, "storage", ""); rawStorage != "" {
+	if err := applyStatefulSetControllerSpec(body, &sts.Spec); err != nil {
+		return err
+	}
+	if rawStorage := mapString(body, "storage", ""); rawStorage != "" && len(sts.Spec.VolumeClaimTemplates) == 0 {
 		parts := strings.Split(rawStorage, "×")
 		if len(parts) > 1 {
 			rawStorage = parts[0]
@@ -756,6 +818,10 @@ func statefulSetBeforeCreate(ctx context.Context, body map[string]any) error {
 				},
 			}}
 		}
+	}
+	// StatefulSet 依赖与 serviceName 同名的 headless Service 提供稳定的网络标识，缺失时 Pod 无法正常启动。
+	if err := ensureStatefulSetHeadlessService(ctx, clients, name, namespace); err != nil {
+		return fmt.Errorf("创建 headless Service 失败: %v", err)
 	}
 	if _, err := clients.Kube.AppsV1().StatefulSets(namespace).Create(ctx, sts, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -777,7 +843,7 @@ func statefulSetBeforeUpdate(ctx context.Context, id uint64, current, body map[s
 	if err != nil {
 		return err
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -788,9 +854,20 @@ func statefulSetBeforeUpdate(ctx context.Context, id uint64, current, body map[s
 	if len(sts.Spec.Template.Spec.Containers) == 0 {
 		return fmt.Errorf("StatefulSet %s 未找到可更新的容器", name)
 	}
+	// 未显式指定副本数时保持集群中的期望副本，只更新镜像。
+	replicas = desiredReplicas(sts.Spec.Replicas)
+	if n, ok := requestedReplicas(body); ok {
+		replicas = n
+	}
 	rep := int32(replicas)
 	sts.Spec.Replicas = &rep
 	sts.Spec.Template.Spec.Containers[0].Image = image
+	if err := applyWorkloadPodSpec(body, &sts.Spec.Template.Spec, &sts.Spec.Template.Spec.Containers[0], true); err != nil {
+		return err
+	}
+	if err := applyStatefulSetControllerSpec(body, &sts.Spec); err != nil {
+		return err
+	}
 	updated, err := clients.Kube.AppsV1().StatefulSets(namespace).Update(ctx, sts, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("更新 StatefulSet 失败: %v", err)
@@ -808,18 +885,52 @@ func statefulSetBeforeDelete(ctx context.Context, current map[string]any) error 
 	if name == "" {
 		return fmt.Errorf("缺少 StatefulSet 名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
 	if err := clients.Kube.AppsV1().StatefulSets(namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("删除 StatefulSet 失败: %v", err)
 	}
+	// 只清理由平台为该 StatefulSet 创建的 headless Service，用户自己创建的同名 Service 保持不动。
+	if svc, err := clients.Kube.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{}); err == nil && svc.Labels[stsHeadlessServiceLabel] == "true" {
+		if err := clients.Kube.CoreV1().Services(namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			logger.Printf("[workload] 清理 StatefulSet %s 的 headless Service 失败: %v", name, err)
+		}
+	}
+	return nil
+}
+
+// stsHeadlessServiceLabel 标记由平台为 StatefulSet 自动创建的 headless Service。
+const stsHeadlessServiceLabel = "kcloude.io/managed-statefulset-service"
+
+// ensureStatefulSetHeadlessService 在 Service 不存在时为 StatefulSet 创建治理用的 headless Service；已存在则直接复用。
+func ensureStatefulSetHeadlessService(ctx context.Context, clients *kubeclient.Clients, name, namespace string) error {
+	if _, err := clients.Kube.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{}); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    map[string]string{"app": name, stsHeadlessServiceLabel: "true"},
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: corev1.ClusterIPNone,
+			Selector:  map[string]string{"app": name},
+			Ports:     []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt32(80), Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	if _, err := clients.Kube.CoreV1().Services(namespace).Create(ctx, svc, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return err
+	}
 	return nil
 }
 
 func scaleStatefulSetAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-	n, ok := parseReplicaCount(a.Body["replicas"])
+	n, ok := requestedReplicas(a.Body)
 	if !ok {
 		return nil, fmt.Errorf("缺少副本数 replicas")
 	}
@@ -834,7 +945,7 @@ func scaleStatefulSetAction(ctx context.Context, a *crud.ActionContext) (map[str
 		}
 	}
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -854,7 +965,7 @@ func scaleStatefulSetAction(ctx context.Context, a *crud.ActionContext) (map[str
 
 func restartStatefulSetAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -879,22 +990,27 @@ func daemonSetBeforeCreate(ctx context.Context, body map[string]any) error {
 	if err != nil {
 		return err
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
 	labels := map[string]string{"app": name}
+	podSpec := corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: image}}}
+	if err := applyWorkloadPodSpec(body, &podSpec, &podSpec.Containers[0], false); err != nil {
+		return err
+	}
 	ds := &appsv1.DaemonSet{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
 		Spec: appsv1.DaemonSetSpec{
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "app", Image: image}},
-				},
+				Spec:       podSpec,
 			},
 		},
+	}
+	if err := applyDaemonSetControllerSpec(body, &ds.Spec); err != nil {
+		return err
 	}
 	if _, err := clients.Kube.AppsV1().DaemonSets(namespace).Create(ctx, ds, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -916,7 +1032,7 @@ func daemonSetBeforeUpdate(ctx context.Context, id uint64, current, body map[str
 	if err != nil {
 		return err
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -928,6 +1044,12 @@ func daemonSetBeforeUpdate(ctx context.Context, id uint64, current, body map[str
 		return fmt.Errorf("DaemonSet %s 未找到可更新的容器", name)
 	}
 	ds.Spec.Template.Spec.Containers[0].Image = image
+	if err := applyWorkloadPodSpec(body, &ds.Spec.Template.Spec, &ds.Spec.Template.Spec.Containers[0], true); err != nil {
+		return err
+	}
+	if err := applyDaemonSetControllerSpec(body, &ds.Spec); err != nil {
+		return err
+	}
 	updated, err := clients.Kube.AppsV1().DaemonSets(namespace).Update(ctx, ds, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("更新 DaemonSet 失败: %v", err)
@@ -944,7 +1066,7 @@ func daemonSetBeforeDelete(ctx context.Context, current map[string]any) error {
 	if name == "" {
 		return fmt.Errorf("缺少 DaemonSet 名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -956,7 +1078,7 @@ func daemonSetBeforeDelete(ctx context.Context, current map[string]any) error {
 
 func restartDaemonSetAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -978,14 +1100,19 @@ func restartDaemonSetAction(ctx context.Context, a *crud.ActionContext) (map[str
 
 // ---------- Job / CronJob ----------
 
-func buildJobSpec(name, image string) batchv1.JobSpec {
+// buildJobSpec 构造 Job 的 Pod 模板；command 为空时使用镜像默认的入口命令。
+func buildJobSpec(name, image, command string) batchv1.JobSpec {
+	container := corev1.Container{Name: "job", Image: image}
+	if strings.TrimSpace(command) != "" {
+		container.Command = []string{"sh", "-c", strings.TrimSpace(command)}
+	}
 	labels := map[string]string{"app": name}
 	return batchv1.JobSpec{
 		Template: corev1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{Labels: labels},
 			Spec: corev1.PodSpec{
 				RestartPolicy: corev1.RestartPolicyNever,
-				Containers:    []corev1.Container{{Name: "job", Image: image}},
+				Containers:    []corev1.Container{container},
 			},
 		},
 	}
@@ -996,14 +1123,21 @@ func jobBeforeCreate(ctx context.Context, body map[string]any) error {
 	if err != nil {
 		return err
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
 	labels := map[string]string{"app": name}
+	jobSpec := buildJobSpec(name, image, mapString(body, "command", ""))
+	if err := applyWorkloadPodSpec(body, &jobSpec.Template.Spec, &jobSpec.Template.Spec.Containers[0], false); err != nil {
+		return err
+	}
+	if err := applyJobControllerSpec(body, &jobSpec); err != nil {
+		return err
+	}
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
-		Spec:       buildJobSpec(name, image),
+		Spec:       jobSpec,
 	}
 	if _, err := clients.Kube.BatchV1().Jobs(namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -1030,7 +1164,7 @@ func jobBeforeDelete(ctx context.Context, current map[string]any) error {
 	if name == "" {
 		return fmt.Errorf("缺少 Job 名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -1044,7 +1178,7 @@ func jobBeforeDelete(ctx context.Context, current map[string]any) error {
 
 func jobLogsAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -1069,7 +1203,7 @@ func jobLogsAction(ctx context.Context, a *crud.ActionContext) (map[string]any, 
 
 func jobRerunAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -1082,14 +1216,29 @@ func jobRerunAction(ctx context.Context, a *crud.ActionContext) (map[string]any,
 		ObjectMeta: metav1.ObjectMeta{Name: newName, Namespace: namespace, Labels: map[string]string{"app": name, "rerun-of": name}},
 		Spec:       *old.Spec.DeepCopy(),
 	}
-	if _, err := clients.Kube.BatchV1().Jobs(namespace).Create(ctx, newJob, metav1.CreateOptions{}); err != nil {
+	created, err := clients.Kube.BatchV1().Jobs(namespace).Create(ctx, newJob, metav1.CreateOptions{})
+	if err != nil {
 		return nil, fmt.Errorf("重新执行 Job 失败: %v", err)
 	}
-	a.Current["status"] = "Running"
-	a.Current["startedAt"] = crud.Now()
-	a.Current["duration"] = "进行中"
+	// 原 Job 的状态属于它自己，不能被改成“运行中”；只记录最近一次重新执行的 Job 名称。
 	a.Current["lastRerunJob"] = newName
-	return a.Save(ctx)
+	a.Current["lastRerunAt"] = crud.Now()
+	if _, err := a.Save(ctx); err != nil {
+		return nil, err
+	}
+	return map[string]any{"name": name, "newJob": newName, "job": trackGeneratedJob(ctx, a, created, cluster)}, nil
+}
+
+// trackGeneratedJob 为平台新建的 Job 写入一条列表记录，使其立即出现在 Job 列表中。
+func trackGeneratedJob(ctx context.Context, a *crud.ActionContext, job *batchv1.Job, cluster string) map[string]any {
+	row := jobState(job, cluster)
+	row["source"] = "k8s"
+	if _, err := a.Insert(ctx, "workload_jobs", "name", row); err != nil {
+		logger.Printf("[workload] 写入 Job %s 的平台记录失败: %v", job.Name, err)
+	} else {
+		a.Invalidate(ctx, "workload_jobs")
+	}
+	return row
 }
 
 func cronJobBeforeCreate(ctx context.Context, body map[string]any) error {
@@ -1098,19 +1247,29 @@ func cronJobBeforeCreate(ctx context.Context, body map[string]any) error {
 		return err
 	}
 	schedule := mapString(body, "schedule", "0 * * * *")
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
 	labels := map[string]string{"app": name}
+	jobSpec := buildJobSpec(name, image, mapString(body, "command", ""))
+	if err := applyWorkloadPodSpec(body, &jobSpec.Template.Spec, &jobSpec.Template.Spec.Containers[0], false); err != nil {
+		return err
+	}
+	if err := applyJobControllerSpec(body, &jobSpec); err != nil {
+		return err
+	}
 	cj := &batchv1.CronJob{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
 		Spec: batchv1.CronJobSpec{
 			Schedule: schedule,
 			JobTemplate: batchv1.JobTemplateSpec{
-				Spec: buildJobSpec(name, image),
+				Spec: jobSpec,
 			},
 		},
+	}
+	if err := applyCronJobControllerSpec(body, &cj.Spec); err != nil {
+		return err
 	}
 	if _, err := clients.Kube.BatchV1().CronJobs(namespace).Create(ctx, cj, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -1133,7 +1292,7 @@ func cronJobBeforeUpdate(ctx context.Context, id uint64, current, body map[strin
 		return err
 	}
 	schedule := mapString(merged, "schedule", "0 * * * *")
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -1144,6 +1303,15 @@ func cronJobBeforeUpdate(ctx context.Context, id uint64, current, body map[strin
 	cj.Spec.Schedule = schedule
 	if len(cj.Spec.JobTemplate.Spec.Template.Spec.Containers) > 0 {
 		cj.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image = image
+		if err := applyWorkloadPodSpec(body, &cj.Spec.JobTemplate.Spec.Template.Spec, &cj.Spec.JobTemplate.Spec.Template.Spec.Containers[0], true); err != nil {
+			return err
+		}
+	}
+	if err := applyJobControllerSpec(body, &cj.Spec.JobTemplate.Spec); err != nil {
+		return err
+	}
+	if err := applyCronJobControllerSpec(body, &cj.Spec); err != nil {
+		return err
 	}
 	updated, err := clients.Kube.BatchV1().CronJobs(namespace).Update(ctx, cj, metav1.UpdateOptions{})
 	if err != nil {
@@ -1162,7 +1330,7 @@ func cronJobBeforeDelete(ctx context.Context, current map[string]any) error {
 	if name == "" {
 		return fmt.Errorf("缺少 CronJob 名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -1176,7 +1344,7 @@ func cronJobBeforeDelete(ctx context.Context, current map[string]any) error {
 
 func cronJobTriggerAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -1204,12 +1372,19 @@ func cronJobTriggerAction(ctx context.Context, a *crud.ActionContext) (map[strin
 	}
 	a.Current["lastRun"] = crud.Now()
 	a.Current["lastManualJob"] = jobName
-	return a.Save(ctx)
+	if _, err := a.Save(ctx); err != nil {
+		return nil, err
+	}
+	created, _ := clients.Kube.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
+	if created != nil {
+		trackGeneratedJob(ctx, a, created, cluster)
+	}
+	return a.Current, nil
 }
 
 func cronJobToggleAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -1230,7 +1405,7 @@ func cronJobToggleAction(ctx context.Context, a *crud.ActionContext) (map[string
 // ---------- Namespace ----------
 
 func listKubeNamespaces(ctx context.Context, cluster string) ([]string, error) {
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -1246,9 +1421,41 @@ func listKubeNamespaces(ctx context.Context, cluster string) ([]string, error) {
 	return names, nil
 }
 
-// applyWorkloadYAML 通过 client-go 解析并 server-side apply 多文档 YAML，
-// 不再由前端正则提取少数字段后伪造资源摘要。
+// applyWorkloadYAML 通过 client-go 解析并 server-side apply 多文档 YAML。
+// 先解析并校验全部文档，再逐个应用：任何一份文档不合法都不会触碰集群。
+// 非管理员只能应用命名空间级、不可提权的常规资源（集群级资源与 RBAC 等仅管理员可应用）。
+func workloadProjectPolicyKind(kind string) bool {
+	return strings.EqualFold(strings.TrimSpace(kind), "ResourceQuota") ||
+		strings.EqualFold(strings.TrimSpace(kind), "LimitRange")
+}
+
+func workloadProjectPolicyGuard(kind, name string, object map[string]any) error {
+	if !workloadProjectPolicyKind(kind) {
+		return nil
+	}
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, "kcloude-project-") || strings.HasPrefix(name, "kcloude-container-default-") {
+		return fmt.Errorf("%s %s 由 Project 配额与默认 LimitRange 控制器管理，请通过项目配额配置修改", kind, name)
+	}
+	metadata, _ := object["metadata"].(map[string]any)
+	if labels, ok := metadata["labels"].(map[string]any); ok {
+		if _, exists := labels["kcloude.io/project-id"]; exists {
+			return fmt.Errorf("%s %s 由 Project 配额控制器管理，不能通过 YAML 入口修改", kind, name)
+		}
+		if _, exists := labels["kcloude.io/quota-scope"]; exists {
+			return fmt.Errorf("%s %s 由 Project 配额控制器管理，不能通过 YAML 入口修改", kind, name)
+		}
+	}
+	if annotations, ok := metadata["annotations"].(map[string]any); ok {
+		if _, exists := annotations["field.cattle.io/resourceQuota"]; exists {
+			return fmt.Errorf("%s %s 携带 Project 配额请求注解，不能通过 YAML 入口修改", kind, name)
+		}
+	}
+	return nil
+}
+
 func applyWorkloadYAML(ctx context.Context, c *app.RequestContext) {
+	ctx = middleware.WithIdentityGroups(ctx, string(c.GetHeader(middleware.HeaderAuthUser)), middleware.RolesFromRequest(c), middleware.GroupsFromRequest(c))
 	var body struct {
 		YAML    string `json:"yaml"`
 		Cluster string `json:"cluster"`
@@ -1259,14 +1466,21 @@ func applyWorkloadYAML(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	cluster := strings.TrimSpace(body.Cluster)
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		response.Fail(c, http.StatusBadRequest, "连接集群失败: "+err.Error())
 		return
 	}
+	type manifest struct {
+		kind, apiVersion, name, namespace string
+		resourceName                      string
+		namespaced                        bool
+		group, version                    string
+		obj                               map[string]any
+	}
 	decoder := yaml.NewYAMLOrJSONDecoder(strings.NewReader(body.YAML), 4096)
-	applied := 0
-	results := make([]string, 0)
+	manifests := make([]manifest, 0)
+	discoveryCache := map[string][]metav1.APIResource{}
 	for {
 		var obj map[string]any
 		if err := decoder.Decode(&obj); err != nil {
@@ -1296,19 +1510,27 @@ func applyWorkloadYAML(ctx context.Context, c *app.RequestContext) {
 			response.Fail(c, http.StatusForbidden, "系统命名空间不允许通过 YAML 导入")
 			return
 		}
-		gv := apiVersion
+		if err := workloadProjectPolicyGuard(kind, name, obj); err != nil {
+			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
 		group, version := "", apiVersion
 		if i := strings.Index(apiVersion, "/"); i >= 0 {
 			group, version = apiVersion[:i], apiVersion[i+1:]
 		}
-		discovery, err := clients.Kube.Discovery().ServerResourcesForGroupVersion(gv)
-		if err != nil {
-			response.Fail(c, http.StatusBadRequest, fmt.Sprintf("集群不支持 %s: %v", apiVersion, err))
-			return
+		apiResources, cached := discoveryCache[apiVersion]
+		if !cached {
+			discovery, err := clients.Kube.Discovery().ServerResourcesForGroupVersion(apiVersion)
+			if err != nil {
+				response.Fail(c, http.StatusBadRequest, fmt.Sprintf("集群不支持 %s: %v", apiVersion, err))
+				return
+			}
+			apiResources = discovery.APIResources
+			discoveryCache[apiVersion] = apiResources
 		}
 		var resourceName string
 		namespaced := true
-		for _, res := range discovery.APIResources {
+		for _, res := range apiResources {
 			if res.Kind == kind && !strings.Contains(res.Name, "/") {
 				resourceName = res.Name
 				namespaced = res.Namespaced
@@ -1320,24 +1542,75 @@ func applyWorkloadYAML(ctx context.Context, c *app.RequestContext) {
 			return
 		}
 		delete(obj, "status")
-		payload, _ := json.Marshal(obj)
+		manifests = append(manifests, manifest{
+			kind: kind, apiVersion: apiVersion, name: name, namespace: namespace,
+			resourceName: resourceName, namespaced: namespaced, group: group, version: version, obj: obj,
+		})
+	}
+	if len(manifests) == 0 {
+		response.Fail(c, http.StatusBadRequest, "YAML 中没有可应用的资源")
+		return
+	}
+	if !middleware.IsAdminRequest(c) {
+		for _, m := range manifests {
+			if reason := kubeclient.RestrictedManifestReason(m.kind, m.namespaced); reason != "" {
+				response.Fail(c, http.StatusForbidden, fmt.Sprintf("拒绝应用 %s %s：%s", m.kind, m.name, reason))
+				return
+			}
+		}
+	}
+	applied := 0
+	results := make([]string, 0, len(manifests))
+	for _, m := range manifests {
+		payload, _ := json.Marshal(m.obj)
 		force := true
 		options := metav1.PatchOptions{FieldManager: "kcloudde-yaml", Force: &force}
-		gvr := schema.GroupVersionResource{Group: group, Version: version, Resource: resourceName}
-		if namespaced {
-			_, err = clients.Dynamic.Resource(gvr).Namespace(namespace).Patch(ctx, name, types.ApplyPatchType, payload, options)
+		gvr := schema.GroupVersionResource{Group: m.group, Version: m.version, Resource: m.resourceName}
+		if workloadProjectPolicyKind(m.kind) {
+			var getErr error
+			if m.namespaced {
+				existing, err := clients.Dynamic.Resource(gvr).Namespace(m.namespace).Get(ctx, m.name, metav1.GetOptions{})
+				if err == nil {
+					getErr = workloadProjectPolicyGuard(m.kind, m.name, existing.Object)
+				} else if !apierrors.IsNotFound(err) {
+					getErr = err
+				}
+			} else {
+				existing, err := clients.Dynamic.Resource(gvr).Get(ctx, m.name, metav1.GetOptions{})
+				if err == nil {
+					getErr = workloadProjectPolicyGuard(m.kind, m.name, existing.Object)
+				} else if !apierrors.IsNotFound(err) {
+					getErr = err
+				}
+			}
+			if getErr != nil {
+				response.Fail(c, http.StatusForbidden, getErr.Error())
+				return
+			}
+		}
+		if m.namespaced {
+			_, err = clients.Dynamic.Resource(gvr).Namespace(m.namespace).Patch(ctx, m.name, types.ApplyPatchType, payload, options)
 		} else {
-			_, err = clients.Dynamic.Resource(gvr).Patch(ctx, name, types.ApplyPatchType, payload, options)
+			_, err = clients.Dynamic.Resource(gvr).Patch(ctx, m.name, types.ApplyPatchType, payload, options)
 		}
 		if err != nil {
-			response.Fail(c, http.StatusBadRequest, fmt.Sprintf("应用 %s/%s 失败: %v", kind, name, err))
-			return
+			response.Fail(c, http.StatusBadRequest, fmt.Sprintf("应用 %s %s/%s 失败（其前 %d 个已应用）: %v", m.kind, m.namespace, m.name, applied, err))
+			break
 		}
 		applied++
-		results = append(results, fmt.Sprintf("%s %s/%s", kind, namespace, name))
+		if m.namespaced {
+			results = append(results, fmt.Sprintf("%s %s/%s", m.kind, m.namespace, m.name))
+		} else {
+			results = append(results, fmt.Sprintf("%s %s", m.kind, m.name))
+		}
 	}
 	if applied == 0 {
-		response.Fail(c, http.StatusBadRequest, "YAML 中没有可应用的资源")
+		return
+	}
+	// 触发一次后台同步，让平台列表尽快反映 YAML 导入的真实结果。
+	kubeclient.TriggerClusterSync(cluster)
+	if applied < len(manifests) {
+		response.Fail(c, http.StatusBadRequest, fmt.Sprintf("已应用 %d 个资源，其余 %d 个失败：%s", applied, len(manifests)-applied, strings.Join(results, "、")))
 		return
 	}
 	response.OK(c, map[string]any{"applied": applied, "resources": results})

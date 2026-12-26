@@ -20,6 +20,8 @@ import (
 
 var obsES *search.Client
 var obsProducer *mq.Producer
+var obsDB *sql.DB
+var obsCache *cache.Client
 
 func textOr(v any, fallback string) string {
 	s := strings.TrimSpace(fmt.Sprint(v))
@@ -56,6 +58,18 @@ func consumeAlertEvent(ctx context.Context, conn *sql.DB, cacheClient *cache.Cli
 	var existing uint64
 	err := conn.QueryRowContext(ctx, "SELECT id FROM `observability_alert_events` WHERE name = ? LIMIT 1", eventID).Scan(&existing)
 	if err == nil {
+		// 评估器用同一条事件 id 发送恢复消息：已有事件只更新状态，不重复插入。
+		if textOr(payload["status"], "Firing") == "Resolved" {
+			if _, err := conn.ExecContext(ctx,
+				"UPDATE `observability_alert_events` SET data = JSON_SET(data, '$.status', 'Resolved', '$.resolvedAt', ?) WHERE id = ?",
+				textOr(payload["resolvedAt"], crud.Now()), existing,
+			); err != nil {
+				return err
+			}
+			if cacheClient != nil {
+				cacheClient.Bump(ctx, "kcloudde:crud:observability_alert_events:ver")
+			}
+		}
 		return nil
 	}
 	if err != sql.ErrNoRows {
@@ -95,8 +109,17 @@ func (c kafkaConsumers) Close() {
 
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	cacheClient := cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0)
+	obsDB = conn
+	obsCache = cacheClient
 
 	h.POST("/internal/logs", logIngestHandler(conn, cacheClient, obsES))
+	registerObservabilityStackRoutes(h)
+	registerMonitoringQueryRoutes(h)
+	registerMonitoringResourceRoutes(h)
+	registerAlertmanagerRoutes(h)
+	registerLoggingResourceRoutes(h)
+	registerEventsCenterRoutes(h)
+	startAlertmanagerPolling(context.Background(), conn, cacheClient)
 
 	alertTopic := config.Get("KCLOUDE_ALERT_TOPIC", "kcloudde.alerts")
 	alertConsumer := mq.NewConsumer(config.GetList("KAFKA_BROKERS"), alertTopic, func(raw []byte) error {
@@ -149,131 +172,47 @@ func main() {
 			Name:          "alert-rules",
 			Table:         "observability_alert_rules",
 			NameField:     "name",
-			Search:        []string{"name", "cluster", "expr", "severity", "channel", "status"},
-			Filter:        []string{"cluster", "severity", "status"},
+			Search:        []string{"name", "cluster", "namespace", "expr", "severity", "channel", "status", "engine"},
+			Filter:        []string{"cluster", "namespace", "severity", "status", "engine"},
 			Sort:          []string{"name", "lastTriggered", "severity"},
 			ClusterScoped: true,
+			BeforeCreate: func(_ context.Context, body map[string]any) error {
+				prepareLocalAlertRuleCreate(body)
+				return nil
+			},
+			BeforeUpdate: func(ctx context.Context, _ uint64, current, body map[string]any) error {
+				prepareLocalAlertRuleUpdate(current, body)
+				return syncUpdatedPrometheusAlertRule(ctx, current, body)
+			},
+			BeforeDelete: func(ctx context.Context, current map[string]any) error {
+				return deleteSyncedPrometheusAlertRule(ctx, current)
+			},
 			Actions: map[string]crud.ActionFunc{
 				"test":    alertRuleTestAction,
 				"silence": alertRuleSilenceAction,
+				"sync":    alertRuleSyncAction,
+				"unsync":  alertRuleUnsyncAction,
 			},
 		},
 		{
-			Name:          "alert-events",
-			Table:         "observability_alert_events",
-			NameField:     "id",
-			Search:        []string{"rule", "target", "cluster", "severity", "status", "value"},
-			Filter:        []string{"status", "severity", "cluster"},
-			Sort:          []string{"time", "id", "severity"},
-			Numeric:       []string{"id"},
+			Name:      "alert-events",
+			Table:     "observability_alert_events",
+			NameField: "id",
+			Search:    []string{"rule", "target", "cluster", "severity", "status", "value"},
+			Filter:    []string{"status", "severity", "cluster"},
+			Sort:      []string{"time", "id", "severity"},
+			Numeric:   []string{"id"},
+			// 告警事件默认按时间倒序，最新告警排在最前。
+			DefaultSort:   "time",
+			DefaultOrder:  "descend",
 			ClusterScoped: true,
 			Actions: map[string]crud.ActionFunc{
-				"related-logs": func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-					logCluster := textOr(a.Current["cluster"], "")
-					query := "SELECT data FROM `observability_logs` ORDER BY id DESC LIMIT 1000"
-					args := []any{}
-					if logCluster != "" && logCluster != "全局" {
-						query = "SELECT data FROM `observability_logs` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')) = ? ORDER BY id DESC LIMIT 1000"
-						args = append(args, logCluster)
-					}
-					rows, err := a.DB.QueryContext(ctx, query, args...)
-					if err != nil {
-						return nil, fmt.Errorf("查询日志失败: %w", err)
-					}
-					defer rows.Close()
-					rule := fmt.Sprint(a.Current["rule"])
-					target := fmt.Sprint(a.Current["target"])
-					token := target
-					if i := strings.LastIndex(token, "/"); i >= 0 {
-						token = token[i+1:]
-					}
-					token = strings.ToLower(strings.TrimSpace(token))
-					direct := make([]string, 0)
-					fallback := make([]string, 0)
-					eventTime := textOr(a.Current["time"], "")
-					windowStart := ""
-					if t, parseErr := time.Parse("2006-01-02 15:04:05", eventTime); parseErr == nil {
-						windowStart = t.Add(-10 * time.Minute).Format("2006-01-02 15:04:05")
-					}
-					for rows.Next() {
-						var raw []byte
-						if err := rows.Scan(&raw); err != nil {
-							continue
-						}
-						var log map[string]any
-						if err := json.Unmarshal(raw, &log); err != nil {
-							continue
-						}
-						parts := make([]string, 0, 4)
-						for _, key := range []string{"time", "level", "pod", "msg"} {
-							if v := fmt.Sprint(log[key]); v != "<nil>" && v != "" {
-								parts = append(parts, v)
-							}
-						}
-						line := strings.Join(parts, " ")
-						haystack := strings.ToLower(line)
-						logTime := textOr(log["time"], "")
-						if windowStart != "" && logTime != "" && logTime < windowStart {
-							continue
-						}
-						level := strings.ToUpper(fmt.Sprint(log["level"]))
-						if token != "" && strings.Contains(haystack, token) {
-							direct = append(direct, line)
-						} else if level == "ERROR" || level == "WARN" {
-							fallback = append(fallback, line)
-						}
-					}
-					if err := rows.Err(); err != nil {
-						return nil, fmt.Errorf("读取日志失败: %w", err)
-					}
-					lines := direct
-					if len(lines) == 0 {
-						lines = fallback
-					}
-					if len(lines) > 50 {
-						lines = lines[:50]
-					}
-					if len(lines) == 0 {
-						lines = []string{"未找到与该告警关联的日志记录"}
-					}
-					return map[string]any{
-						"name":   rule,
-						"rule":   rule,
-						"target": target,
-						"lines":  lines,
-					}, nil
-				},
-				"silence": func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-					a.Current["status"] = "Resolved"
-					a.Current["silencedUntil"] = time.Now().Add(time.Hour).Format("2006-01-02 15:04:05")
-					return a.Save(ctx)
-				},
-				"ack": func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-					a.Current["acked"] = true
-					a.Current["ackAt"] = crud.Now()
-					return a.Save(ctx)
-				},
+				"related-logs": alertEventRelatedLogsAction,
+				"silence":      alertEventSilenceAction,
+				"ack":          alertEventAckAction,
 			},
 		},
-		{
-			Name:          "logs",
-			Table:         "observability_logs",
-			NameField:     "pod",
-			Search:        []string{"pod", "level", "msg", "time", "cluster"},
-			Filter:        []string{"level", "pod", "cluster"},
-			Sort:          []string{"time", "level", "pod", "cluster"},
-			ClusterScoped: true,
-			ExternalList: func(ctx context.Context, q crud.ListQuery) (crud.ListResult, bool, error) {
-				if es == nil {
-					return crud.ListResult{}, false, nil
-				}
-				rows, total, err := es.SearchLogs(ctx, q.Keyword, q.Filters, (q.Page-1)*q.PageSize, q.PageSize, q.SortField, q.SortOrder)
-				if err != nil {
-					return crud.ListResult{}, false, err
-				}
-				return crud.ListResult{Rows: rows, Total: total}, true, nil
-			},
-		},
+		logsResource(es),
 	}
 
 	if err := crud.Serve("observability", "127.0.0.1:9007", resources, start); err != nil {

@@ -1,32 +1,43 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
 
 	"kcloude/kcloude-api/kitex_gen/common"
+	"kcloude/kcloude-common/auth"
+	"kcloude/kcloude-common/config"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/response"
 )
 
+// StatusMFARequired 表示平台强制 MFA 而用户尚未绑定，只能访问个人中心完成绑定。
+const StatusMFARequired = auth.StatusMFARequired
+
 // readOnlyPostActions 走 POST 但只读取信息的动作，允许非管理员调用。
+// 有副作用或可能暴露敏感内容的动作（terminal/values/diff 等）不在此列，需要对应模块的写权限。
 var readOnlyPostActions = map[string]bool{
 	"yaml":         true,
 	"logs":         true,
 	"events":       true,
-	"terminal":     true,
-	"diff":         true,
-	"values":       true,
 	"history":      true,
 	"test":         true,
 	"report":       true,
 	"related-logs": true,
 	"tls":          true,
 	"selfcheck":    true,
+	"data":         true,
+	"references":   true,
+	"info":         true,
 }
 
 // developerWritePrefixes 是 developer 角色允许写的业务模块。
@@ -38,6 +49,17 @@ var developerWritePrefixes = []string{
 	"/api/ops/",
 	"/api/delivery/",
 	"/api/operation/",
+}
+
+// adminOnlyReadPrefixes 中的只读接口仅管理员可访问，避免普通用户枚举用户、角色、检查项与令牌信息。
+var adminOnlyReadPrefixes = []string{
+	"/api/security/users",
+	"/api/security/roles",
+	"/api/security/tenants",
+	"/api/security/checks",
+	"/api/system/tokens",
+	"/api/system/webhook-config",
+	"/api/system/settings/",
 }
 
 func hasAnyRole(u *common.UserInfo, names ...string) bool {
@@ -62,10 +84,6 @@ func isDeveloper(u *common.UserInfo) bool {
 	return hasAnyRole(u, "developer")
 }
 
-func isViewer(u *common.UserInfo) bool {
-	return hasAnyRole(u, "viewer", "readonly")
-}
-
 var modulePermissionAliases = map[string][]string{
 	"cluster":       {"cluster", "集群"},
 	"workload":      {"workload", "工作负载"},
@@ -78,6 +96,21 @@ var modulePermissionAliases = map[string][]string{
 	"operation":     {"operation", "运营", "账单", "工单"},
 }
 
+// readOnlyRoleMarkers 是自定义角色名中表示只读的字样；命中的角色永不获得写权限。
+var readOnlyRoleMarkers = []string{"只读", "readonly", "read-only", "read only", "reader", "viewer", "访客", "观察"}
+
+// roleIsReadOnly 判断自定义角色名是否声明为只读。
+func roleIsReadOnly(role string) bool {
+	role = strings.ToLower(strings.TrimSpace(role))
+	for _, marker := range readOnlyRoleMarkers {
+		if strings.Contains(role, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// moduleWriteAllowed 判断自定义角色（按角色名中的模块名约定）是否可写该模块。
 func moduleWriteAllowed(u *common.UserInfo, module string) bool {
 	if isAdmin(u) {
 		return true
@@ -90,7 +123,8 @@ func moduleWriteAllowed(u *common.UserInfo, module string) bool {
 		}
 	}
 	for _, role := range u.Roles {
-		if strings.EqualFold(strings.TrimSpace(role), "viewer") || strings.EqualFold(strings.TrimSpace(role), "readonly") {
+		role = strings.TrimSpace(role)
+		if role == "" || isDeveloper(u) && strings.EqualFold(role, "developer") {
 			continue
 		}
 		if roleAllowsModuleWrite(role, module) {
@@ -100,27 +134,17 @@ func moduleWriteAllowed(u *common.UserInfo, module string) bool {
 	return false
 }
 
+// roleAllowsModuleWrite 按角色名约定判断写权限：角色名包含模块名且未声明只读（如「工作负载读写」）即可写。
 func roleAllowsModuleWrite(role, module string) bool {
-	role = strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(role), "只读", ""), "读写", ""))
+	if roleIsReadOnly(role) {
+		return false
+	}
+	role = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(role), "读写", ""))
 	aliases := modulePermissionAliases[module]
 	for _, alias := range aliases {
 		if strings.Contains(role, strings.ToLower(alias)) {
 			return true
 		}
-	}
-	return false
-}
-
-func roleAllowsWrite(u *common.UserInfo) bool {
-	if isAdmin(u) || isDeveloper(u) {
-		return true
-	}
-	for _, role := range u.Roles {
-		lower := strings.ToLower(strings.TrimSpace(role))
-		if lower == "viewer" || lower == "readonly" || strings.Contains(lower, "只读") || strings.Contains(lower, "read") && !strings.Contains(lower, "读写") && !strings.Contains(lower, "write") {
-			continue
-		}
-		return true
 	}
 	return false
 }
@@ -133,13 +157,31 @@ func isReadOnlyPostAction(path string) bool {
 	return readOnlyPostActions[parts[4]]
 }
 
+func hasAnyPrefix(path string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// mfaEnrollmentPath 判断是否为绑定 MFA 期间唯一允许访问的个人中心接口。
+func mfaEnrollmentPath(method, path string) bool {
+	if (method == http.MethodGet || method == http.MethodPut) && path == "/api/security/profile" {
+		return true
+	}
+	return method == http.MethodPost &&
+		(strings.HasPrefix(path, "/api/security/profile/mfa/") || path == "/api/security/profile/logout")
+}
+
 // restrictedClusters 解析用户的集群白名单；返回 restricted=false 表示可访问全部集群。
 func restrictedClusters(u *common.UserInfo) (map[string]bool, bool) {
 	if u == nil {
 		return nil, true
 	}
 	raw := strings.TrimSpace(u.Clusters)
-	if raw == "" || raw == "全部" || raw == "*" || raw == "all" {
+	if raw == "" || raw == "全部" || raw == "*" || strings.EqualFold(raw, "all") {
 		return nil, false
 	}
 	allowed := map[string]bool{}
@@ -157,6 +199,7 @@ func restrictedClusters(u *common.UserInfo) (map[string]bool, bool) {
 }
 
 // isClusterScopedPath 判断请求是否作用于某个具体集群的数据。
+// 集群范围必须与前端 isClusterScoped 保持一致，否则集群受限用户会因缺少 cluster 参数被拒绝。
 func isClusterScopedPath(path string) bool {
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if len(parts) < 3 || parts[0] != "api" {
@@ -166,9 +209,15 @@ func isClusterScopedPath(path string) bool {
 	if module == "cluster" {
 		return resource == "nodes" || resource == "ops"
 	}
+	if module == "workload" && resource == "catalog-repos" {
+		return false
+	}
 	switch module {
-	case "workload", "network", "storage", "config", "observability", "ops", "delivery", "operation":
+	case "workload", "network", "storage", "config", "observability", "ops", "delivery":
 		return true
+	case "operation":
+		// 账单、工单与计量刷新是平台级操作；只有成本行归属具体集群。
+		return resource == "cost-rows"
 	}
 	return false
 }
@@ -233,48 +282,136 @@ func (gw *Gateway) authorize(ctx context.Context, c *app.RequestContext) {
 		}
 	}
 
-	if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
-		c.Next(ctx)
-		return
-	}
-	if method == http.MethodPut && path == "/api/security/profile" {
-		c.Next(ctx)
-		return
-	}
-	if method == http.MethodPost && strings.HasPrefix(path, "/api/security/profile/mfa/") {
-		c.Next(ctx)
-		return
-	}
-	if method == http.MethodPost && path == "/api/security/profile/logout" {
-		c.Next(ctx)
-		return
-	}
-	if method == http.MethodPost && isReadOnlyPostAction(path) {
-		c.Next(ctx)
-		return
-	}
-	if isAdmin(u) {
-		c.Next(ctx)
-		return
-	}
-	// 集群导入 kubeconfig 属于敏感操作，仅管理员可执行。
-	if path == "/api/cluster/import-kubeconfig" {
-		response.Fail(c, http.StatusForbidden, "需要管理员权限")
+	// 平台强制 MFA 且用户尚未绑定：只放行个人中心相关接口。
+	if u.Status == StatusMFARequired && !mfaEnrollmentPath(method, path) {
+		response.Fail(c, http.StatusForbidden, "平台要求绑定多因素认证（MFA），请先在个人中心完成绑定")
 		c.Abort()
 		return
 	}
-	parts := strings.Split(strings.Trim(path, "/"), "/")
-	module := ""
-	if len(parts) >= 2 && parts[0] == "api" {
-		module = parts[1]
+
+	decision, err := gw.authorizeRBAC(ctx, u, method, path, c)
+	if err != nil {
+		logger.Printf("[gateway] RBAC 授权服务调用失败: %v", err)
+		response.Fail(c, http.StatusServiceUnavailable, "权限服务暂不可用")
+		c.Abort()
+		return
 	}
-	if module != "" && moduleWriteAllowed(u, module) {
-		// 安全模块的系统级写操作仍然要求管理员；业务模块按 developer/自定义角色权限放行。
-		if module != "security" && module != "system" {
-			c.Next(ctx)
-			return
+	if !decision.Allowed {
+		reason := decision.Reason
+		if reason == "" {
+			reason = "当前角色无权执行该操作"
 		}
+		response.Fail(c, http.StatusForbidden, reason)
+		c.Abort()
+		return
 	}
-	response.Fail(c, http.StatusForbidden, "当前角色无权执行该操作")
-	c.Abort()
+	c.Set("rbacDecision", decision)
+	c.Next(ctx)
+}
+
+type rbacDecision struct {
+	Allowed       bool     `json:"allowed"`
+	Admin         bool     `json:"admin"`
+	AllClusters   bool     `json:"allClusters"`
+	Clusters      []string `json:"clusters"`
+	AllNamespaces bool     `json:"allNamespaces"`
+	Namespaces    []string `json:"namespaces"`
+	Groups        []string `json:"groups"`
+	Reason        string   `json:"reason"`
+}
+
+func (gw *Gateway) authorizeRBAC(ctx context.Context, u *common.UserInfo, method, path string, c *app.RequestContext) (*rbacDecision, error) {
+	target := strings.TrimRight(gw.Services["security"], "/")
+	if target == "" {
+		return nil, fmt.Errorf("security service not configured")
+	}
+	cluster := strings.TrimSpace(string(c.Query("cluster")))
+	if cluster == "" {
+		cluster = bodyCluster(c)
+	}
+	namespace := strings.TrimSpace(string(c.Query("namespace")))
+	if namespace == "" {
+		namespace = bodyField(c, "namespace")
+	}
+	projectID := bodyField(c, "projectId")
+	if projectID == "" {
+		projectID = strings.TrimSpace(string(c.Query("projectId")))
+	}
+	var projectIDValue uint64
+	_, _ = fmt.Sscan(projectID, &projectIDValue)
+	rawBody, _ := c.Body()
+	payload, _ := json.Marshal(map[string]any{
+		"actor":          u.Username,
+		"legacyRoles":    u.Roles,
+		"legacyClusters": u.Clusters,
+		"method":         method,
+		"path":           path,
+		"cluster":        cluster,
+		"namespace":      namespace,
+		"projectId":      projectIDValue,
+		"workspace":      workspaceForAuthorization(string(c.Query("workspace")), rawBody),
+	})
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target+"/internal/rbac/authorize", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+	resp, err := gw.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	var parsed struct {
+		Code    int          `json:"code"`
+		Message string       `json:"message"`
+		Data    rbacDecision `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("解析 RBAC 响应失败: %w", err)
+	}
+	if resp.StatusCode >= 300 || parsed.Code != 0 {
+		return nil, fmt.Errorf("RBAC 服务返回错误: %s", parsed.Message)
+	}
+	return &parsed.Data, nil
+}
+
+func workspaceForAuthorization(query string, rawBody []byte) string {
+	if workspace := strings.TrimSpace(query); workspace != "" {
+		return workspace
+	}
+	if len(rawBody) == 0 {
+		return ""
+	}
+	body := map[string]any{}
+	if json.Unmarshal(rawBody, &body) != nil || body == nil {
+		return ""
+	}
+	value, ok := body["workspace"]
+	if !ok || value == nil {
+		return ""
+	}
+	workspace := strings.TrimSpace(fmt.Sprint(value))
+	if workspace == "<nil>" {
+		return ""
+	}
+	return workspace
+}
+
+func bodyField(c *app.RequestContext, key string) string {
+	raw, err := c.Body()
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var body map[string]any
+	if json.Unmarshal(raw, &body) != nil {
+		return ""
+	}
+	if v, ok := body[key]; ok && v != nil {
+		return strings.TrimSpace(fmt.Sprint(v))
+	}
+	return ""
 }

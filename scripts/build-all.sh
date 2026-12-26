@@ -12,7 +12,7 @@ modules=(kcloude-*)
 for dir in "${modules[@]}"; do
   [ -f "$dir/go.mod" ] || continue
   echo "==> $dir: go build ./..."
-  if [ -d "$dir/cmd/server" ]; then
+  if [ -d "$dir/cmd" ]; then
     (cd "$dir" && go build -o "$BUILD_DIR/" ./...)
   else
     (cd "$dir" && go build ./...)

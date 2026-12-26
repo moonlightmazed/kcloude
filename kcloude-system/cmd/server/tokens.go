@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +57,9 @@ func listTokenEntries(ctx context.Context, conn *sql.DB) ([]map[string]any, erro
 		if err := json.Unmarshal(raw, &data); err != nil {
 			continue
 		}
+		if kind := valueString(data["kind"]); kind != "" && kind != "api" {
+			continue
+		}
 		data["_id"] = id
 		// 防止历史/异常数据泄露哈希
 		delete(data, "tokenHash")
@@ -63,16 +68,29 @@ func listTokenEntries(ctx context.Context, conn *sql.DB) ([]map[string]any, erro
 	return out, rows.Err()
 }
 
+// validateTokenExpiry 解析 Token 有效期：绝对日期（YYYY-MM-DD）、相对天数（7 天 / 30d）或“永不”。
 func validateTokenExpiry(raw string) (string, error) {
 	expires := strings.TrimSpace(raw)
 	if expires == "" || expires == "永不" || expires == "-" {
 		return "永不", nil
 	}
-	if _, err := time.Parse("2006-01-02", expires); err != nil {
-		return "", fmt.Errorf("到期时间格式应为 YYYY-MM-DD 或 永不")
+	if t, err := time.Parse("2006-01-02", expires); err == nil {
+		if t.Before(time.Now()) {
+			return "", fmt.Errorf("到期时间不能早于今天")
+		}
+		return expires, nil
 	}
-	return expires, nil
+	if m := tokenExpiryDaysPattern.FindStringSubmatch(strings.ToLower(expires)); m != nil {
+		days, err := strconv.Atoi(m[1])
+		if err != nil || days <= 0 {
+			return "", fmt.Errorf("有效期天数必须大于 0")
+		}
+		return time.Now().AddDate(0, 0, days).Format("2006-01-02"), nil
+	}
+	return "", fmt.Errorf("有效期格式应为 YYYY-MM-DD、N 天（如 30 天）或 永不")
 }
+
+var tokenExpiryDaysPattern = regexp.MustCompile(`^(\d+)\s*(天|日|d)$`)
 
 func tokenListHandler(conn *sql.DB) app.HandlerFunc {
 	return func(ctx context.Context, c *app.RequestContext) {
@@ -124,6 +142,7 @@ func tokenCreateHandler(conn *sql.DB, invalidate func(context.Context)) app.Hand
 		}
 		entry := map[string]any{
 			"name":      name,
+			"kind":      "api",
 			"token":     preview,
 			"scope":     scope,
 			"clusters":  clusters,
@@ -161,9 +180,9 @@ func tokenRevokeHandler(conn *sql.DB, invalidate func(context.Context)) app.Hand
 		var id uint64
 		var raw []byte
 		if idRaw != "" {
-			err = conn.QueryRowContext(ctx, "SELECT id, data FROM `system_token_secrets` WHERE id = ?", idRaw).Scan(&id, &raw)
+			err = conn.QueryRowContext(ctx, "SELECT id, data FROM `system_token_secrets` WHERE id = ? AND (JSON_EXTRACT(data, '$.kind') IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.kind')) = 'api')", idRaw).Scan(&id, &raw)
 		} else {
-			err = conn.QueryRowContext(ctx, "SELECT id, data FROM `system_token_secrets` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.token')) = ? LIMIT 1", tokenPreview).Scan(&id, &raw)
+			err = conn.QueryRowContext(ctx, "SELECT id, data FROM `system_token_secrets` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.token')) = ? AND (JSON_EXTRACT(data, '$.kind') IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.kind')) = 'api') LIMIT 1", tokenPreview).Scan(&id, &raw)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			response.Fail(c, http.StatusNotFound, "API Token 不存在")
@@ -223,6 +242,10 @@ func verifyTokenInternalHandler(conn *sql.DB) app.HandlerFunc {
 			response.Fail(c, http.StatusInternalServerError, "API Token 数据异常")
 			return
 		}
+		if kind := valueString(data["kind"]); kind != "" && kind != "api" {
+			response.Fail(c, http.StatusUnauthorized, "kubeconfig Token 不能用于平台 API 认证")
+			return
+		}
 		if valueString(data["status"]) != "Active" {
 			response.Fail(c, http.StatusUnauthorized, "令牌已吊销")
 			return
@@ -235,14 +258,22 @@ func verifyTokenInternalHandler(conn *sql.DB) app.HandlerFunc {
 		}
 		scope := valueString(data["scope"])
 		roles := []string{}
-		if scope == "*" || strings.Contains(strings.ToLower(scope), "admin") {
-			roles = []string{"platform-admin"}
-		} else {
-			for _, part := range strings.FieldsFunc(scope, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
-				if part = strings.TrimSpace(part); part != "" {
-					roles = append(roles, part)
-				}
+		// scope 按完整词匹配：包含逗号/空格分隔的多个角色，"admin"/"*" 表示管理员。
+		// 不能用 strings.Contains(scope, "admin")，否则 "non-admin" 之类的范围也会被当成管理员。
+		for _, part := range strings.FieldsFunc(scope, func(r rune) bool { return r == ',' || r == '，' || r == ' ' || r == ';' }) {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
 			}
+			if part == "*" || strings.EqualFold(part, "admin") || strings.EqualFold(part, "platform-admin") {
+				roles = []string{"platform-admin"}
+				break
+			}
+			roles = append(roles, part)
+		}
+		if len(roles) == 0 {
+			response.Fail(c, http.StatusUnauthorized, "令牌未配置有效权限范围")
+			return
 		}
 		clusters := valueString(data["clusters"])
 		if clusters == "" {

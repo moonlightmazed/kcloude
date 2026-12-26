@@ -5,6 +5,7 @@ package netguard
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -78,7 +79,7 @@ func safeDialContext(allowAll bool) func(ctx context.Context, network, addr stri
 			return nil, fmt.Errorf("无法解析目标主机 %s", host)
 		}
 		var lastErr error
-		for _, candidate := range ips {
+		for _, candidate := range preferIPv4(ips) {
 			if !allowAll && blockedIP(candidate.IP) {
 				lastErr = ErrBlocked
 				continue
@@ -99,6 +100,12 @@ func safeDialContext(allowAll bool) func(ctx context.Context, network, addr stri
 // SafeHTTPClient 返回带 SSRF 防护的 HTTP 客户端：连接阶段再次解析并校验实际 IP，
 // 避免 DNS 重绑定绕过。
 func SafeHTTPClient(timeout time.Duration) *http.Client {
+	return SafeHTTPClientWithTLS(timeout, nil)
+}
+
+// SafeHTTPClientWithTLS 返回带 SSRF 防护和自定义 TLS 配置的 HTTP 客户端。
+// 调用方必须显式传入 TLS 配置；未传入时保持系统默认证书校验。
+func SafeHTTPClientWithTLS(timeout time.Duration, tlsConfig *tls.Config) *http.Client {
 	allowAll := allowPrivate()
 	transport := &http.Transport{
 		Proxy:                 nil,
@@ -108,5 +115,25 @@ func SafeHTTPClient(timeout time.Duration) *http.Client {
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: timeout,
 	}
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig.Clone()
+	}
 	return &http.Client{Timeout: timeout, Transport: transport}
+}
+
+// preferIPv4 把 IPv4 候选放在 IPv6 前面。双栈主机在 IPv6 路由可达但 TLS
+// 握手不完整时，避免首选 IPv6 握手超时后不再回退到可用 IPv4。
+func preferIPv4(ips []net.IPAddr) []net.IPAddr {
+	out := make([]net.IPAddr, 0, len(ips))
+	for _, candidate := range ips {
+		if candidate.IP.To4() != nil {
+			out = append(out, candidate)
+		}
+	}
+	for _, candidate := range ips {
+		if candidate.IP.To4() == nil {
+			out = append(out, candidate)
+		}
+	}
+	return out
 }

@@ -125,6 +125,9 @@ type consumerGroupHandler struct {
 func (h *consumerGroupHandler) Setup(sarama.ConsumerGroupSession) error   { return nil }
 func (h *consumerGroupHandler) Cleanup(sarama.ConsumerGroupSession) error { return nil }
 
+// maxConsumeRetries 是单条消息的最大处理次数；持续失败的消息会被跳过，避免毒消息卡死整个分区。
+const maxConsumeRetries = 3
+
 func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	for {
 		select {
@@ -132,10 +135,24 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 			if !ok {
 				return nil
 			}
-			if err := h.handler(msg.Value); err != nil {
-				logger.Printf("[mq] 消费消息失败 topic=%s offset=%d，不提交该 offset: %v", msg.Topic, msg.Offset, err)
-				// 返回错误触发 consumer group 重平衡并重新消费该消息，避免提交失败之后的消息 offset。
-				return err
+			var err error
+			for attempt := 1; attempt <= maxConsumeRetries; attempt++ {
+				if err = h.handler(msg.Value); err == nil {
+					break
+				}
+				logger.Printf("[mq] 消费消息失败 topic=%s partition=%d offset=%d 第 %d/%d 次: %v",
+					msg.Topic, msg.Partition, msg.Offset, attempt, maxConsumeRetries, err)
+				// 退避期间尊重会话取消，避免重平衡时长时间占用 Claim。
+				select {
+				case <-time.After(time.Duration(attempt) * time.Second):
+				case <-session.Context().Done():
+					return nil
+				}
+			}
+			if err != nil {
+				// 持续失败（多半是消息本身无法处理）：记录后跳过，防止同一 offset 无限重试阻塞后续消息。
+				logger.Printf("[mq] 消息处理连续失败，已跳过 topic=%s partition=%d offset=%d: %v",
+					msg.Topic, msg.Partition, msg.Offset, err)
 			}
 			session.MarkMessage(msg, "")
 		case <-session.Context().Done():

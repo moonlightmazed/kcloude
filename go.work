@@ -2,12 +2,14 @@ go 1.26.0
 
 use (
 	./backend
+	./kcloude-agent
 	./kcloude-api
 	./kcloude-auth
 	./kcloude-cluster
 	./kcloude-common
 	./kcloude-config
 	./kcloude-delivery
+	./kcloude-fleet
 	./kcloude-gateway
 	./kcloude-network
 	./kcloude-observability

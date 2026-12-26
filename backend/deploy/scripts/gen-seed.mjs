@@ -9,7 +9,9 @@ const initDir = path.resolve(here, '../mysql/init')
 fs.mkdirSync(initDir, { recursive: true })
 
 const TABLES = [
+  'fleet_settings',
   'cluster_clusters',
+  'cluster_registration_tokens',
   'cluster_nodes',
   'cluster_ops',
   'workload_deployments',
@@ -18,6 +20,8 @@ const TABLES = [
   'workload_daemonsets',
   'workload_jobs',
   'workload_cronjobs',
+  'workload_catalog_repos',
+  'workload_helm_operations',
   'workload_helm_apps',
   'network_services',
   'network_ingresses',
@@ -31,6 +35,19 @@ const TABLES = [
   'security_users',
   'security_roles',
   'security_tenants',
+  'security_role_templates',
+  'security_global_roles',
+  'security_global_role_bindings',
+  'security_cluster_role_template_bindings',
+  'security_project_role_template_bindings',
+  'security_rbac_cleanup_tasks',
+  'security_projects',
+  'security_project_namespaces',
+  'security_project_quotas',
+  'security_auth_configs',
+  'security_principals',
+  'security_groups',
+  'security_group_members',
   'security_audit_logs',
   'security_checks',
   'observability_alert_rules',
@@ -48,7 +65,9 @@ const TABLES = [
 ]
 
 const IDENTITY_FIELDS = {
+  fleet_settings: ['name'],
   cluster_clusters: ['name'],
+  cluster_registration_tokens: ['clusterId'],
   cluster_nodes: ['cluster', 'name'],
   cluster_ops: ['target', 'id'],
   workload_deployments: ['cluster', 'namespace', 'name'],
@@ -57,6 +76,8 @@ const IDENTITY_FIELDS = {
   workload_daemonsets: ['cluster', 'namespace', 'name'],
   workload_jobs: ['cluster', 'namespace', 'name'],
   workload_cronjobs: ['cluster', 'namespace', 'name'],
+  workload_catalog_repos: ['name'],
+  workload_helm_operations: ['name'],
   workload_helm_apps: ['cluster', 'namespace', 'name'],
   network_services: ['cluster', 'namespace', 'name'],
   network_ingresses: ['cluster', 'namespace', 'name'],
@@ -70,6 +91,19 @@ const IDENTITY_FIELDS = {
   security_users: ['username'],
   security_roles: ['role'],
   security_tenants: ['code'],
+  security_role_templates: ['name'],
+  security_global_roles: ['name'],
+  security_global_role_bindings: ['globalRoleName', 'userName', 'groupPrincipalName'],
+  security_cluster_role_template_bindings: ['clusterName', 'roleTemplateName', 'userName', 'groupPrincipalName'],
+  security_project_role_template_bindings: ['projectId', 'roleTemplateName', 'userName', 'groupPrincipalName'],
+  security_rbac_cleanup_tasks: ['name'],
+  security_projects: ['cluster', 'name'],
+  security_project_namespaces: ['cluster', 'namespace'],
+  security_project_quotas: ['cluster', 'projectId', 'scope', 'namespace'],
+  security_auth_configs: ['name'],
+  security_principals: ['principalId'],
+  security_groups: ['provider', 'name'],
+  security_group_members: ['groupName', 'groupPrincipalName', 'userName'],
   security_audit_logs: ['id'],
   security_checks: ['target', 'item'],
   observability_alert_rules: ['cluster', 'name'],
@@ -107,6 +141,36 @@ const SEED_ROWS = [
 ]
 
 function ddl(table) {
+  if (table === 'cluster_clusters') {
+    return `CREATE TABLE IF NOT EXISTS \`cluster_clusters\` (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(255) NOT NULL DEFAULT '',
+  cluster_id VARCHAR(64) NULL,
+  data JSON NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,
+  PRIMARY KEY (id),
+  KEY idx_name (name),
+  UNIQUE KEY uniq_identity (identity_key),
+  UNIQUE KEY uniq_cluster_id (cluster_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`
+  }
+  if (table === 'cluster_registration_tokens') {
+    return `CREATE TABLE IF NOT EXISTS \`cluster_registration_tokens\` (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(255) NOT NULL DEFAULT '',
+  cluster_id VARCHAR(64) NOT NULL DEFAULT '',
+  data JSON NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', cluster_id, name)) STORED,
+  PRIMARY KEY (id),
+  KEY idx_name (name),
+  KEY idx_registration_cluster (cluster_id),
+  UNIQUE KEY uniq_identity (identity_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`
+  }
   const fields = IDENTITY_FIELDS[table] || []
   const identityExpr = fields.length
     ? `CONCAT_WS('/', ${fields.map((field) => field === 'name' || field === 'id' ? 'name' : `COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.${field}')), '')`).join(', ')})`

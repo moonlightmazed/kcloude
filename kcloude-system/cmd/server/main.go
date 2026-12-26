@@ -17,6 +17,7 @@ import (
 	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/crud"
 	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/netguard"
 	"kcloude/kcloude-common/response"
 )
@@ -401,8 +402,9 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		req.Header.Set("User-Agent", "KubeMan-Webhook/1.0")
 		resp, err := client.Do(req)
 		if err != nil {
-			response.Fail(c, http.StatusBadGateway, "Webhook 投递失败: "+err.Error())
-			logger.Printf("[system] webhook test: %v", err)
+			redacted := redactNotificationTarget("Webhook", target)
+			response.Fail(c, http.StatusBadGateway, "Webhook 投递失败（目标 "+redacted+"）")
+			logger.Printf("[system] webhook test failed, target=%s", redacted)
 			return
 		}
 		defer resp.Body.Close()
@@ -410,7 +412,7 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 			response.Fail(c, http.StatusBadGateway, fmt.Sprintf("Webhook 返回状态 %d", resp.StatusCode))
 			return
 		}
-		response.OK(c, map[string]any{"ok": true, "status": resp.StatusCode, "url": target})
+		response.OK(c, map[string]any{"ok": true, "status": resp.StatusCode, "target": redactNotificationTarget("Webhook", target)})
 	})
 
 	h.POST("/api/system/notifications/test", func(ctx context.Context, c *app.RequestContext) {
@@ -426,56 +428,46 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 			response.Fail(c, http.StatusBadRequest, "缺少通知渠道名称、类型或目标")
 			return
 		}
-		if status, msg := sendNotificationTest(ctx, channelType, name, target); status != 0 {
+		enabled := true
+		if value, ok := body["enabled"].(bool); ok {
+			enabled = value
+		}
+		requestCtx := withNotificationMetadata(
+			ctx,
+			string(c.GetHeader(middleware.HeaderAuthUser)),
+			valueString(body["cluster"]),
+			"",
+		)
+		if status, msg := sendNotificationTest(requestCtx, channelType, name, target); status != 0 {
 			if status >= 500 {
-				logger.Printf("[system] notify test failed type=%s target=%s: %s", channelType, target, msg)
+				logger.Printf("[system] notify test failed type=%s name=%s: %s", channelType, name, msg)
 			}
+			if _, recordErr := recordNotificationTestResult(ctx, conn, name, channelType, target, enabled, "失败", msg); recordErr != nil {
+				logger.Printf("[system] 保存通知渠道测试失败状态失败: %v", recordErr)
+			}
+			invalidateSettings(ctx)
 			response.Fail(c, status, msg)
 			return
 		}
-		channels, err := readListSetting(ctx, conn, "notifyChannels")
+		channels, err := recordNotificationTestResult(ctx, conn, name, channelType, target, enabled, "成功", "")
 		if err != nil {
-			response.Fail(c, http.StatusInternalServerError, "读取通知渠道失败")
-			logger.Printf("[system] notify channels: %v", err)
-			return
-		}
-		enabled := true
-		if v, ok := body["enabled"].(bool); ok {
-			enabled = v
-		}
-		now := crud.Now()
-		updated := map[string]any{
-			"name":     name,
-			"type":     channelType,
-			"target":   target,
-			"enabled":  enabled,
-			"test":     "成功",
-			"testedAt": now,
-		}
-		found := false
-		for i, item := range channels {
-			if valueString(item["name"]) == name {
-				channels[i] = updated
-				found = true
-				break
-			}
-		}
-		if !found {
-			channels = append(channels, updated)
-		}
-		if err := writeSetting(ctx, conn, "notifyChannels", "notify", channels); err != nil {
 			response.Fail(c, http.StatusInternalServerError, "保存通知测试结果失败")
 			logger.Printf("[system] notify test: %v", err)
 			return
 		}
 		invalidateSettings(ctx)
-		response.OK(c, map[string]any{"name": name, "testedAt": now, "channels": channels})
+		response.OK(c, map[string]any{"name": name, "testedAt": crud.Now(), "channels": channels})
 	})
 
 	h.GET("/api/system/tokens", tokenListHandler(conn))
 	h.POST("/api/system/tokens", tokenCreateHandler(conn, invalidateSettings))
 	h.POST("/api/system/tokens/revoke", tokenRevokeHandler(conn, invalidateSettings))
 	h.POST("/internal/verify-token", verifyTokenInternalHandler(conn))
+	h.POST("/internal/kubeconfig-tokens/create", createKubeconfigTokenInternalHandler(conn))
+	h.POST("/internal/kubeconfig-tokens/revoke", revokeKubeconfigTokenInternalHandler(conn))
+	h.POST("/internal/kubeconfig-tokens/revoke-cluster", revokeClusterKubeconfigTokensInternalHandler(conn))
+	h.GET("/internal/kubeconfig-tokens", listKubeconfigTokensInternalHandler(conn))
+	h.POST("/internal/verify-kubeconfig-token", verifyKubeconfigTokenInternalHandler(conn))
 	h.POST("/internal/notify", notifyInternalHandler(conn))
 	h.GET("/internal/settings", func(ctx context.Context, c *app.RequestContext) {
 		key := strings.TrimSpace(string(c.Query("key")))

@@ -2,18 +2,19 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 )
 
 func fieldText(m map[string]any, key, fallback string) string {
@@ -36,6 +37,33 @@ func releaseScope(m map[string]any) (app, namespace, cluster string) {
 	return
 }
 
+// releaseRevision 返回发布版本号；未填写时按时间生成，保证同一应用可以保留多条发布记录。
+func releaseRevision(body map[string]any) string {
+	if rev := fieldText(body, "revision", ""); rev != "" {
+		return rev
+	}
+	return time.Now().Format("20060102-150405")
+}
+
+func releaseValidateCreate(ctx context.Context, conn *sql.DB, body map[string]any) error {
+	app, namespace, cluster := releaseScope(body)
+	if app == "" {
+		return fmt.Errorf("应用名称不能为空")
+	}
+	// 在修改集群之前先确认版本号不重复，避免出现“集群已更新但记录写入失败”的不一致。
+	var count int
+	if err := conn.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM `delivery_releases` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')) = ? AND name = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.revision')) = ?",
+		cluster, namespace, app, releaseRevision(body),
+	).Scan(&count); err != nil {
+		return fmt.Errorf("校验发布版本唯一性失败")
+	}
+	if count > 0 {
+		return fmt.Errorf("应用 %s 的发布版本 %s 已存在，请更换版本号", app, releaseRevision(body))
+	}
+	return nil
+}
+
 func releaseBeforeCreate(ctx context.Context, body map[string]any) error {
 	app, namespace, cluster := releaseScope(body)
 	if app == "" {
@@ -45,7 +73,7 @@ func releaseBeforeCreate(ctx context.Context, body map[string]any) error {
 	if image == "" {
 		return fmt.Errorf("发布镜像 image 不能为空")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -63,19 +91,28 @@ func releaseBeforeCreate(ctx context.Context, body map[string]any) error {
 	body["app"] = app
 	body["namespace"] = namespace
 	body["cluster"] = cluster
+	body["revision"] = releaseRevision(body)
 	body["image"] = image
-	body["status"] = "已发布"
-	body["progress"] = "100%"
+	// 镜像更新只是触发了滚动发布，Pod 是否全部就绪要等控制器完成后才知道，不能在这里直接标记为“已发布 100%”。
+	body["status"] = "发布中"
+	body["progress"] = "0%"
+	body["operator"] = fieldText(body, "operator", middleware.ActorFromContext(ctx))
 	body["time"] = crud.Now()
+	delete(body, "rollbackToRevision")
 	return nil
 }
 
+// releaseRollbackAction 把目标 Deployment 的镜像回滚到这条发布记录对应的版本（“回滚到此版本”）。
 func releaseRollbackAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	app, namespace, cluster := releaseScope(a.Current)
 	if app == "" {
 		return nil, fmt.Errorf("缺少应用名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	image := fieldText(a.Current, "image", "")
+	if image == "" {
+		return nil, fmt.Errorf("该发布记录没有镜像信息，无法回滚到此版本")
+	}
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -83,66 +120,49 @@ func releaseRollbackAction(ctx context.Context, a *crud.ActionContext) (map[stri
 	if err != nil {
 		return nil, fmt.Errorf("读取 Deployment 失败: %v", err)
 	}
-	rsList, err := clients.Kube.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("读取历史版本失败: %v", err)
+	if len(dep.Spec.Template.Spec.Containers) == 0 {
+		return nil, fmt.Errorf("Deployment %s 未找到可回滚的容器", app)
 	}
-	type revRS struct {
-		rev int
-		rs  *appsv1.ReplicaSet
-	}
-	history := make([]revRS, 0)
-	for i := range rsList.Items {
-		rs := &rsList.Items[i]
-		owned := false
-		for _, ref := range rs.OwnerReferences {
-			if ref.Kind == "Deployment" && ref.UID == dep.UID {
-				owned = true
-				break
-			}
-		}
-		if !owned {
-			continue
-		}
-		rev, err := strconv.Atoi(rs.Annotations["deployment.kubernetes.io/revision"])
-		if err != nil {
-			continue
-		}
-		history = append(history, revRS{rev: rev, rs: rs})
-	}
-	curRev, _ := strconv.Atoi(dep.Annotations["deployment.kubernetes.io/revision"])
-	if curRev == 0 && len(history) > 0 {
-		sort.Slice(history, func(i, j int) bool { return history[i].rev > history[j].rev })
-		curRev = history[0].rev
-	}
-	sort.Slice(history, func(i, j int) bool { return history[i].rev > history[j].rev })
-	var target *appsv1.ReplicaSet
-	for _, h := range history {
-		if h.rev < curRev {
-			target = h.rs
-			break
-		}
-	}
-	if target == nil {
-		return nil, fmt.Errorf("Deployment %s 没有可回滚的历史版本", app)
-	}
-	dep.Spec.Template = *target.Spec.Template.DeepCopy()
+	dep.Spec.Template.Spec.Containers[0].Image = image
 	if _, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
 		return nil, fmt.Errorf("回滚 Deployment 失败: %v", err)
 	}
-	a.Current["status"] = "已回滚"
-	a.Current["progress"] = "100%"
-	a.Current["time"] = crud.Now()
-	a.Current["rollbackToRevision"] = target.Annotations["deployment.kubernetes.io/revision"]
-	return a.Save(ctx)
+	now := crud.Now()
+	// 同一应用的其它记录（当前版本以及仍在滚动 / 暂停中的版本）都不再代表集群里的镜像。
+	if _, err := a.DB.ExecContext(ctx,
+		"UPDATE `delivery_releases` SET data = JSON_SET(data, '$.status', '已被回滚') WHERE id <> ? AND name = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.status')) IN ('已发布', '发布中', '已暂停')",
+		a.ID, app, cluster, namespace,
+	); err != nil {
+		logger.Printf("[delivery] 更新应用 %s 的历史发布状态失败: %v", app, err)
+	}
+	// 回滚本身也是一次滚动发布：先保持“已回滚到此版本”，进度与就绪状态由对账循环推进，就绪后转为“已发布”。
+	// time 保留原始发布时间，回滚时刻单独记在 rollbackAt；原发布留下的完成时间不再适用。
+	a.Current["status"] = "已回滚到此版本"
+	a.Current["progress"] = "0%"
+	delete(a.Current, "finishedAt")
+	a.Current["rollbackAt"] = now
+	a.Current["rollbackBy"] = middleware.ActorFromContext(ctx)
+	saved, err := a.Save(ctx)
+	if err != nil {
+		return nil, err
+	}
+	a.Invalidate(ctx, "delivery_releases")
+	kubeclient.TriggerClusterSync(cluster)
+	return saved, nil
 }
 
 func releasePauseAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
+	// 同一应用可以有多条发布记录，而 spec.paused 是 Deployment 级别的状态：
+	// 只允许对“发布中 / 已暂停”的记录操作，避免在一条已发布的历史记录上暂停另一次滚动。
+	status := fieldText(a.Current, "status", "")
+	if status != "发布中" && status != "已暂停" {
+		return nil, fmt.Errorf("只有发布中或已暂停的发布才能暂停 / 继续，当前状态为「%s」", status)
+	}
 	app, namespace, cluster := releaseScope(a.Current)
 	if app == "" {
 		return nil, fmt.Errorf("缺少应用名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -154,13 +174,24 @@ func releasePauseAction(ctx context.Context, a *crud.ActionContext) (map[string]
 	if _, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
 		return nil, fmt.Errorf("切换 Deployment 暂停状态失败: %v", err)
 	}
+	// time 是发布的开始时间，暂停 / 继续只改状态，不能把它覆盖成当前时刻。
+	msg := "已继续滚动发布"
 	if dep.Spec.Paused {
 		a.Current["status"] = "已暂停"
+		msg = "已暂停滚动发布"
 	} else {
 		a.Current["status"] = "发布中"
 	}
-	a.Current["time"] = crud.Now()
-	return a.Save(ctx)
+	a.Current["pausedAt"] = crud.Now()
+	saved, err := a.Save(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if saved == nil {
+		saved = map[string]any{}
+	}
+	saved["message"] = msg
+	return saved, nil
 }
 
 func releaseLogsAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
@@ -168,7 +199,7 @@ func releaseLogsAction(ctx context.Context, a *crud.ActionContext) (map[string]a
 	if app == "" {
 		return nil, fmt.Errorf("缺少应用名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}

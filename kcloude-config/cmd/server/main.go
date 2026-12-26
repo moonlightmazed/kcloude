@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app/server"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"kcloude/kcloude-common/cache"
 	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/crud"
+	kubeclient "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
 )
 
@@ -25,57 +27,61 @@ func diffValue(v any) string {
 	return fmt.Sprint(v)
 }
 
-// configDiff 对比当前 ConfigMap 元数据与上一版本快照。
+// configDiff 对比 ConfigMap 的上一版本快照与集群中的当前内容。
+// 快照只存在于通过平台编辑过的 ConfigMap；由集群同步而来的 ConfigMap 没有历史版本，不做伪造对比。
 func configDiff(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-	current := map[string]any{}
-	for k, v := range a.Current {
-		if k != "_id" && k != "previous" && k != "history" {
-			current[k] = v
-		}
+	name := fieldText(a.Current, "name", "")
+	previous, hasSnapshot := a.Current["previous"].(map[string]any)
+	if !hasSnapshot {
+		return map[string]any{
+			"name":    name,
+			"changes": []map[string]any{},
+			"lines":   []string{"该 ConfigMap 没有历史版本快照：仅通过平台编辑过的 ConfigMap 会保留上一版本，用于对比编辑前后的差异"},
+		}, nil
 	}
-	previous := map[string]any{}
-	if stored, ok := a.Current["previous"].(map[string]any); ok {
-		for k, v := range stored {
-			previous[k] = v
-		}
-	} else {
-		for k, v := range current {
-			previous[k] = v
-		}
-		if keys, ok := crud.Int(a.Current, "keys"); ok {
-			if keys > 0 {
-				previous["keys"] = keys - 1
-			} else {
-				previous["keys"] = 0
-			}
-		}
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, fieldText(a.Current, "cluster", ""))
+	if err != nil {
+		return nil, err
+	}
+	cm, err := clients.Kube.CoreV1().ConfigMaps(fieldText(a.Current, "namespace", "default")).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("读取 ConfigMap 失败: %w", err)
+	}
+	current := make(map[string]any, len(cm.Data))
+	for key, val := range cm.Data {
+		current[key] = val
 	}
 	fieldSet := map[string]bool{}
-	for k := range current {
-		fieldSet[k] = true
+	for key := range current {
+		fieldSet[key] = true
 	}
-	for k := range previous {
-		fieldSet[k] = true
+	for key := range previous {
+		fieldSet[key] = true
 	}
-	fields := make([]string, 0, len(fieldSet))
-	for k := range fieldSet {
-		fields = append(fields, k)
+	keys := make([]string, 0, len(fieldSet))
+	for key := range fieldSet {
+		keys = append(keys, key)
 	}
-	sort.Strings(fields)
-	name := diffValue(a.Current["name"])
+	sort.Strings(keys)
 	changes := make([]map[string]any, 0)
 	lines := []string{
-		fmt.Sprintf("--- %s（上一版本）", name),
-		fmt.Sprintf("+++ %s（当前版本）", name),
+		fmt.Sprintf("--- %s（上一版本，共 %d 个键）", name, len(previous)),
+		fmt.Sprintf("+++ %s（当前版本，共 %d 个键）", name, len(current)),
 	}
-	for _, k := range fields {
-		before := diffValue(previous[k])
-		after := diffValue(current[k])
+	for _, key := range keys {
+		before := diffValue(previous[key])
+		after := diffValue(current[key])
 		if before == after {
 			continue
 		}
-		changes = append(changes, map[string]any{"field": k, "before": previous[k], "after": current[k]})
-		lines = append(lines, fmt.Sprintf("- %s: %s", k, before), fmt.Sprintf("+ %s: %s", k, after))
+		mark := "~"
+		if _, existed := previous[key]; !existed {
+			mark = "+"
+		} else if _, exists := current[key]; !exists {
+			mark = "-"
+		}
+		changes = append(changes, map[string]any{"key": key, "op": mark, "before": previous[key], "after": current[key]})
+		lines = append(lines, fmt.Sprintf("%s %s", mark, key))
 	}
 	if len(changes) == 0 {
 		lines = append(lines, "（无差异）")
@@ -144,9 +150,15 @@ func clampReplicas(v, minV, maxV int) int {
 // evaluateHPA 按配置的多指标阈值评估扩缩容：
 // 任意指标当前值超过阈值时，把副本数调整为命中规则中最大的目标副本数；
 // 未超过阈值时保持当前副本并将状态置为 Stable。
+// 没有真实采集数据的指标（例如 IO，或 metrics-server 未安装时的 CPU/内存）会被跳过并说明原因，
+// 绝不使用表单里的静态填值触发扩缩容。
 func evaluateHPA(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name := fmt.Sprint(a.Current["name"])
 	from := intOf(a.Current["current"])
+	if live, ok := liveTargetReplicas(ctx, a.Current); ok {
+		// 以集群中的真实副本数为准，避免数据库里的 current 与集群不一致时算出错误结果。
+		from = live
+	}
 	minV := intOf(a.Current["min"])
 	maxV := intOf(a.Current["max"])
 	if minV < 1 || maxV < minV {
@@ -154,6 +166,7 @@ func evaluateHPA(ctx context.Context, a *crud.ActionContext) (map[string]any, er
 	}
 	rawMetrics, _ := a.Current["metrics"].([]any)
 	reasons := make([]string, 0)
+	skipped := make([]string, 0)
 	desired := 0
 	for _, raw := range rawMetrics {
 		m, ok := raw.(map[string]any)
@@ -169,7 +182,8 @@ func evaluateHPA(ctx context.Context, a *crud.ActionContext) (map[string]any, er
 		}
 		realVal, hasReal := collectHPAMetric(ctx, a.Current, metricType)
 		if !hasReal {
-			return nil, fmt.Errorf("指标 %s 暂无真实采集数据（metrics-server 未安装或目标不可达），不能用静态填值触发扩缩容", metricType)
+			skipped = append(skipped, metricType)
+			continue
 		}
 		m["current"] = realVal
 		current := floatOf(m["current"])
@@ -187,12 +201,17 @@ func evaluateHPA(ctx context.Context, a *crud.ActionContext) (map[string]any, er
 		}
 	}
 	now := crud.Now()
+	stableReason := "所有指标未超过阈值"
+	if len(skipped) > 0 {
+		stableReason = "以下指标暂无真实采集数据，未参与评估: " + strings.Join(skipped, "、")
+	}
 	result := map[string]any{
 		"name":        name,
 		"from":        from,
 		"evaluatedAt": now,
 		"triggered":   len(reasons) > 0,
 		"reasons":     reasons,
+		"skipped":     skipped,
 		"changed":     false,
 	}
 	if desired > 0 {
@@ -231,11 +250,12 @@ func evaluateHPA(ctx context.Context, a *crud.ActionContext) (map[string]any, er
 		a.Current["status"] = "Stable"
 		changed = true
 	}
-	if _, ok := a.Current["lastScaleReason"]; !ok {
+	if fmt.Sprint(a.Current["lastScaleReason"]) != stableReason {
 		changed = true
 	}
+	a.Current["current"] = from
 	if changed {
-		a.Current["lastScaleReason"] = "所有指标未超过阈值"
+		a.Current["lastScaleReason"] = stableReason
 		a.Current["evaluatedAt"] = now
 		if _, err := a.Save(ctx); err != nil {
 			return nil, err
@@ -245,11 +265,12 @@ func evaluateHPA(ctx context.Context, a *crud.ActionContext) (map[string]any, er
 	result["to"] = from
 	result["current"] = from
 	result["status"] = "Stable"
-	result["reason"] = "所有指标未超过阈值"
+	result["reason"] = stableReason
 	result["changed"] = changed
 	return result, nil
 }
 
+// evaluateAllHPAs 逐条评估全部带指标策略的 HPA；每条记录有独立的超时，避免个别目标不可达拖垮整轮评估。
 func evaluateAllHPAs(ctx context.Context, conn *sql.DB) (bool, error) {
 	rows, err := conn.QueryContext(ctx, "SELECT id, data FROM `config_hpas`")
 	if err != nil {
@@ -280,7 +301,12 @@ func evaluateAllHPAs(ctx context.Context, conn *sql.DB) (bool, error) {
 		return false, err
 	}
 	anyChanged := false
+	deadline := time.Now().Add(2 * time.Minute)
 	for _, rec := range records {
+		if time.Now().After(deadline) {
+			logger.Printf("[config] 本轮 HPA 评估超出时间预算，剩余记录延后到下一轮")
+			break
+		}
 		actx := &crud.ActionContext{
 			DB:        conn,
 			Module:    "config",
@@ -291,7 +317,9 @@ func evaluateAllHPAs(ctx context.Context, conn *sql.DB) (bool, error) {
 			Body:      map[string]any{},
 			Current:   rec.data,
 		}
-		res, err := evaluateHPA(ctx, actx)
+		recCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		res, err := evaluateHPA(recCtx, actx)
+		cancel()
 		if err != nil {
 			logger.Printf("[config] 自动评估 HPA 失败 id=%d: %v", rec.id, err)
 			continue
@@ -315,9 +343,7 @@ func hpaAutoEvaluateLoop(conn *sql.DB) {
 	defer ticker.Stop()
 	logger.Printf("[config] HPA 自动评估已启动，间隔 %s", interval)
 	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		changed, err := evaluateAllHPAs(ctx, conn)
-		cancel()
+		changed, err := evaluateAllHPAs(context.Background(), conn)
 		if err != nil {
 			logger.Printf("[config] HPA 自动评估失败: %v", err)
 			continue
@@ -328,7 +354,13 @@ func hpaAutoEvaluateLoop(conn *sql.DB) {
 	}
 }
 
-func start(_ *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
+func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
+	registerLiveResources(h)
+	h.GET("/api/config/project-resources", projectResourcesListHandler)
+	h.POST("/api/config/project-resources", projectResourcesCreateHandler)
+	h.PUT("/api/config/project-resources/:kind/:namespace/:name", projectResourcesItemHandler)
+	h.DELETE("/api/config/project-resources/:kind/:namespace/:name", projectResourcesItemHandler)
+	h.POST("/api/config/serviceaccounts/token", serviceAccountTokenHandler)
 	go hpaAutoEvaluateLoop(conn)
 	return nil
 }
@@ -343,12 +375,14 @@ var resources = []*crud.Resource{
 		Filter:        []string{"namespace", "cluster"},
 		Sort:          []string{"name", "updated", "namespace"},
 		ClusterScoped: true,
-		Hidden:        []string{"data", "binaryData"},
-		BeforeCreate:  configMapBeforeCreate,
-		BeforeUpdate:  configMapBeforeUpdate,
-		BeforeDelete:  configMapBeforeDelete,
+		// data/previous 中保存了 ConfigMap 的完整内容与上一版本快照，只在接口响应中隐藏。
+		Hidden:       []string{"data", "binaryData", "previous"},
+		BeforeCreate: configMapBeforeCreate,
+		BeforeUpdate: configMapBeforeUpdate,
+		BeforeDelete: configMapBeforeDelete,
 		Actions: map[string]crud.ActionFunc{
 			"diff": configDiff,
+			"data": configMapDataAction,
 		},
 	},
 	{
@@ -363,6 +397,10 @@ var resources = []*crud.Resource{
 		BeforeCreate:  secretBeforeCreate,
 		BeforeUpdate:  secretBeforeUpdate,
 		BeforeDelete:  secretBeforeDelete,
+		Actions: map[string]crud.ActionFunc{
+			"values":     secretValuesAction,
+			"references": secretReferencesAction,
+		},
 	},
 	{
 		Name:          "hpas",
@@ -377,6 +415,8 @@ var resources = []*crud.Resource{
 			return hpaBeforeUpdate(ctx, 0, map[string]any{}, body)
 		},
 		BeforeUpdate: hpaBeforeUpdate,
+		// 从集群同步而来的 HPA 在删除时同时删除集群对象，避免只删平台记录。
+		BeforeDelete: deleteKubeHPA,
 		Actions: map[string]crud.ActionFunc{
 			"evaluate": evaluateHPA,
 		},

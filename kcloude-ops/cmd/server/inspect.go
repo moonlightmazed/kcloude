@@ -79,6 +79,21 @@ func collectInspectionItems(ctx context.Context, cluster string) []inspectionIte
 			status = "warning"
 		}
 		items = append(items, inspectionItem{scope: cluster, status: status, detail: fmt.Sprintf("节点就绪 %d/%d", ready, len(nodes.Items))})
+		// 节点资源压力（内存/磁盘/PID）往往先于节点 NotReady 出现，提前暴露有利于排查。
+		pressured := make([]string, 0)
+		for _, n := range nodes.Items {
+			for _, cond := range n.Status.Conditions {
+				if (cond.Type == "MemoryPressure" || cond.Type == "DiskPressure" || cond.Type == "PIDPressure") && cond.Status == "True" {
+					pressured = append(pressured, n.Name)
+					break
+				}
+			}
+		}
+		status = "passed"
+		if len(pressured) > 0 {
+			status = "warning"
+		}
+		items = append(items, inspectionItem{scope: cluster, status: status, detail: fmt.Sprintf("存在资源压力的节点 %d 个", len(pressured))})
 	}
 	if pods, err := clients.Kube.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err != nil {
 		items = append(items, inspectionItem{scope: cluster, status: "failed", detail: "读取 Pod 失败: " + err.Error()})
@@ -94,6 +109,24 @@ func collectInspectionItems(ctx context.Context, cluster string) []inspectionIte
 			status = "warning"
 		}
 		items = append(items, inspectionItem{scope: cluster, status: status, detail: fmt.Sprintf("异常 Pod %d 个", unhealthy)})
+		// 反复重启的 Pod 通常意味着崩溃循环或配置错误，单列一项便于定位。
+		crashLooping := make([]string, 0)
+		for _, pod := range pods.Items {
+			if strings.HasPrefix(pod.Namespace, "kube-") {
+				continue
+			}
+			for _, cs := range pod.Status.ContainerStatuses {
+				if cs.RestartCount >= 10 {
+					crashLooping = append(crashLooping, pod.Namespace+"/"+pod.Name)
+					break
+				}
+			}
+		}
+		status = "passed"
+		if len(crashLooping) > 0 {
+			status = "warning"
+		}
+		items = append(items, inspectionItem{scope: cluster, status: status, detail: fmt.Sprintf("重启超过 10 次的 Pod %d 个", len(crashLooping))})
 	}
 	if deps, err := clients.Kube.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err != nil {
 		items = append(items, inspectionItem{scope: cluster, status: "failed", detail: "读取 Deployment 失败: " + err.Error()})
@@ -183,9 +216,13 @@ func performInspection(ctx context.Context, current map[string]any) (map[string]
 	current["failed"] = totalFailed
 	current["lastDetails"] = details
 	current["lastItems"] = len(details)
-	if totalFailed > 0 {
+	// 警告与失败都应引起关注，不能把“有警告”的任务显示成“完成”。
+	switch {
+	case totalFailed > 0:
 		current["status"] = "需关注"
-	} else {
+	case totalWarnings > 0:
+		current["status"] = "有警告"
+	default:
 		current["status"] = "完成"
 	}
 	return current, lines, nil

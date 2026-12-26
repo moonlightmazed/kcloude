@@ -3,14 +3,42 @@ import AppLayout from './layout/AppLayout.jsx'
 import Login from './pages/Login.jsx'
 import Dashboard from './pages/Dashboard.jsx'
 import { Clusters, Nodes, ClusterOps } from './pages/cluster.jsx'
-import { Deployments, Pods, StatefulAndDaemon, Jobs, HelmApps } from './pages/workloads.jsx'
+import { KubernetesResources } from './pages/k8s_resources.jsx'
+import { Deployments, Pods, StatefulAndDaemon, Jobs } from './pages/workloads.jsx'
+import { HelmApps } from './pages/helm_apps.jsx'
+import { HelmCatalog } from './pages/helm_catalog.jsx'
+import { ReplicaSets } from './pages/replicasets.jsx'
 import { Services, Ingresses, NetworkPolicies } from './pages/network.jsx'
 import { PersistentVolumes, StorageClasses, Snapshots } from './pages/storage.jsx'
+import { PersistentVolumeInventory, SnapshotClasses } from './pages/storage_live.jsx'
 import { Configs, Autoscaling } from './pages/config.jsx'
+import { ConfigPolicies } from './pages/config_policies.jsx'
+import { ProjectCredentials } from './pages/project_credentials.jsx'
 import { Users, Tenants, AuditLogs, SecurityChecks } from './pages/security.jsx'
-import { Monitoring, AlertRules, AlertEvents, Logs } from './pages/observability.jsx'
+import {
+  RoleTemplates,
+  GlobalRoles,
+  GlobalRoleBindings,
+  ClusterRoleTemplateBindings,
+  ProjectRoleTemplateBindings,
+  Projects,
+  ProjectNamespaces,
+  ProjectQuotas,
+  AuthProviders,
+} from './pages/rbac.jsx'
+import {
+  Monitoring,
+  AlertRules,
+  AlertEvents,
+  Alertmanager,
+  MonitoringResources,
+  LoggingPipelines,
+  Logs,
+  EventsCenter,
+} from './pages/observability.jsx'
 import { Backup, Inspection } from './pages/ops.jsx'
 import { GitOps, Releases } from './pages/delivery.jsx'
+import { Fleet } from './pages/fleet.jsx'
 import { Billing, Tickets } from './pages/operation.jsx'
 import Settings from './pages/Settings.jsx'
 import { useAppStore } from './store/useAppStore.js'
@@ -35,31 +63,52 @@ export default function App() {
         <Route path="/" element={<Navigate to="/overview" replace />} />
         <Route path="/overview" element={<Dashboard />} />
         <Route path="/clusters" element={<Clusters />} />
+        <Route path="/k8s-resources" element={<KubernetesResources />} />
         <Route path="/nodes" element={<Nodes />} />
         <Route path="/cluster-ops" element={<ClusterOps />} />
         <Route path="/workloads/deployments" element={<Deployments />} />
         <Route path="/workloads/pods" element={<Pods />} />
         <Route path="/workloads/stateful" element={<StatefulAndDaemon />} />
+        <Route path="/workloads/replicasets" element={<ReplicaSets />} />
         <Route path="/workloads/jobs" element={<Jobs />} />
         <Route path="/workloads/helm" element={<HelmApps />} />
+        <Route path="/workloads/catalog" element={<HelmCatalog />} />
         <Route path="/network/services" element={<Services />} />
         <Route path="/network/ingress" element={<Ingresses />} />
         <Route path="/network/policies" element={<NetworkPolicies />} />
         <Route path="/storage/volumes" element={<PersistentVolumes />} />
+        <Route path="/storage/persistent-volumes" element={<PersistentVolumeInventory />} />
         <Route path="/storage/classes" element={<StorageClasses />} />
+        <Route path="/storage/snapshot-classes" element={<SnapshotClasses />} />
         <Route path="/storage/snapshots" element={<Snapshots />} />
         <Route path="/config/configs" element={<Configs />} />
         <Route path="/config/autoscaling" element={<Autoscaling />} />
+        <Route path="/config/policies" element={<ConfigPolicies />} />
+        <Route path="/config/project-resources" element={<ProjectCredentials />} />
         <Route path="/security/users" element={<Users />} />
+        <Route path="/security/role-templates" element={<RoleTemplates />} />
+        <Route path="/security/global-roles" element={<GlobalRoles />} />
+        <Route path="/security/global-bindings" element={<GlobalRoleBindings />} />
+        <Route path="/security/cluster-bindings" element={<ClusterRoleTemplateBindings />} />
+        <Route path="/security/project-bindings" element={<ProjectRoleTemplateBindings />} />
+        <Route path="/security/auth-providers" element={<AuthProviders />} />
         <Route path="/security/tenants" element={<Tenants />} />
+        <Route path="/security/projects" element={<Projects />} />
+        <Route path="/security/project-namespaces" element={<ProjectNamespaces />} />
+        <Route path="/security/project-quotas" element={<ProjectQuotas />} />
         <Route path="/security/audit" element={<AuditLogs />} />
         <Route path="/security/checks" element={<SecurityChecks />} />
         <Route path="/observability/monitoring" element={<Monitoring />} />
         <Route path="/observability/alerts" element={<AlertRules />} />
+        <Route path="/observability/alertmanager" element={<Alertmanager />} />
         <Route path="/observability/events" element={<AlertEvents />} />
+        <Route path="/observability/monitoring-resources" element={<MonitoringResources />} />
+        <Route path="/observability/logging" element={<LoggingPipelines />} />
         <Route path="/observability/logs" element={<Logs />} />
+        <Route path="/observability/k8s-events" element={<EventsCenter />} />
         <Route path="/ops/backup" element={<Backup />} />
         <Route path="/ops/inspection" element={<Inspection />} />
+        <Route path="/delivery/fleet" element={<Fleet />} />
         <Route path="/delivery/gitops" element={<GitOps />} />
         <Route path="/delivery/releases" element={<Releases />} />
         <Route path="/billing" element={<Billing />} />

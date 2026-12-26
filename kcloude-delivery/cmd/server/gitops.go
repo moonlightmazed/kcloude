@@ -24,6 +24,7 @@ import (
 	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
+	"kcloude/kcloude-common/middleware"
 )
 
 func allowedGitRepo(repo string) bool {
@@ -42,18 +43,76 @@ func allowedGitRepo(repo string) bool {
 	return false
 }
 
+// validateGitOpsFields 校验 GitOps 应用的仓库地址与清单路径。
+func validateGitOpsFields(body map[string]any) error {
+	if _, has := body["repo"]; has {
+		repo := fieldText(body, "repo", "")
+		if repo == "" {
+			return fmt.Errorf("Git 仓库地址不能为空")
+		}
+		if !allowedGitRepo(repo) {
+			return fmt.Errorf("仅支持 http(s)/ssh/git@ 仓库地址（本地路径需设置 GITOPS_ALLOW_LOCAL=1）")
+		}
+	}
+	if v, has := body["path"]; has && v != nil {
+		clean := filepath.Clean(fieldText(body, "path", ""))
+		if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+			return fmt.Errorf("清单路径必须位于仓库目录内")
+		}
+	}
+	// 开关字段统一归一化成真正的布尔值：表单控件可能提交字符串 "true"，
+	// 而后续逻辑按 bool 读取，字符串会被当成 false，导致自动同步 / 清理被悄悄关闭。
+	for _, key := range []string{"autoSync", "prune", "untrusted"} {
+		if _, has := body[key]; !has {
+			continue
+		}
+		value, ok := crud.Bool(body, key)
+		if !ok {
+			return fmt.Errorf("字段 %s 必须是布尔值（true / false）", key)
+		}
+		body[key] = value
+	}
+	return nil
+}
+
 func gitopsBeforeCreate(ctx context.Context, body map[string]any) error {
-	repo := fieldText(body, "repo", "")
-	if repo == "" {
-		return fmt.Errorf("Git 仓库地址不能为空")
+	if err := validateGitOpsFields(body); err != nil {
+		return err
 	}
-	if !allowedGitRepo(repo) {
-		return fmt.Errorf("仅支持 http(s)/ssh/git@ 仓库地址（本地路径需设置 GITOPS_ALLOW_LOCAL=1）")
+	// revision 是用户配置的分支/标签/提交；实际同步到的提交记录在 syncedCommit，不能把 revision 覆盖成提交号，
+	// 否则之后每次同步都停留在首次同步的那个提交，分支上的新提交永远不会被应用。
+	if fieldText(body, "revision", "") == "" {
+		body["revision"] = "HEAD"
 	}
-	path := fieldText(body, "path", "")
-	clean := filepath.Clean(path)
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
-		return fmt.Errorf("清单路径必须位于仓库目录内")
+	if _, has := body["autoSync"]; !has {
+		body["autoSync"] = true
+	}
+	if _, has := body["prune"]; !has {
+		body["prune"] = true
+	}
+	// 非管理员创建的应用按受限模式同步：只能应用命名空间级、不可提权的资源。
+	body["untrusted"] = !middleware.IsAdminContext(ctx)
+	body["sync"] = "OutOfSync"
+	body["health"] = "Unknown"
+	delete(body, "syncedCommit")
+	delete(body, "previousRevision")
+	delete(body, "appliedResources")
+	return nil
+}
+
+func gitopsBeforeUpdate(ctx context.Context, id uint64, current, body map[string]any) error {
+	if err := validateGitOpsFields(body); err != nil {
+		return err
+	}
+	// 信任级别在创建时确定，不能通过编辑接口把非管理员创建的应用改成可信。
+	if _, has := body["untrusted"]; has {
+		if trusted, _ := crud.Bool(body, "untrusted"); !trusted && !middleware.IsAdminContext(ctx) {
+			return fmt.Errorf("只有管理员可以把应用改为可信模式")
+		}
+	}
+	// 同步结果字段由同步流程维护，不接受手工修改。
+	for _, key := range []string{"syncedCommit", "previousRevision", "appliedResources", "sync", "health", "lastSyncAt"} {
+		delete(body, key)
 	}
 	return nil
 }
@@ -295,7 +354,17 @@ func normalizedContent(obj map[string]any) any {
 	return out
 }
 
-func applyManifest(ctx context.Context, clients *kubeclient.Clients, obj *unstructured.Unstructured, cache map[string]gvrInfo, dryRun bool) (*unstructured.Unstructured, string, string, error) {
+// gitopsSystemNamespace 判断命名空间是否为 Kubernetes 系统命名空间；GitOps 不允许向其中写入任何资源。
+func gitopsSystemNamespace(ns string) bool {
+	return strings.HasPrefix(ns, "kube-")
+}
+
+// gitopsResourceRef 生成“apiVersion|kind|namespace|name”形式的资源标识，用于记录本次同步期望存在的资源集合。
+func gitopsResourceRef(obj *unstructured.Unstructured, ns, name string) string {
+	return strings.Join([]string{obj.GetAPIVersion(), obj.GetKind(), ns, name}, "|")
+}
+
+func applyManifest(ctx context.Context, clients *kubeclient.Clients, obj *unstructured.Unstructured, cache map[string]gvrInfo, dryRun, untrusted bool) (*unstructured.Unstructured, string, string, error) {
 	info, err := resolveGVR(clients, obj.GetAPIVersion(), obj.GetKind(), cache)
 	if err != nil {
 		return nil, obj.GetName(), "", err
@@ -303,6 +372,15 @@ func applyManifest(ctx context.Context, clients *kubeclient.Clients, obj *unstru
 	name, ns, raw, err := prepareManifestForApply(obj, "default")
 	if err != nil {
 		return nil, obj.GetName(), "", err
+	}
+	if gitopsSystemNamespace(ns) {
+		return nil, name, ns, fmt.Errorf("GitOps 不允许向系统命名空间 %s 写入资源", ns)
+	}
+	// 非管理员创建的应用只能应用命名空间级、不可提权的资源，否则等于借 GitOps 绕过平台的权限限制。
+	if untrusted {
+		if reason := kubeclient.RestrictedManifestReason(obj.GetKind(), info.namespaced); reason != "" {
+			return nil, name, ns, fmt.Errorf("%s", reason)
+		}
 	}
 	force := true
 	opts := metav1.PatchOptions{FieldManager: "kcloude-gitops", Force: &force}
@@ -318,18 +396,57 @@ func applyManifest(ctx context.Context, clients *kubeclient.Clients, obj *unstru
 	return res, ns, name, err
 }
 
+// pruneGitOpsResources 删除“上次同步应用过、本次 Git 中已不存在”的资源，使集群与 Git 保持一致。
+func pruneGitOpsResources(ctx context.Context, clients *kubeclient.Clients, previous []string, desired map[string]bool, cache map[string]gvrInfo) []string {
+	lines := make([]string, 0)
+	for _, ref := range previous {
+		if desired[ref] {
+			continue
+		}
+		parts := strings.Split(ref, "|")
+		if len(parts) != 4 {
+			continue
+		}
+		apiVersion, kind, ns, name := parts[0], parts[1], parts[2], parts[3]
+		info, err := resolveGVR(clients, apiVersion, kind, cache)
+		if err != nil {
+			lines = append(lines, "− 清理失败 "+kind+" "+ns+"/"+name+": "+err.Error())
+			continue
+		}
+		var deleteErr error
+		if info.namespaced {
+			deleteErr = clients.Dynamic.Resource(info.gvr).Namespace(ns).Delete(ctx, name, metav1.DeleteOptions{})
+		} else {
+			deleteErr = clients.Dynamic.Resource(info.gvr).Delete(ctx, name, metav1.DeleteOptions{})
+		}
+		switch {
+		case deleteErr == nil:
+			lines = append(lines, fmt.Sprintf("− 已清理（Git 中已移除）%s %s/%s", kind, ns, name))
+		case apierrors.IsNotFound(deleteErr):
+		default:
+			lines = append(lines, "− 清理失败 "+kind+" "+ns+"/"+name+": "+deleteErr.Error())
+		}
+	}
+	return lines
+}
+
 func performGitOpsSync(ctx context.Context, current map[string]any, revisionOverride string) (map[string]any, []string, error) {
 	repo := fieldText(current, "repo", "")
 	path := fieldText(current, "path", "")
 	cluster := fieldText(current, "cluster", "")
+	// revision 是分支/标签/提交；回滚时用 revisionOverride 指定要回到的提交。
 	revision := fieldText(current, "revision", "")
+	if revision == "" {
+		revision = "HEAD"
+	}
 	if revisionOverride != "" {
 		revision = revisionOverride
 	}
 	if repo == "" {
 		return current, nil, fmt.Errorf("Git 仓库地址为空")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	untrusted, _ := crud.Bool(current, "untrusted")
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return current, nil, err
 	}
@@ -350,12 +467,15 @@ func performGitOpsSync(ctx context.Context, current map[string]any, revisionOver
 	lines = append(lines, fmt.Sprintf("--- Git 仓库 %s#%s（%s）", repo, revision, commit))
 	applied, failed := 0, 0
 	appliedDeployments := make([]struct{ cluster, ns, name string }, 0)
+	desired := map[string]bool{}
 	for _, obj := range manifests {
-		_, ns, name, err := applyManifest(ctx, clients, obj, cache, false)
+		_, ns, name, err := applyManifest(ctx, clients, obj, cache, false, untrusted)
 		ref := fmt.Sprintf("%s %s/%s", obj.GetKind(), ns, name)
 		if ns == "" {
 			ref = fmt.Sprintf("%s %s", obj.GetKind(), name)
 		}
+		// 无论成败都记录为“期望存在”，避免因个别失败被后续清理误删。
+		desired[gitopsResourceRef(obj, ns, name)] = true
 		if err != nil {
 			failed++
 			lines = append(lines, "✗ 应用失败 "+ref+": "+err.Error())
@@ -387,11 +507,34 @@ func performGitOpsSync(ctx context.Context, current map[string]any, revisionOver
 			}
 		}
 	}
-	oldRevision := fieldText(current, "revision", "")
-	if oldRevision != "" && oldRevision != commit {
-		current["previousRevision"] = oldRevision
+	// 清理 Git 中已移除的资源；首次同步（没有历史记录）时不清空任何东西。
+	if prune, _ := crud.Bool(current, "prune"); prune {
+		previous := make([]string, 0)
+		if raw, ok := current["appliedResources"].([]any); ok {
+			for _, item := range raw {
+				previous = append(previous, fmt.Sprint(item))
+			}
+		}
+		if len(previous) > 0 {
+			lines = append(lines, pruneGitOpsResources(ctx, clients, previous, desired, cache)...)
+		}
 	}
-	current["revision"] = commit
+	appliedRefs := make([]string, 0, len(desired))
+	for ref := range desired {
+		appliedRefs = append(appliedRefs, ref)
+	}
+	sort.Strings(appliedRefs)
+	refs := make([]any, 0, len(appliedRefs))
+	for _, ref := range appliedRefs {
+		refs = append(refs, ref)
+	}
+	current["appliedResources"] = refs
+	// previousRevision 记录上一次同步到的提交，供“回滚”回到上一个版本；revision 始终保持为用户配置的引用。
+	prevCommit := fieldText(current, "syncedCommit", "")
+	if prevCommit != "" && prevCommit != commit {
+		current["previousRevision"] = prevCommit
+	}
+	current["syncedCommit"] = commit
 	current["sync"] = map[bool]string{true: "Synced", false: "OutOfSync"}[failed == 0]
 	current["health"] = health
 	current["updated"] = crud.Now()
@@ -414,21 +557,25 @@ func gitopsSyncAction(ctx context.Context, a *crud.ActionContext) (map[string]an
 	if err != nil {
 		return nil, err
 	}
-	if syncErr != nil {
-		return nil, syncErr
-	}
+	// 让平台列表尽快反映 GitOps 应用后的真实状态。
+	kubeclient.TriggerClusterSync(fieldText(a.Current, "cluster", ""))
 	out := map[string]any{}
 	for k, v := range saved {
 		out[k] = v
 	}
 	out["lines"] = lines
+	if syncErr != nil {
+		out["error"] = syncErr.Error()
+		// 部分失败时仍把同步结果写回并返回，便于在界面中看到具体失败项。
+		return out, nil
+	}
 	return out, nil
 }
 
 func gitopsRollbackAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	prev := fieldText(a.Current, "previousRevision", "")
 	if prev == "" {
-		return nil, fmt.Errorf("没有可回滚的历史版本，请先执行一次同步")
+		return nil, fmt.Errorf("没有可回滚的历史版本，请先完成至少两次同步")
 	}
 	updated, lines, syncErr := performGitOpsSync(ctx, a.Current, prev)
 	for k, v := range updated {
@@ -438,15 +585,15 @@ func gitopsRollbackAction(ctx context.Context, a *crud.ActionContext) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	if syncErr != nil {
-		return nil, syncErr
-	}
 	out := map[string]any{}
 	for k, v := range saved {
 		out[k] = v
 	}
 	lines = append([]string{"回滚到上一版本 " + prev}, lines...)
 	out["lines"] = lines
+	if syncErr != nil {
+		out["error"] = syncErr.Error()
+	}
 	return out, nil
 }
 
@@ -455,7 +602,7 @@ func gitopsDiffAction(ctx context.Context, a *crud.ActionContext) (map[string]an
 	path := fieldText(a.Current, "path", "")
 	cluster := fieldText(a.Current, "cluster", "")
 	revision := fieldText(a.Current, "revision", "")
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -506,7 +653,8 @@ func gitopsDiffAction(ctx context.Context, a *crud.ActionContext) (map[string]an
 			lines = append(lines, "? 读取集群资源失败 "+ref+": "+err.Error())
 			continue
 		}
-		merged, _, _, err := applyManifest(ctx, clients, obj, cache, true)
+		untrusted, _ := crud.Bool(a.Current, "untrusted")
+		merged, _, _, err := applyManifest(ctx, clients, obj, cache, true, untrusted)
 		if err != nil {
 			differences++
 			lines = append(lines, "? 预演应用失败 "+ref+": "+err.Error())

@@ -60,35 +60,38 @@ func listScanClusters(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-func upsertScanCheck(ctx context.Context, conn *sql.DB, check scanCheck, target, now string) error {
-	data := map[string]any{
-		"category":   check.category,
-		"item":       check.item,
-		"target":     target,
-		"severity":   check.severity,
-		"status":     check.status,
-		"finding":    check.finding,
-		"suggestion": check.suggestion,
-		"scannedAt":  now,
-	}
-	raw, err := json.Marshal(data)
-	if err != nil {
+// scanSystemNamespace 是安全扫描忽略的系统命名空间：其中的组件由 Kubernetes 发行版维护，不应计为业务风险。
+func scanSystemNamespace(ns string) bool {
+	return strings.HasPrefix(ns, "kube-")
+}
+
+// replaceScanChecks 用本次扫描结果整体替换某集群的检查项，避免已修复的问题残留为过期记录。
+func replaceScanChecks(ctx context.Context, conn *sql.DB, cluster string, checks []scanCheck, now string) error {
+	if _, err := conn.ExecContext(ctx,
+		"DELETE FROM `security_checks` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.target')) = ?", cluster,
+	); err != nil {
 		return err
 	}
-	var id uint64
-	err = conn.QueryRowContext(ctx,
-		"SELECT id FROM `security_checks` WHERE name = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.target')) = ? ORDER BY id LIMIT 1",
-		check.item, target,
-	).Scan(&id)
-	if err == sql.ErrNoRows {
-		_, err = conn.ExecContext(ctx, "INSERT INTO `security_checks` (name, data) VALUES (?, ?)", check.item, raw)
-		return err
+	for _, check := range checks {
+		data := map[string]any{
+			"category":   check.category,
+			"item":       check.item,
+			"target":     cluster,
+			"severity":   check.severity,
+			"status":     check.status,
+			"finding":    check.finding,
+			"suggestion": check.suggestion,
+			"scannedAt":  now,
+		}
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "INSERT INTO `security_checks` (name, data) VALUES (?, ?)", check.item, raw); err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
-	}
-	_, err = conn.ExecContext(ctx, "UPDATE `security_checks` SET name = ?, data = ? WHERE id = ?", check.item, raw, id)
-	return err
+	return nil
 }
 
 func scanClusterChecks(ctx context.Context, cluster string) []scanCheck {
@@ -114,6 +117,9 @@ func scanClusterChecks(ctx context.Context, cluster string) []scanCheck {
 	missingLimits := make([]string, 0)
 	podNamespaces := map[string]bool{}
 	for _, pod := range pods.Items {
+		if scanSystemNamespace(pod.Namespace) {
+			continue
+		}
 		podNamespaces[pod.Namespace] = true
 		unsafe := pod.Spec.HostNetwork || pod.Spec.HostPID || pod.Spec.HostIPC
 		podNonRoot := pod.Spec.SecurityContext != nil && pod.Spec.SecurityContext.RunAsNonRoot != nil && *pod.Spec.SecurityContext.RunAsNonRoot
@@ -265,11 +271,22 @@ func runSecurityScan(ctx context.Context, conn *sql.DB) (map[string]any, error) 
 		return nil, fmt.Errorf("未找到已接入集群，无法执行安全检查")
 	}
 	now := time.Now().Format("2006-01-02 15:04:05")
+	// 先清理已移除集群的检查结果，避免列表中残留早已不存在的集群。
+	placeholders := make([]string, 0, len(clusters))
+	args := make([]any, 0, len(clusters))
 	for _, cluster := range clusters {
-		for _, check := range scanClusterChecks(ctx, cluster) {
-			if err := upsertScanCheck(ctx, conn, check, cluster, now); err != nil {
-				return nil, fmt.Errorf("写入检查结果失败: %w", err)
-			}
+		placeholders = append(placeholders, "?")
+		args = append(args, cluster)
+	}
+	if _, err := conn.ExecContext(ctx,
+		"DELETE FROM `security_checks` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.target')) NOT IN ("+strings.Join(placeholders, ",")+")",
+		args...,
+	); err != nil {
+		return nil, fmt.Errorf("清理过期检查结果失败: %w", err)
+	}
+	for _, cluster := range clusters {
+		if err := replaceScanChecks(ctx, conn, cluster, scanClusterChecks(ctx, cluster), now); err != nil {
+			return nil, fmt.Errorf("写入检查结果失败: %w", err)
 		}
 	}
 	rows, err := conn.QueryContext(ctx, "SELECT data FROM `security_checks`")

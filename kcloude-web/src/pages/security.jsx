@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Button, message, Progress, Modal, Form, Input, Select } from 'antd'
+import { Button, message, Progress, Modal, Form, Input, Select, Tooltip } from 'antd'
 import { UserAddOutlined, SafetyCertificateOutlined, PlusOutlined, CloudDownloadOutlined, KeyOutlined } from '@ant-design/icons'
 import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable } from '../components/ui.jsx'
 import { createResource, downloadCsv, fetchAll, postJson, runResourceAction } from '../api/client'
@@ -10,6 +10,18 @@ import { useAppStore } from '../store/useAppStore'
 const fetchUsers = resourceFetcher('security', 'users')
 const fetchTenants = resourceFetcher('security', 'tenants')
 
+/** 编辑用户时只允许修改资料与授权字段；密码、MFA 等由各自的专用入口维护。 */
+const USER_EDIT_FIELDS = [
+  { name: 'name', label: '显示名称' },
+  { name: 'email', label: '邮箱' },
+  { name: 'roles', label: '角色（逗号分隔）', kind: 'array' },
+  { name: 'clusters', label: '可访问集群（逗号分隔）' },
+]
+/** 角色名被用户绑定和权限约定引用，创建后不可修改；绑定用户数由平台按用户记录统计，不能手填。 */
+const ROLE_EDIT_FIELDS = [
+  { name: 'desc', label: '说明' },
+  { name: 'permissions', label: '权限范围（备注）' },
+]
 export function Users() {
   const [roleModal, setRoleModal] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
@@ -37,7 +49,6 @@ export function Users() {
         role: v.role.trim(),
         desc: v.desc || '',
         permissions: v.permissions || '',
-        users: v.users ?? 0,
         builtin: false,
       })
       message.success('角色已创建')
@@ -139,13 +150,28 @@ export function Users() {
     { title: 'MFA', dataIndex: 'mfa', render: (v) => (v ? <span style={{ color: '#1f8a5b' }}>已开启</span> : <span style={{ color: '#c5821e' }}>未开启</span>) },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
     { title: '最近登录', dataIndex: 'lastLogin', render: (v) => <span className="muted">{v}</span> },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <RowActions items={['编辑用户', '重置密码', '分配角色', r.status === 'Active' ? '禁用' : '启用']} resource={{ module: 'security', resource: 'users', row: r }} actionMap={{ 禁用: 'disable', 启用: 'enable' }} onAction={(label) => { if (label === '重置密码') { setResetRow(r); setResetPwd(''); return true } return false }} /> },
+    {
+      title: '操作',
+      key: 'op',
+      fixed: 'right',
+      render: (_, r) => (
+        <RowActions
+          items={['编辑用户', '重置密码', '重置 MFA', '分配角色', r.status === 'Active' ? '禁用' : '启用']}
+          resource={{ module: 'security', resource: 'users', row: r, editFields: USER_EDIT_FIELDS }}
+          actionMap={{ 禁用: 'disable', 启用: 'enable', '重置 MFA': 'resetMfa' }}
+          onAction={(label) => {
+            if (label === '重置密码') { setResetRow(r); setResetPwd(''); return true }
+            return false
+          }}
+        />
+      ),
+    },
   ]
   return (
     <>
       <DataTablePage
         title="用户与角色"
-        desc="管理平台用户、身份源与 RBAC 角色绑定。支持 OIDC、LDAP、SAML 单点登录与多因素认证。"
+        desc="管理平台用户、多因素认证与基础账号信息。Rancher 风格的角色模板、全局/集群/项目绑定请使用左侧对应页面。"
         fetchData={fetchUsers}
         module="security"
         resource="users"
@@ -154,7 +180,9 @@ export function Users() {
         filters={[{ key: 'status', label: '状态' }]}
         extra={
           <>
-            <Button icon={<KeyOutlined />} onClick={openIdp}>身份源</Button>
+            <Tooltip title="管理本地、OAuth2、OIDC、LDAP/AD 与 SAML 认证源">
+              <Button icon={<KeyOutlined />} href="/security/auth-providers">认证源</Button>
+            </Tooltip>
             <Button icon={<SafetyCertificateOutlined />} onClick={() => setRoleModal(true)}>角色管理</Button>
             <Button type="primary" icon={<UserAddOutlined />} onClick={() => setAddOpen(true)}>添加用户</Button>
           </>
@@ -174,16 +202,22 @@ export function Users() {
             { title: '说明', dataIndex: 'desc' },
             { title: '权限范围', dataIndex: 'permissions' },
             { title: '绑定用户', dataIndex: 'users' },
-            { title: '操作', key: 'op', render: (_, r) => <RowActions items={['编辑', '删除']} resource={{ module: 'security', resource: 'roles', row: r }} /> },
+            { title: '操作', key: 'op', render: (_, r) => <RowActions items={r.builtin ? ['编辑'] : ['编辑', '删除']} resource={{ module: 'security', resource: 'roles', row: r, editFields: ROLE_EDIT_FIELDS }} /> },
           ]}
         />
       </Modal>
       <Modal title="新增角色" open={roleCreateOpen} onCancel={() => setRoleCreateOpen(false)} onOk={submitRole} confirmLoading={savingRole} okText="创建" cancelText="取消" destroyOnClose>
-        <Form form={roleForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ users: 0 }}>
-          <Form.Item label="角色名称" name="role" rules={[{ required: true, message: '请输入角色名称' }]}><Input placeholder="例如 developer" /></Form.Item>
+        <Form form={roleForm} layout="vertical" style={{ marginTop: 12 }}>
+          <Form.Item
+            label="角色名称"
+            name="role"
+            rules={[{ required: true, message: '请输入角色名称' }]}
+            extra="权限按角色名约定：名称中包含模块名（集群 / 工作负载 / 网络 / 存储 / 配置 / 监控 / 运维 / 发布 / 运营）表示可写该模块；包含“只读 / readonly / viewer”则为只读。角色名创建后不可修改。"
+          >
+            <Input placeholder="例如 工作负载只读、发布运维" />
+          </Form.Item>
           <Form.Item label="说明" name="desc"><Input /></Form.Item>
-          <Form.Item label="权限范围" name="permissions" rules={[{ required: true, message: '请输入权限范围' }]}><Input placeholder="例如 工作负载 / 读写" /></Form.Item>
-          <Form.Item label="绑定用户数" name="users"><Input type="number" min={0} /></Form.Item>
+          <Form.Item label="权限范围（备注）" name="permissions" rules={[{ required: true, message: '请输入权限范围' }]}><Input placeholder="例如 工作负载 / 读写（仅作说明，实际权限由角色名约定决定）" /></Form.Item>
         </Form>
       </Modal>
       <Modal title="添加用户" open={addOpen} onCancel={() => setAddOpen(false)} onOk={submitAddUser} confirmLoading={submitting} okText="创建" cancelText="取消" destroyOnClose>
@@ -196,7 +230,7 @@ export function Users() {
           <Form.Item label="可访问集群" name="clusters"><Input /></Form.Item>
         </Form>
       </Modal>
-      <Modal title="身份源配置" open={idpOpen} onCancel={() => setIdpOpen(false)} onOk={submitIdp} confirmLoading={submitting} okText="保存" cancelText="取消" destroyOnClose>
+      <Modal title="身份源配置（尚未接入，仅保存配置）" open={idpOpen} onCancel={() => setIdpOpen(false)} onOk={submitIdp} confirmLoading={submitting} okText="保存" cancelText="取消" destroyOnClose>
         <Form form={idpForm} layout="vertical" style={{ marginTop: 12 }}>
           <Form.Item label="OIDC / SSO" name="oidc"><Select options={[{ label: '启用', value: true }, { label: '停用', value: false }]} /></Form.Item>
           <Form.Item label="OIDC Issuer URL" name="oidcIssuer"><Input /></Form.Item>
@@ -220,15 +254,16 @@ export function Tenants() {
     { title: '集群', dataIndex: 'clusters' },
     { title: 'CPU 配额', dataIndex: 'cpuQuota' },
     { title: '内存配额', dataIndex: 'memQuota' },
+    // 租户用量尚未接入采集，没有数据时显示“未采集”而不是手填的百分比。
     {
       title: 'CPU 使用',
       dataIndex: 'cpuUsed',
-      render: (v) => <Progress percent={v} size="small" strokeColor={v > 80 ? '#d9534f' : '#1f8a5b'} style={{ minWidth: 120 }} />,
+      render: (v) => (typeof v === 'number' ? <Progress percent={v} size="small" strokeColor={v > 80 ? '#d9534f' : '#1f8a5b'} style={{ minWidth: 120 }} /> : <span className="muted">未采集</span>),
     },
     {
       title: '内存使用',
       dataIndex: 'memUsed',
-      render: (v) => <Progress percent={v} size="small" strokeColor={v > 80 ? '#d9534f' : '#1f8a5b'} style={{ minWidth: 120 }} />,
+      render: (v) => (typeof v === 'number' ? <Progress percent={v} size="small" strokeColor={v > 80 ? '#d9534f' : '#1f8a5b'} style={{ minWidth: 120 }} /> : <span className="muted">未采集</span>),
     },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
     { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <RowActions items={['查看配额', '调整配额', '删除']} resource={{ module: 'security', resource: 'tenants', row: r }} /> },
@@ -236,7 +271,7 @@ export function Tenants() {
   return (
     <DataTablePage
       title="多租户"
-      desc="按部门或项目划分租户，为租户分配命名空间、集群与资源配额，实现自服务和资源隔离。"
+      desc="租户直接映射为 Rancher Project：一个租户可绑定多个集群，保存后会在每个集群物化同名 Project；命名空间、配额与成员在项目相关页面管理。"
       fetchData={fetchTenants}
       module="security"
       resource="tenants"
@@ -248,12 +283,10 @@ export function Tenants() {
         { name: 'name', label: '租户名称', required: true },
         { name: 'code', label: '编码', required: true },
         { name: 'owner', label: '负责人' },
-        { name: 'namespaces', label: '命名空间', initialValue: 'default' },
-        { name: 'clusters', label: '集群', initialValue: useAppStore.getState().clusterId || '全部' },
-        { name: 'cpuQuota', label: 'CPU 配额', initialValue: '40 核' },
-        { name: 'memQuota', label: '内存配额', initialValue: '80 GiB' },
-        { name: 'cpuUsed', label: 'CPU 使用（%）', type: 'number', initialValue: 0 },
-        { name: 'memUsed', label: '内存使用（%）', type: 'number', initialValue: 0 },
+        { name: 'namespaces', label: '命名空间（说明字段）', initialValue: '' },
+        { name: 'clusters', label: '绑定集群（逗号分隔，或填“全部”）', initialValue: useAppStore.getState().clusterId || '全部' },
+        { name: 'cpuQuota', label: 'CPU 配额（Project 汇总配置）', initialValue: '40 核' },
+        { name: 'memQuota', label: '内存配额（Project 汇总配置）', initialValue: '80 GiB' },
         { name: 'status', label: '状态', type: 'select', options: ['Active', 'Suspended'], initialValue: 'Active' },
       ]}
     />

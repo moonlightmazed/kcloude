@@ -72,6 +72,30 @@ export async function request(path, { method = 'GET', body, params, signal } = {
   return payload
 }
 
+// 获取受保护的二进制资源（例如需要 Catalog 凭据的 Chart 图标）。
+export async function fetchBlob(path, params) {
+  const token = getToken()
+  const headers = { Accept: '*/*' }
+  if (token) headers.Authorization = `Bearer ${token}`
+  const res = await fetch(`/api${path}${buildQuery(params || {})}`, { headers })
+  if (res.status === 401) {
+    clearAuth()
+    if (!window.location.pathname.startsWith('/login')) window.location.href = '/login'
+    throw new Error('登录已过期，请重新登录')
+  }
+  if (!res.ok) {
+    let message = `请求失败（${res.status}）`
+    try {
+      const payload = await res.json()
+      if (payload?.message) message = payload.message
+    } catch {
+      // 非 JSON 错误响应使用状态码提示。
+    }
+    throw new Error(message)
+  }
+  return res.blob()
+}
+
 export async function login(username, password, otp) {
   const res = await request('/auth/login', { method: 'POST', body: { username, password, otp: otp || '' } })
   setAuth(res.data.token, res.data.user)
@@ -79,10 +103,27 @@ export async function login(username, password, otp) {
 }
 
 export async function logout() {
+  let provider = getUser()?.authProvider
+  if (!provider) {
+    try {
+      provider = (await fetchProfile()).authProvider
+    } catch {
+      provider = ''
+    }
+  }
+  if (provider && provider !== 'local') {
+    const res = await request(`/auth/providers/${encodeURIComponent(provider)}/logout`, {
+      method: 'POST',
+      body: { finalRedirectUrl: '/login' },
+    })
+    return res.data || {}
+  }
   try {
-    await request('/security/profile/logout', { method: 'POST', body: {} })
+    const res = await request('/security/profile/logout', { method: 'POST', body: {} })
+    return res.data || {}
   } catch {
     // 本地退出始终成功，服务端注销失败由 token 过期兜底。
+    return {}
   }
 }
 
@@ -114,8 +155,10 @@ export async function disableMfa(code) {
 const CLUSTER_SCOPED_MODULES = new Set(['workload', 'network', 'storage', 'config', 'observability', 'ops', 'delivery', 'operation'])
 
 export const isClusterScoped = (module, resource) => {
+  if (module === 'workload' && resource === 'catalog-repos') return false
   if (module === 'cluster') return resource === 'nodes' || resource === 'ops'
   if (module === 'operation') return resource === 'cost-rows'
+  if (module === 'security') return ['projects', 'project-namespaces', 'project-quotas', 'cluster-role-template-bindings', 'project-role-template-bindings'].includes(resource)
   return CLUSTER_SCOPED_MODULES.has(module)
 }
 
@@ -140,7 +183,7 @@ export async function listResource(module, resource, { page = 1, pageSize = 10, 
     if (v !== undefined && v !== null && v !== '') params[k] = v
   })
   const res = await request(`/${module}/${resource}`, { params, signal })
-  return { data: res.data || [], total: res.total || 0 }
+  return { data: res.data || [], total: res.total || 0, fallback: res.fallback || '' }
 }
 
 // 在模块顶层创建一次，保证 fetchData 引用稳定，避免表格重复请求。
@@ -159,6 +202,71 @@ export async function removeResource(module, resource, record) {
   const id = record?._id ?? record?.id
   await request(`/${module}/${resource}/${id}`, { method: 'DELETE', params: clusterScopeParams(module, resource) })
   window.dispatchEvent(new Event('kcloudde:data-changed'))
+}
+
+// Live Kubernetes 资源的路径只带资源名，Namespace 和集群通过查询参数传递。
+export async function updateLiveResource(module, resource, record, body) {
+  const cluster = record?.cluster || body?.cluster || getCluster()
+  const namespace = record?.namespace || body?.namespace
+  const params = {}
+  if (cluster) params.cluster = cluster
+  if (namespace) params.namespace = namespace
+  const payload = {
+    ...(body || {}),
+    name: record?.name,
+    ...(cluster ? { cluster } : {}),
+    ...(namespace ? { namespace } : {}),
+  }
+  const res = await request(`/${module}/${resource}/${encodeURIComponent(record?.name || '')}`, {
+    method: 'PUT',
+    body: payload,
+    params,
+  })
+  window.dispatchEvent(new Event('kcloudde:data-changed'))
+  return res.data
+}
+
+export async function removeLiveResource(module, resource, record) {
+  const cluster = record?.cluster || getCluster()
+  const namespace = record?.namespace
+  const params = {}
+  if (cluster) params.cluster = cluster
+  if (namespace) params.namespace = namespace
+  await request(`/${module}/${resource}/${encodeURIComponent(record?.name || '')}`, { method: 'DELETE', params })
+  window.dispatchEvent(new Event('kcloudde:data-changed'))
+}
+
+// 订阅集群真实资源事件。连接失败时静默降级，页面仍可通过刷新按钮重新对齐。
+export function watchClusterEvents(cluster, onChange) {
+  if (!cluster) return () => {}
+  let closed = false
+  let socket = null
+  const connect = async () => {
+    try {
+      const res = await request('/k8s/events/ticket', { method: 'POST', params: { cluster } })
+      if (closed) return
+      const ticket = res.data || {}
+      const wsUrl = ticket.wsUrl || `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}${ticket.wsPath}`
+      socket = new WebSocket(wsUrl)
+      socket.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data)
+          if (payload?.type === 'resource-changed') onChange?.(payload)
+        } catch {
+          // 忽略无法解析的事件帧，下一次事件或手动刷新会重新对齐。
+        }
+      }
+    } catch {
+      // WebSocket 只是实时增强，不影响资源页本身。
+    }
+  }
+  connect()
+  return () => {
+    closed = true
+    if (socket) {
+      try { socket.close() } catch { /* ignore */ }
+    }
+  }
 }
 
 export async function fetchOverview() {
@@ -193,9 +301,9 @@ export async function updateResource(module, resource, record, body) {
   return res.data
 }
 
-// 调用模块级 POST 接口，例如 /api/security/scan。
-export async function postJson(path, body) {
-  const res = await request(path, { method: 'POST', body: body || {} })
+// 调用模块级 POST 接口，例如 /api/security/scan；params 用于附带 cluster 等查询参数。
+export async function postJson(path, body, params) {
+  const res = await request(path, { method: 'POST', body: body || {}, params })
   window.dispatchEvent(new Event('kcloudde:data-changed'))
   return res.data
 }

@@ -1,14 +1,48 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Button, Form, Input, message } from 'antd'
-import { CloudServerOutlined, UserOutlined, LockOutlined } from '@ant-design/icons'
-import { login } from '../api/client'
+import { Button, Form, Input, Modal, Select, message } from 'antd'
+import { CloudServerOutlined, UserOutlined, LockOutlined, KeyOutlined } from '@ant-design/icons'
+import { fetchProfile, login, request, setAuth as persistAuth } from '../api/client'
 import { useAppStore } from '../store/useAppStore'
 
 export default function Login() {
   const navigate = useNavigate()
   const setAuth = useAppStore((s) => s.setAuth)
   const [loading, setLoading] = useState(false)
+  const [providers, setProviders] = useState([])
+  const [ldapOpen, setLdapOpen] = useState(false)
+  const [ldapLoading, setLdapLoading] = useState(false)
+  const [ldapForm] = Form.useForm()
+
+  useEffect(() => {
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+    const token = hash.get('token')
+    const error = hash.get('error')
+    if (error) {
+      message.error(error)
+      window.history.replaceState(null, '', window.location.pathname)
+    }
+    if (token) {
+      setAuth(token, null)
+      persistAuth(token, null)
+      fetchProfile()
+        .then((user) => {
+          setAuth(token, user)
+          persistAuth(token, user)
+          window.history.replaceState(null, '', window.location.pathname)
+          message.success('登录成功')
+          navigate('/overview', { replace: true })
+        })
+        .catch((err) => {
+          setAuth(null, null)
+          persistAuth('', null)
+          message.error(err.message || '单点登录失败')
+        })
+    }
+    request('/auth/providers')
+      .then((res) => setProviders(res.data?.providers || []))
+      .catch(() => {})
+  }, [navigate, setAuth])
 
   const onFinish = async ({ username, password, otp }) => {
     setLoading(true)
@@ -21,6 +55,38 @@ export default function Login() {
       message.error(err.message || '登录失败')
     } finally {
       setLoading(false)
+    }
+  }
+
+  const externalLogin = (provider) => {
+    if (provider.mode === 'ldap') {
+      ldapForm.resetFields()
+      ldapForm.setFieldsValue({ provider: provider.name, username: '', password: '' })
+      setLdapOpen(true)
+      return
+    }
+    window.location.assign(provider.loginPath)
+  }
+
+  const submitLdap = async () => {
+    let values
+    try {
+      values = await ldapForm.validateFields()
+    } catch {
+      return
+    }
+    setLdapLoading(true)
+    try {
+      const res = await request('/auth/ldap/login', { method: 'POST', body: values })
+      const data = res.data || {}
+      setAuth(data.token, data.user)
+      message.success('登录成功')
+      setLdapOpen(false)
+      navigate('/overview', { replace: true })
+    } catch (err) {
+      message.error(err.message || 'LDAP 登录失败')
+    } finally {
+      setLdapLoading(false)
     }
   }
 
@@ -58,12 +124,33 @@ export default function Login() {
             登录
           </Button>
         </Form>
+        {providers.length > 0 && (
+          <div style={{ marginTop: 18, borderTop: '1px solid #edf0f3', paddingTop: 16 }}>
+            <div className="muted" style={{ fontSize: 12, textAlign: 'center', marginBottom: 10 }}>或使用企业身份登录</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {providers.map((provider) => (
+                <Button key={provider.name} icon={<KeyOutlined />} block onClick={() => externalLogin(provider)}>
+                  {provider.displayName || provider.name}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
         {import.meta.env.DEV && (
           <div className="muted" style={{ fontSize: 12, marginTop: 14, textAlign: 'center' }}>
             首次启动请从安全服务日志获取 admin 一次性随机密码
           </div>
         )}
       </div>
+      <Modal title="LDAP / AD 登录" open={ldapOpen} onCancel={() => setLdapOpen(false)} onOk={submitLdap} confirmLoading={ldapLoading} okText="登录" cancelText="取消" destroyOnClose>
+        <Form form={ldapForm} layout="vertical" style={{ marginTop: 12 }}>
+          <Form.Item label="认证源" name="provider" rules={[{ required: true }]}>
+            <Select options={providers.filter((p) => p.mode === 'ldap').map((p) => ({ label: p.displayName || p.name, value: p.name }))} />
+          </Form.Item>
+          <Form.Item label="用户名" name="username" rules={[{ required: true, message: '请输入用户名' }]}><Input /></Form.Item>
+          <Form.Item label="密码" name="password" rules={[{ required: true, message: '请输入密码' }]}><Input.Password /></Form.Item>
+        </Form>
+      </Modal>
     </div>
   )
 }

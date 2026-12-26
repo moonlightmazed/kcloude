@@ -7,6 +7,9 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// StatusMFARequired 表示平台强制 MFA 而用户尚未绑定：令牌有效，但网关只放行个人中心接口用于完成绑定。
+const StatusMFARequired = "MFARequired"
+
 type Claims struct {
 	Username string   `json:"username"`
 	Name     string   `json:"name"`

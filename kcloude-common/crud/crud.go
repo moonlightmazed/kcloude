@@ -40,6 +40,8 @@ type ListQuery struct {
 	SortField string
 	SortOrder string
 	Filters   map[string]string
+	Start     string
+	End       string
 }
 
 // ListResult 是列表结果。
@@ -72,6 +74,12 @@ type Resource struct {
 	BeforeDelete func(ctx context.Context, current map[string]any) error
 	// BeforeDeleteDB 在删除记录前执行同模块数据库清理（例如级联删除子表数据）。
 	BeforeDeleteDB func(ctx context.Context, conn *sql.DB, id uint64, current map[string]any) error
+	// AfterCreate 在数据库记录写入后执行同模块派生数据同步（例如租户物化 Project）。
+	AfterCreate func(ctx context.Context, conn *sql.DB, id uint64, body map[string]any) error
+	// AfterUpdate 在数据库记录合并写入后执行同模块派生数据同步。
+	AfterUpdate func(ctx context.Context, conn *sql.DB, id uint64, current map[string]any) error
+	// AfterDelete 在数据库记录删除后执行派生资源清理/重建。
+	AfterDelete func(ctx context.Context, conn *sql.DB, current map[string]any) error
 	// ExternalList 可用于外置检索（如 ES）；handled=false 时回退到 MySQL。
 	ExternalList func(ctx context.Context, q ListQuery) (ListResult, bool, error)
 	// Actions 定义资源动作，路由为 POST /api/<module>/<resource>/:id/:action。
@@ -80,8 +88,17 @@ type Resource struct {
 	ClusterScoped bool
 	// ClusterField 是记录中集群字段名，默认 cluster；集群资源可用 name。
 	ClusterField string
+	// ClusterCleanup overrides generic cluster-row deletion for a resource and
+	// runs before any generic cleanup so cross-table/downstream state can be
+	// removed while credentials are still available.
+	ClusterCleanup func(ctx context.Context, conn *sql.DB, cluster string) (int64, error)
 	// IdentityFields 用于数据库级唯一约束；为空时按模块和集群作用域推断。
 	IdentityFields []string
+	// DefaultSort/DefaultOrder 是未指定排序时的默认排序（须在 Sort 中声明，或使用内置的 id）；默认按 id 升序。
+	DefaultSort  string
+	DefaultOrder string
+	// TimeField 声明资源中可按 start/end 过滤的时间字段（例如日志的 time）。
+	TimeField string
 }
 
 func (r *Resource) table() string {
@@ -127,7 +144,9 @@ type Registry struct {
 func NewRegistry(module string, conn *sql.DB, c *cache.Client, resources []*Resource) *Registry {
 	m := make(map[string]*Resource, len(resources))
 	for _, r := range resources {
-		r.IdentityFields = defaultIdentityFields(module, r)
+		if len(r.IdentityFields) == 0 {
+			r.IdentityFields = defaultIdentityFields(module, r)
+		}
 		m[r.Name] = r
 	}
 	return &Registry{module: module, db: conn, cache: c, resources: m}
@@ -164,6 +183,14 @@ func Serve(module, defaultAddr string, resources []*Resource, setup func(h *serv
 		return string(c.GetHeader(middleware.HeaderGatewayAuth))
 	}))
 	h.GET("/healthz", func(ctx context.Context, reqCtx *app.RequestContext) {
+		// 数据库不可达时返回 503，避免编排层把“进程存活”误判为“可提供服务”。
+		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := conn.PingContext(pingCtx); err != nil {
+			logger.Printf("[%s] 健康检查数据库不可达: %v", module, err)
+			reqCtx.String(http.StatusServiceUnavailable, module+" db unavailable")
+			return
+		}
 		reqCtx.String(http.StatusOK, module+" ok")
 	})
 	reg.Register(h)
@@ -196,8 +223,28 @@ func (rg *Registry) cleanupCluster(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	deleted := int64(0)
+	customCleaned := false
+	// Run custom cleanup hooks first. Some hooks need to read rows that a
+	// generic cleanup pass would otherwise delete, and need the cluster
+	// credentials to still exist while removing downstream resources.
 	for _, r := range rg.resources {
-		if !r.ClusterScoped || (rg.module == "cluster" && r.Name == "clusters") {
+		if !r.ClusterScoped || r.ClusterCleanup == nil {
+			continue
+		}
+		n, err := r.ClusterCleanup(ctx, rg.db, cluster)
+		if err != nil {
+			response.Fail(c, http.StatusInternalServerError, "清理模块集群数据失败")
+			logger.Printf("[%s] cleanup cluster %s resource %s: %v", rg.module, cluster, r.Name, err)
+			return
+		}
+		deleted += n
+		if n > 0 {
+			customCleaned = true
+			rg.invalidate(ctx, r.table())
+		}
+	}
+	for _, r := range rg.resources {
+		if !r.ClusterScoped || r.ClusterCleanup != nil || (rg.module == "cluster" && r.Name == "clusters") {
 			continue
 		}
 		field := clusterField(r)
@@ -219,6 +266,13 @@ func (rg *Registry) cleanupCluster(ctx context.Context, c *app.RequestContext) {
 		if n, _ := res.RowsAffected(); n > 0 {
 			deleted += n
 			rg.invalidate(ctx, r.table())
+		}
+	}
+	if customCleaned {
+		for _, r := range rg.resources {
+			if r.ClusterScoped {
+				rg.invalidate(ctx, r.table())
+			}
 		}
 	}
 	response.OK(c, map[string]any{"cluster": cluster, "deleted": deleted})
@@ -326,6 +380,11 @@ func identitySchema(r *Resource) (string, string) {
 		",\n  UNIQUE KEY uniq_identity (identity_key)"
 }
 
+// IdentityExpression 按与建表相同的规则生成唯一键表达式，供需要调整唯一键的迁移脚本复用。
+func IdentityExpression(fields []string) string {
+	return identityExpression(&Resource{IdentityFields: fields})
+}
+
 func identityExpression(r *Resource) string {
 	if len(r.IdentityFields) == 0 {
 		return ""
@@ -389,12 +448,22 @@ func parseListQuery(c *app.RequestContext, r *Resource) ListQuery {
 		SortField: string(c.Query("sortField")),
 		SortOrder: strings.ToLower(string(c.Query("sortOrder"))),
 		Filters:   map[string]string{},
+		Start:     strings.TrimSpace(string(c.Query("start"))),
+		End:       strings.TrimSpace(string(c.Query("end"))),
 	}
-	if !contains(r.Sort, q.SortField) {
+	// id 是内置排序字段（按数据库主键），其余排序字段必须在资源中声明。
+	if !contains(r.Sort, q.SortField) && q.SortField != "id" {
 		q.SortField = ""
 	}
 	if q.SortOrder != "ascend" && q.SortOrder != "descend" {
 		q.SortOrder = ""
+	}
+	if q.SortField == "" && r.DefaultSort != "" && (contains(r.Sort, r.DefaultSort) || r.DefaultSort == "id") {
+		q.SortField = r.DefaultSort
+		q.SortOrder = r.DefaultOrder
+		if q.SortOrder != "ascend" && q.SortOrder != "descend" {
+			q.SortOrder = "descend"
+		}
 	}
 	for _, f := range r.Filter {
 		if v := strings.TrimSpace(string(c.Query(f))); v != "" {
@@ -409,12 +478,83 @@ func parseListQuery(c *app.RequestContext, r *Resource) ListQuery {
 	return q
 }
 
+func appendListTimeRangeConditions(where []string, args []any, r *Resource, q ListQuery) ([]string, []any) {
+	if r == nil || !safeFieldPattern.MatchString(r.TimeField) {
+		return where, args
+	}
+	timeExpr := fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s'))", r.TimeField)
+	if start := strings.TrimSpace(q.Start); start != "" {
+		where = append(where, timeExpr+" >= ?")
+		args = append(args, start)
+	}
+	if end := strings.TrimSpace(q.End); end != "" {
+		where = append(where, timeExpr+" <= ?")
+		args = append(args, end)
+	}
+	return where, args
+}
+
 func cacheVersionKey(table string) string { return "kcloudde:crud:" + table + ":ver" }
 
-func listCacheKey(table string, version int64, q ListQuery) string {
-	raw, _ := json.Marshal(q)
+// listCacheKey 生成列表缓存键；scope 是集群白名单签名，避免受限用户命中他人范围的缓存页。
+func listCacheKey(table string, version int64, q ListQuery, scope string) string {
+	raw, _ := json.Marshal(struct {
+		Query ListQuery
+		Scope string
+	}{Query: q, Scope: scope})
 	sum := sha1.Sum(raw)
 	return fmt.Sprintf("kcloudde:crud:%s:v%d:%s", table, version, hex.EncodeToString(sum[:]))
+}
+
+// clusterScopeKey 把集群白名单序列化为稳定的缓存键片段；非受限用户返回空串。
+func clusterScopeKey(allowed map[string]bool, restricted bool) string {
+	if !restricted || len(allowed) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(allowed))
+	for name := range allowed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, "\x00")
+}
+
+func namespaceScopeKey(allowed map[string]bool) string {
+	if len(allowed) == 0 {
+		return "-"
+	}
+	names := make([]string, 0, len(allowed))
+	for name := range allowed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, "\x00")
+}
+
+// resourceNamespaced 判断资源是否按 Kubernetes namespace 归属。
+func resourceNamespaced(r *Resource) bool {
+	if !r.ClusterScoped {
+		return false
+	}
+	if contains(r.Filter, "namespace") || contains(r.Search, "namespace") {
+		return true
+	}
+	switch r.Name {
+	case "deployments", "pods", "statefulsets", "daemonsets", "jobs", "cronjobs",
+		"helm-apps", "services", "ingresses", "policies", "volumes", "snapshots",
+		"configmaps", "secrets", "hpas", "backups", "releases", "gitops-apps",
+		"alert-rules", "alert-events", "logs", "cost-rows":
+		return true
+	default:
+		return false
+	}
+}
+
+func externalListFallback(err error) string {
+	if err != nil {
+		return "mysql"
+	}
+	return ""
 }
 
 func (rg *Registry) invalidate(ctx context.Context, table string) {
@@ -429,6 +569,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 	}
 	q := parseListQuery(c, r)
 	allowed, restrictedCluster := middleware.ClusterScopeFromRequest(c)
+	allowedNamespaces, restrictedNamespace := middleware.NamespaceScopeFromRequest(c)
 	if r.ClusterScoped && restrictedCluster {
 		if cluster := q.Filters[clusterField(r)]; cluster != "" && !allowed[cluster] {
 			response.Fail(c, http.StatusForbidden, "当前账号无权访问集群 "+cluster)
@@ -436,12 +577,14 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 		}
 	}
 
+	fallback := ""
 	if r.ExternalList != nil {
 		res, handled, err := r.ExternalList(ctx, q)
 		if err != nil {
+			fallback = externalListFallback(err)
 			logger.Printf("[%s] 外置检索失败，回退 MySQL: %v", rg.module, err)
 		} else if handled {
-			res.Rows, res.Total = filterClusterRows(r, allowed, restrictedCluster, res.Rows, res.Total)
+			res.Rows, res.Total = filterScopedRows(r, allowed, restrictedCluster, allowedNamespaces, restrictedNamespace, res.Rows, res.Total)
 			response.List(c, res.Rows, res.Total, q.Page, q.PageSize)
 			return
 		}
@@ -450,17 +593,20 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 	var cacheKey string
 	if rg.cache != nil {
 		ver := rg.cache.Version(ctx, cacheVersionKey(r.table()))
-		cacheKey = listCacheKey(r.table(), ver, q)
+		scope := clusterScopeKey(allowed, restrictedCluster)
+		if restrictedNamespace {
+			scope += "|ns|" + namespaceScopeKey(allowedNamespaces)
+		}
+		cacheKey = listCacheKey(r.table(), ver, q, scope)
 		if raw, ok := rg.cache.Get(ctx, cacheKey); ok {
 			var cached ListResult
 			if err := json.Unmarshal([]byte(raw), &cached); err == nil {
-				cached.Rows, cached.Total = filterClusterRows(r, allowed, restrictedCluster, cached.Rows, cached.Total)
-				response.List(c, cached.Rows, cached.Total, q.Page, q.PageSize)
+				cached.Rows, cached.Total = filterScopedRows(r, allowed, restrictedCluster, allowedNamespaces, restrictedNamespace, cached.Rows, cached.Total)
+				response.ListWithFallback(c, cached.Rows, cached.Total, q.Page, q.PageSize, fallback)
 				return
 			}
 		}
 	}
-
 	where := []string{"1=1"}
 	args := make([]any, 0, 4)
 	if r.ClusterScoped && restrictedCluster && len(allowed) > 0 {
@@ -478,6 +624,23 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 			where = append(where, "name IN ("+strings.Join(placeholders, ",")+")")
 		} else {
 			where = append(where, "JSON_UNQUOTE(JSON_EXTRACT(data, '$."+clusterField(r)+"')) IN ("+strings.Join(placeholders, ",")+")")
+		}
+	}
+	if restrictedNamespace && resourceNamespaced(r) {
+		allowedList := make([]string, 0, len(allowedNamespaces))
+		for name := range allowedNamespaces {
+			allowedList = append(allowedList, name)
+		}
+		sort.Strings(allowedList)
+		if len(allowedList) == 0 {
+			where = append(where, "1=0")
+		} else {
+			placeholders := make([]string, 0, len(allowedList))
+			for _, name := range allowedList {
+				placeholders = append(placeholders, "?")
+				args = append(args, name)
+			}
+			where = append(where, "JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')) IN ("+strings.Join(placeholders, ",")+")")
 		}
 	}
 	if q.Keyword != "" {
@@ -504,6 +667,7 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 			args = append(args, v)
 		}
 	}
+	where, args = appendListTimeRangeConditions(where, args, r, q)
 	whereSQL := strings.Join(where, " AND ")
 
 	var total int64
@@ -514,7 +678,12 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 	}
 
 	orderSQL := "id ASC"
-	if q.SortField != "" && q.SortOrder != "" && safeFieldPattern.MatchString(q.SortField) {
+	if q.SortField == "id" {
+		orderSQL = "id ASC"
+		if q.SortOrder == "descend" {
+			orderSQL = "id DESC"
+		}
+	} else if q.SortField != "" && q.SortOrder != "" && safeFieldPattern.MatchString(q.SortField) {
 		expr := fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s'))", q.SortField)
 		if contains(r.Numeric, q.SortField) {
 			expr = fmt.Sprintf("CAST(%s AS DECIMAL(20,4))", expr)
@@ -562,8 +731,8 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 			rg.cache.Set(ctx, cacheKey, string(raw), cacheTTL)
 		}
 	}
-	rows, total = filterClusterRows(r, allowed, restrictedCluster, rows, total)
-	response.List(c, rows, total, q.Page, q.PageSize)
+	rows, total = filterScopedRows(r, allowed, restrictedCluster, allowedNamespaces, restrictedNamespace, rows, total)
+	response.ListWithFallback(c, rows, total, q.Page, q.PageSize, fallback)
 }
 
 func (rg *Registry) Get(ctx context.Context, c *app.RequestContext) {
@@ -614,6 +783,8 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	delete(body, "_id")
+	// 把网关转发的操作人/角色透传给钩子，便于记录操作者或按身份限制行为。
+	ctx = middleware.WithIdentityGroups(ctx, string(c.GetHeader(middleware.HeaderAuthUser)), middleware.RolesFromRequest(c), middleware.GroupsFromRequest(c))
 	if r.ClusterScoped {
 		field := clusterField(r)
 		if cluster := strings.TrimSpace(string(c.Query("cluster"))); cluster != "" && valueString(body[field]) == "" {
@@ -623,6 +794,13 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 	if ns, ok := body["namespace"]; ok && isSystemNamespace(ns) {
 		response.Fail(c, http.StatusForbidden, "系统命名空间组件不允许通过接口创建")
 		return
+	}
+	// 集群范围校验必须先于任何钩子执行：BeforeCreate 可能已经在真实集群中创建资源。
+	if r.ClusterScoped {
+		if err := requireClusterAccess(c, r, map[string]string{clusterField(r): valueString(body[clusterField(r)])}, body, false); err != nil {
+			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
 	}
 	if r.ValidateCreate != nil {
 		if err := r.ValidateCreate(ctx, rg.db, body); err != nil {
@@ -643,12 +821,6 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 			return
 		}
 	}
-	if r.ClusterScoped {
-		if err := requireClusterAccess(c, r, map[string]string{clusterField(r): valueString(body[clusterField(r)])}, body, false); err != nil {
-			response.Fail(c, http.StatusForbidden, err.Error())
-			return
-		}
-	}
 	name := r.nameOf(body)
 	if name == "" && r.NameField == "id" {
 		// 工单、账单等资源允许不传 id，由服务端生成。
@@ -666,7 +838,7 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 	}
 	res, err := rg.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO `%s` (name, data) VALUES (?, ?)", r.table()), name, raw)
 	if err != nil {
-		if isDuplicateKeyError(err) {
+		if IsDuplicateKeyError(err) {
 			response.Fail(c, http.StatusConflict, "同类资源已存在，请勿重复创建")
 			return
 		}
@@ -677,6 +849,15 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 	id, _ := res.LastInsertId()
 	rg.invalidate(ctx, r.table())
 	body["_id"] = id
+	if r.AfterCreate != nil {
+		if err := r.AfterCreate(ctx, rg.db, uint64(id), body); err != nil {
+			_, _ = rg.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM `%s` WHERE id = ?", r.table()), id)
+			rg.invalidate(ctx, r.table())
+			response.Fail(c, http.StatusInternalServerError, "同步关联数据失败: "+err.Error())
+			logger.Printf("[%s] after create %s: %v", rg.module, r.table(), err)
+			return
+		}
+	}
 	response.Created(c, stripHidden(body, r.Hidden))
 }
 
@@ -718,6 +899,23 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusForbidden, "系统组件只允许只读访问")
 		return
 	}
+	// 集群范围与标识校验必须先于任何钩子执行：BeforeUpdate 会直接修改真实 Kubernetes 资源，
+	// 若在其后才拒绝，受限用户已经完成了跨集群写操作。
+	if r.ClusterScoped {
+		if err := requireClusterAccess(c, r, nil, current, false); err != nil {
+			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
+		if field := clusterField(r); valueString(body[field]) != "" && valueString(body[field]) != valueString(current[field]) {
+			if field == "name" {
+				response.Fail(c, http.StatusBadRequest, "资源名称创建后不可修改")
+			} else {
+				response.Fail(c, http.StatusBadRequest, "不允许修改记录所属集群")
+			}
+			return
+		}
+	}
+	ctx = middleware.WithIdentityGroups(ctx, string(c.GetHeader(middleware.HeaderAuthUser)), middleware.RolesFromRequest(c), middleware.GroupsFromRequest(c))
 	if r.ValidateUpdate != nil {
 		if err := r.ValidateUpdate(ctx, rg.db, id, current, body); err != nil {
 			response.Fail(c, http.StatusBadRequest, err.Error())
@@ -734,16 +932,6 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 				status = http.StatusServiceUnavailable
 			}
 			response.Fail(c, status, err.Error())
-			return
-		}
-	}
-	if r.ClusterScoped {
-		if err := requireClusterAccess(c, r, nil, current, false); err != nil {
-			response.Fail(c, http.StatusForbidden, err.Error())
-			return
-		}
-		if field := clusterField(r); valueString(body[field]) != "" && valueString(body[field]) != valueString(current[field]) {
-			response.Fail(c, http.StatusBadRequest, "不允许修改记录所属集群")
 			return
 		}
 	}
@@ -764,7 +952,7 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	if _, err := rg.db.ExecContext(ctx, fmt.Sprintf("UPDATE `%s` SET name = ?, data = ? WHERE id = ?", r.table()), name, merged, id); err != nil {
-		if isDuplicateKeyError(err) {
+		if IsDuplicateKeyError(err) {
 			response.Fail(c, http.StatusConflict, "更新后会与现有资源标识重复")
 			return
 		}
@@ -774,6 +962,13 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 	}
 	rg.invalidate(ctx, r.table())
 	current["_id"] = id
+	if r.AfterUpdate != nil {
+		if err := r.AfterUpdate(ctx, rg.db, id, current); err != nil {
+			response.Fail(c, http.StatusInternalServerError, "同步关联数据失败: "+err.Error())
+			logger.Printf("[%s] after update %s: %v", rg.module, r.table(), err)
+			return
+		}
+	}
 	response.OK(c, stripHidden(current, r.Hidden))
 }
 
@@ -802,6 +997,7 @@ func (rg *Registry) Delete(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusForbidden, "系统组件不允许删除")
 		return
 	}
+	ctx = middleware.WithIdentityGroups(ctx, string(c.GetHeader(middleware.HeaderAuthUser)), middleware.RolesFromRequest(c), middleware.GroupsFromRequest(c))
 	if r.ClusterScoped {
 		current := map[string]any{}
 		_ = json.Unmarshal(raw, &current)
@@ -844,6 +1040,14 @@ func (rg *Registry) Delete(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	rg.invalidate(ctx, r.table())
+	if r.AfterDelete != nil {
+		current := map[string]any{}
+		if json.Unmarshal(raw, &current) == nil {
+			if err := r.AfterDelete(ctx, rg.db, current); err != nil {
+				logger.Printf("[%s] after delete %s: %v", rg.module, r.table(), err)
+			}
+		}
+	}
 	response.OK(c, map[string]any{"deleted": true, "_id": id})
 }
 
@@ -884,7 +1088,7 @@ func escapeLike(s string) string {
 	return strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(s)
 }
 
-func isDuplicateKeyError(err error) bool {
+func IsDuplicateKeyError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -918,36 +1122,56 @@ func valueString(v any) string {
 // 网关已经做一次校验，这里仍然校验数据库中的记录所属集群，避免通过记录 ID 越权。
 func requireClusterAccess(c *app.RequestContext, r *Resource, filters map[string]string, record map[string]any, isUpdate bool) error {
 	allowed, restricted := middleware.ClusterScopeFromRequest(c)
-	if !restricted {
-		return nil
+	if restricted {
+		field := clusterField(r)
+		cluster := ""
+		if filters != nil {
+			cluster = valueString(filters[field])
+		}
+		if cluster == "" && record != nil {
+			cluster = valueString(record[field])
+		}
+		if cluster == "" {
+			return fmt.Errorf("当前账号为集群受限账号，无法确定目标集群")
+		}
+		if !allowed[cluster] {
+			return fmt.Errorf("当前账号无权访问集群 %s", cluster)
+		}
 	}
-	field := clusterField(r)
-	cluster := ""
-	if filters != nil {
-		cluster = valueString(filters[field])
-	}
-	if cluster == "" && record != nil {
-		cluster = valueString(record[field])
-	}
-	if cluster == "" {
-		return fmt.Errorf("当前账号为集群受限账号，无法确定目标集群")
-	}
-	if !allowed[cluster] {
-		return fmt.Errorf("当前账号无权访问集群 %s", cluster)
+	allowedNamespaces, restrictedNamespace := middleware.NamespaceScopeFromRequest(c)
+	if restrictedNamespace && resourceNamespaced(r) {
+		ns := ""
+		if filters != nil {
+			ns = valueString(filters["namespace"])
+		}
+		if ns == "" && record != nil {
+			ns = valueString(record["namespace"])
+		}
+		if ns == "" {
+			return fmt.Errorf("当前账号为 Project 受限账号，无法确定目标命名空间")
+		}
+		if !allowedNamespaces[ns] {
+			return fmt.Errorf("当前账号无权访问命名空间 %s", ns)
+		}
 	}
 	return nil
 }
 
-func filterClusterRows(r *Resource, allowed map[string]bool, restricted bool, rows []map[string]any, total int64) ([]map[string]any, int64) {
-	if !r.ClusterScoped || !restricted {
+func filterScopedRows(r *Resource, allowedClusters map[string]bool, restrictedCluster bool, allowedNamespaces map[string]bool, restrictedNamespace bool, rows []map[string]any, total int64) ([]map[string]any, int64) {
+	if !r.ClusterScoped || (!restrictedCluster && !restrictedNamespace) {
 		return rows, total
 	}
 	field := clusterField(r)
+	namespaced := resourceNamespaced(r)
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		if allowed[valueString(row[field])] {
-			out = append(out, row)
+		if restrictedCluster && !allowedClusters[valueString(row[field])] {
+			continue
 		}
+		if restrictedNamespace && namespaced && !allowedNamespaces[valueString(row["namespace"])] {
+			continue
+		}
+		out = append(out, row)
 	}
 	if len(out) == len(rows) {
 		return out, total

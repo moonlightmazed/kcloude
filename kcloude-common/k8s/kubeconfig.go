@@ -9,8 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+
+	"k8s.io/client-go/tools/clientcmd/api"
 
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -18,6 +21,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"kcloude/kcloude-common/config"
+	"kcloude/kcloude-common/logger"
 	"kcloude/kcloude-common/middleware"
 )
 
@@ -38,21 +42,60 @@ func InspectKubeconfig(content []byte) (contextName, clusterName, server string,
 		return "", "", "", fmt.Errorf("kubeconfig 为空")
 	}
 	contextName = strings.TrimSpace(cfg.CurrentContext)
-	if contextName != "" {
-		if ctxObj, ok := cfg.Contexts[contextName]; ok && ctxObj != nil {
-			clusterName = ctxObj.Cluster
-		}
-	}
-	if clusterName != "" {
-		if clusterObj, ok := cfg.Clusters[clusterName]; ok && clusterObj != nil {
-			server = clusterObj.Server
-		}
-	}
 	if contextName == "" {
 		contextName = "default"
 	}
+	return inspectLoaded(cfg, contextName)
+}
+
+// InspectContext 解析 kubeconfig 中指定上下文对应的集群名与 API Server；contextName 为空时使用当前上下文。
+// 用于导入时让用户在多集群 kubeconfig 中选择要接入的上下文。
+func InspectContext(content []byte, contextName string) (ctxName, clusterName, server string, err error) {
+	cfg, err := clientcmd.Load(content)
+	if err != nil {
+		return "", "", "", fmt.Errorf("解析 kubeconfig 失败: %w", err)
+	}
+	if cfg == nil {
+		return "", "", "", fmt.Errorf("kubeconfig 为空")
+	}
+	ctxName = strings.TrimSpace(contextName)
+	if ctxName == "" {
+		ctxName = strings.TrimSpace(cfg.CurrentContext)
+	}
+	if ctxName == "" {
+		return "", "", "", fmt.Errorf("kubeconfig 未设置 current-context，请指定要使用的上下文")
+	}
+	return inspectLoaded(cfg, ctxName)
+}
+
+// ListContexts 返回 kubeconfig 中的全部上下文名称，供导入界面选择。
+func ListContexts(content []byte) (current string, names []string, err error) {
+	cfg, err := clientcmd.Load(content)
+	if err != nil {
+		return "", nil, fmt.Errorf("解析 kubeconfig 失败: %w", err)
+	}
+	if cfg == nil {
+		return "", nil, fmt.Errorf("kubeconfig 为空")
+	}
+	names = make([]string, 0, len(cfg.Contexts))
+	for name := range cfg.Contexts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.TrimSpace(cfg.CurrentContext), names, nil
+}
+
+func inspectLoaded(cfg *api.Config, contextName string) (ctxName, clusterName, server string, err error) {
+	ctxObj, ok := cfg.Contexts[contextName]
+	if !ok || ctxObj == nil {
+		return "", "", "", fmt.Errorf("kubeconfig 中不存在上下文 %q", contextName)
+	}
+	clusterName = strings.TrimSpace(ctxObj.Cluster)
 	if clusterName == "" {
 		clusterName = contextName
+	}
+	if clusterObj, ok := cfg.Clusters[clusterName]; ok && clusterObj != nil {
+		server = clusterObj.Server
 	}
 	return contextName, clusterName, server, nil
 }
@@ -76,6 +119,10 @@ func NewClients(kubeconfig []byte, contextName string) (*Clients, error) {
 	restCfg.Timeout = 15 * time.Second
 	restCfg.QPS = 50
 	restCfg.Burst = 100
+	return clientsForRestConfig(restCfg)
+}
+
+func clientsForRestConfig(restCfg *rest.Config) (*Clients, error) {
 	typed, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
 		return nil, fmt.Errorf("创建 Kubernetes typed 客户端失败: %w", err)
@@ -123,6 +170,35 @@ func clusterServiceURL() string {
 	return strings.TrimRight(config.Get("SVC_CLUSTER", "http://127.0.0.1:9001"), "/")
 }
 
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+// internalProxyConfig points client-go at the cluster service's authenticated
+// Kubernetes proxy. It intentionally carries no downstream credential: the
+// cluster service chooses the saved kubeconfig or Agent tunnel and applies
+// the impersonation headers added by client-go.
+func internalProxyConfig(clusterName string) *rest.Config {
+	restCfg := &rest.Config{
+		Host:    clusterServiceURL() + "/internal/k8s-proxy/" + url.PathEscape(strings.TrimSpace(clusterName)),
+		Timeout: 15 * time.Second,
+		QPS:     50,
+		Burst:   100,
+	}
+	restCfg.WrapTransport = func(base http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			clone := req.Clone(req.Context())
+			// Apply internal authentication only to the platform hop. The
+			// cluster service strips these headers before forwarding.
+			middleware.ApplyInternalHeaders(clone.Header, config.InternalToken(), config.JWTSecret())
+			return base.RoundTrip(clone)
+		})
+	}
+	return restCfg
+}
+
 type kubeconfigBundle struct {
 	Name       string `json:"name"`
 	Context    string `json:"context"`
@@ -153,10 +229,18 @@ func FetchClusterKubeconfig(ctx context.Context, clusterName string) (content, c
 	if resp.StatusCode >= 300 {
 		return "", "", fmt.Errorf("读取集群 kubeconfig 失败: HTTP %d", resp.StatusCode)
 	}
-	var bundle kubeconfigBundle
-	if err := json.Unmarshal(body, &bundle); err != nil {
+	var envelope struct {
+		Code    int              `json:"code"`
+		Message string           `json:"message"`
+		Data    kubeconfigBundle `json:"data"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
 		return "", "", fmt.Errorf("解析集群凭据失败: %w", err)
 	}
+	if envelope.Code != 0 {
+		return "", "", fmt.Errorf("读取集群 kubeconfig 失败: %s", envelope.Message)
+	}
+	bundle := envelope.Data
 	if strings.TrimSpace(bundle.Kubeconfig) == "" {
 		return "", "", fmt.Errorf("集群 %s 未保存 kubeconfig", clusterName)
 	}
@@ -174,14 +258,94 @@ func ClientsForCluster(ctx context.Context, clusterName string) (*Clients, error
 		}
 		return localClients("")
 	}
-	content, contextName, err := FetchClusterKubeconfig(ctx, clusterName)
-	if err == nil {
-		return NewClients([]byte(content), contextName)
-	}
-	if !allowLocalKubeconfig() {
+	_ = ctx
+	return clientsForRestConfig(internalProxyConfig(clusterName))
+}
+
+// ClientsForClusterAs returns a Kubernetes client impersonating the request
+// user and groups. This enforces downstream Kubernetes RBAC for user-triggered
+// operations while retaining the platform server identity only for platform
+// controllers/reconcilers.
+func ClientsForClusterAs(ctx context.Context, clusterName, username string, groups []string) (*Clients, error) {
+	clients, err := ClientsForCluster(ctx, clusterName)
+	if err != nil {
 		return nil, err
 	}
-	return localClients(clusterName)
+	return clients.AsUser(username, groups)
+}
+
+// AsUser returns a new Clients using Kubernetes impersonation. An empty
+// username means no impersonation and returns the receiver unchanged.
+func (c *Clients) AsUser(username string, groups []string) (*Clients, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return c, nil
+	}
+	if c.RestConfig == nil {
+		return nil, fmt.Errorf("Kubernetes 配置不可用")
+	}
+	if c.Kube == nil || c.Dynamic == nil {
+		return nil, fmt.Errorf("Kubernetes 客户端不可用")
+	}
+	cleanGroups := make([]string, 0, len(groups))
+	for _, group := range groups {
+		if group = strings.TrimSpace(group); group != "" {
+			cleanGroups = append(cleanGroups, group)
+		}
+	}
+	// Copy only the impersonation fields so this cannot accidentally change or
+	// mutate the server-side configuration used by controllers.
+	impersonated := *c.RestConfig
+	impersonated.Impersonate = rest.ImpersonationConfig{
+		UserName: username,
+		Groups:   cleanGroups,
+	}
+	typed, err := kubernetes.NewForConfig(&impersonated)
+	if err != nil {
+		return nil, fmt.Errorf("创建用户身份 Kubernetes 客户端失败: %w", err)
+	}
+	dynamic, err := dynamic.NewForConfig(&impersonated)
+	if err != nil {
+		return nil, fmt.Errorf("创建用户身份 dynamic 客户端失败: %w", err)
+	}
+	return &Clients{Kube: typed, Dynamic: dynamic, RestConfig: &impersonated}, nil
+}
+
+// ClientsForClusterFromContext returns a client using the caller identity when
+// the request carries one. Background controllers and admins keep the server
+// identity. Business modules should use this instead of ClientsForCluster so
+// user-triggered K8s writes are checked by downstream RBAC.
+func ClientsForClusterFromContext(ctx context.Context, clusterName string) (*Clients, error) {
+	identity := middleware.IdentityFromContext(ctx)
+	if identity == nil || strings.TrimSpace(identity.Actor) == "" || middleware.HasAdminRole(identity.Roles) {
+		return ClientsForCluster(ctx, clusterName)
+	}
+	groups := append([]string{"system:authenticated"}, identity.Groups...)
+	return ClientsForClusterAs(ctx, clusterName, identity.Actor, groups)
+}
+
+// TriggerClusterSync 请求 cluster 服务在后台同步指定集群（尽力而为，失败只记日志）。
+// 其他模块在直接变更集群资源（如 YAML 导入、GitOps 同步）后调用，使平台数据尽快反映真实状态。
+func TriggerClusterSync(cluster string) {
+	if strings.TrimSpace(cluster) == "" {
+		return
+	}
+	target := clusterServiceURL()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target+"/internal/sync-cluster?cluster="+url.QueryEscape(cluster), nil)
+		if err != nil {
+			return
+		}
+		middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+		resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+		if err != nil {
+			logger.Printf("[k8s] 触发集群 %s 同步失败: %v", cluster, err)
+			return
+		}
+		_ = resp.Body.Close()
+	}()
 }
 
 func allowLocalKubeconfig() bool {
@@ -200,4 +364,3 @@ func localClients(clusterName string) (*Clients, error) {
 	}
 	return clients, nil
 }
-

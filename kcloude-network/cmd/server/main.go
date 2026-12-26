@@ -3,16 +3,16 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"kcloude/kcloude-common/crud"
+	kubeclient "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
 	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/response"
@@ -76,67 +76,106 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 			response.Fail(c, http.StatusForbidden, "当前账号无权访问该集群控制器")
 			return
 		}
-		rows, err := conn.QueryContext(ctx, "SELECT data FROM `network_ingresses`")
+		clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 		if err != nil {
-			response.Fail(c, http.StatusInternalServerError, "读取 Ingress 失败")
-			logger.Printf("[network] controllers: %v", err)
+			response.Fail(c, http.StatusBadGateway, "连接集群失败: "+err.Error())
 			return
 		}
-		defer rows.Close()
+		classes, err := clients.Kube.NetworkingV1().IngressClasses().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			response.Fail(c, http.StatusBadGateway, "读取 IngressClass 失败: "+err.Error())
+			return
+		}
 		type controller struct {
-			Name      string   `json:"name"`
-			Ingresses int      `json:"ingresses"`
-			Clusters  []string `json:"clusters"`
-			Addresses []string `json:"addresses"`
+			Name       string   `json:"name"`
+			Controller string   `json:"controller,omitempty"`
+			Default    bool     `json:"default"`
+			Ingresses  int      `json:"ingresses"`
+			Clusters   []string `json:"clusters"`
+			Addresses  []string `json:"addresses"`
 		}
 		byClass := map[string]*controller{}
-		for rows.Next() {
-			var raw []byte
-			if err := rows.Scan(&raw); err != nil {
-				continue
+		for _, class := range classes.Items {
+			byClass[class.Name] = &controller{
+				Name: class.Name, Controller: class.Spec.Controller, Default: class.Annotations["ingressclass.kubernetes.io/is-default-class"] == "true",
+				Clusters: []string{cluster}, Addresses: []string{},
 			}
-			data := map[string]any{}
-			if err := json.Unmarshal(raw, &data); err != nil {
-				continue
-			}
-			if cluster != "" && valueString(data["cluster"]) != cluster {
-				continue
-			}
-			class := valueString(data["class"])
-			if class == "" {
-				class = "未指定"
+		}
+		ingresses, err := clients.Kube.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			response.Fail(c, http.StatusBadGateway, "读取 Ingress 失败: "+err.Error())
+			return
+		}
+		for _, ing := range ingresses.Items {
+			class := "未指定"
+			if ing.Spec.IngressClassName != nil && strings.TrimSpace(*ing.Spec.IngressClassName) != "" {
+				class = *ing.Spec.IngressClassName
 			}
 			ctrl := byClass[class]
 			if ctrl == nil {
-				ctrl = &controller{Name: class}
+				ctrl = &controller{Name: class, Clusters: []string{cluster}, Addresses: []string{}}
 				byClass[class] = ctrl
 			}
 			ctrl.Ingresses++
-			seen := func(list []string, v string) bool {
-				for _, item := range list {
-					if item == v {
-						return true
+			for _, lb := range ing.Status.LoadBalancer.Ingress {
+				address := lb.IP
+				if address == "" {
+					address = lb.Hostname
+				}
+				if address != "" && !containsString(ctrl.Addresses, address) {
+					ctrl.Addresses = append(ctrl.Addresses, address)
+				}
+			}
+		}
+		services, err := clients.Kube.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		if err == nil {
+			for _, service := range services.Items {
+				if service.Spec.Type != "LoadBalancer" {
+					continue
+				}
+				for _, lb := range service.Status.LoadBalancer.Ingress {
+					address := lb.IP
+					if address == "" {
+						address = lb.Hostname
+					}
+					if address == "" {
+						continue
+					}
+					owner := "LoadBalancer/" + service.Namespace + "/" + service.Name
+					ctrl := byClass[owner]
+					if ctrl == nil {
+						ctrl = &controller{Name: owner, Controller: "kubernetes.io/service-loadbalancer", Clusters: []string{cluster}}
+						byClass[owner] = ctrl
+					}
+					if !containsString(ctrl.Addresses, address) {
+						ctrl.Addresses = append(ctrl.Addresses, address)
 					}
 				}
-				return false
-			}
-			if cluster := valueString(data["cluster"]); cluster != "" && !seen(ctrl.Clusters, cluster) {
-				ctrl.Clusters = append(ctrl.Clusters, cluster)
-			}
-			if addr := valueString(data["addresses"]); addr != "" && !seen(ctrl.Addresses, addr) {
-				ctrl.Addresses = append(ctrl.Addresses, addr)
 			}
 		}
 		out := make([]*controller, 0, len(byClass))
 		for _, ctrl := range byClass {
-			sort.Strings(ctrl.Clusters)
-			sort.Strings(ctrl.Addresses)
 			out = append(out, ctrl)
 		}
-		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		for i := 0; i < len(out); i++ {
+			for j := i + 1; j < len(out); j++ {
+				if out[j].Name < out[i].Name {
+					out[i], out[j] = out[j], out[i]
+				}
+			}
+		}
 		response.OK(c, out)
 	})
 	return nil
+}
+
+func containsString(items []string, value string) bool {
+	for _, item := range items {
+		if item == value {
+			return true
+		}
+	}
+	return false
 }
 
 func main() {

@@ -2,6 +2,7 @@ package response
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
 
@@ -22,6 +23,7 @@ type ListEnvelope struct {
 	Total    int64            `json:"total"`
 	Page     int              `json:"page"`
 	PageSize int              `json:"pageSize"`
+	Fallback string           `json:"fallback,omitempty"`
 }
 
 func OK(c *app.RequestContext, data any) {
@@ -33,11 +35,17 @@ func Created(c *app.RequestContext, data any) {
 }
 
 func List(c *app.RequestContext, rows []map[string]any, total int64, page, pageSize int) {
+	ListWithFallback(c, rows, total, page, pageSize, "")
+}
+
+// ListWithFallback 在分页响应中标记外置检索失败后的存储回退（例如 ES -> MySQL）。
+func ListWithFallback(c *app.RequestContext, rows []map[string]any, total int64, page, pageSize int, fallback string) {
 	if rows == nil {
 		rows = []map[string]any{}
 	}
 	c.JSON(http.StatusOK, ListEnvelope{
 		Code: errcode.OK, Message: "ok", Data: rows, Total: total, Page: page, PageSize: pageSize,
+		Fallback: strings.TrimSpace(fallback),
 	})
 }
 

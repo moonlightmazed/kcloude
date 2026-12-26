@@ -13,6 +13,7 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
+	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/response"
 )
 
@@ -31,6 +32,8 @@ type ActionContext struct {
 	Body       map[string]any
 	Current    map[string]any
 	Invalidate func(ctx context.Context, table string)
+	// Request 是原始请求上下文，供动作读取网关签名头（如 X-Auth-Roles）。
+	Request *app.RequestContext
 }
 
 // Save 把修改后的 Current 写回当前记录并返回它。
@@ -129,6 +132,29 @@ func Int(body map[string]any, key string) (int, bool) {
 	return 0, false
 }
 
+// Bool 从请求体中读取布尔参数。
+// JSON 布尔值直接返回；字符串 "true"/"false"（及常见同义写法）也会被识别——
+// 用 .(bool) 直接断言时，字符串 "true" 会被当成 false，开关类字段会被悄悄关掉。
+// 字段缺失、为空或无法识别时返回 ok=false，由调用方决定默认值或报错。
+func Bool(body map[string]any, key string) (bool, bool) {
+	v, has := body[key]
+	if !has || v == nil {
+		return false, false
+	}
+	switch t := v.(type) {
+	case bool:
+		return t, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "true", "1", "yes", "on", "是", "启用", "开启":
+			return true, true
+		case "false", "0", "no", "off", "否", "停用", "关闭":
+			return false, true
+		}
+	}
+	return false, false
+}
+
 func decodeOptionalBody(c *app.RequestContext) (map[string]any, error) {
 	raw, err := c.Body()
 	if err != nil {
@@ -151,13 +177,14 @@ var readOnlyActions = map[string]bool{
 	"events":       true,
 	"terminal":     true,
 	"diff":         true,
-	"values":       true,
 	"history":      true,
 	"test":         true,
 	"report":       true,
 	"related-logs": true,
 	"tls":          true,
 	"selfcheck":    true,
+	"data":         true,
+	"info":         true,
 }
 
 // Action 执行资源动作：POST /api/<module>/<resource>/:id/:action。
@@ -226,7 +253,9 @@ func (rg *Registry) Action(ctx context.Context, c *app.RequestContext) {
 		Body:       body,
 		Current:    current,
 		Invalidate: rg.invalidate,
+		Request:    c,
 	}
+	ctx = middleware.WithIdentityGroups(ctx, string(c.GetHeader(middleware.HeaderAuthUser)), middleware.RolesFromRequest(c), middleware.GroupsFromRequest(c))
 	out, err := fn(ctx, actx)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -236,7 +265,10 @@ func (rg *Registry) Action(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, status, err.Error())
 		return
 	}
-	rg.invalidate(ctx, r.table())
+	// 只读动作不改变数据，无需让列表缓存失效；selfcheck 会写回集群状态，仍需失效。
+	if !readOnlyActions[action] || action == "selfcheck" {
+		rg.invalidate(ctx, r.table())
+	}
 	if out == nil {
 		out = map[string]any{"ok": true}
 	}

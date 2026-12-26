@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pquerna/otp/totp"
@@ -14,6 +15,7 @@ import (
 
 	"kcloude/kcloude-api/kitex_gen/common"
 	"kcloude/kcloude-api/kitex_gen/security"
+	"kcloude/kcloude-auth/internal/rbac"
 	"kcloude/kcloude-common/auth"
 	"kcloude/kcloude-common/cache"
 	"kcloude/kcloude-common/errcode"
@@ -34,6 +36,10 @@ type Handler struct {
 	SessionTTL func(ctx context.Context) time.Duration
 	// MFAEnforced 读取平台是否要求所有用户必须绑定 MFA。
 	MFAEnforced func(ctx context.Context) bool
+
+	mfaMu        sync.Mutex
+	mfaValue     bool
+	mfaCheckedAt time.Time
 }
 
 func toUserInfo(username, name, email string, roles []string, clusters string, mfa bool, status string) *common.UserInfo {
@@ -113,9 +119,6 @@ func (h *Handler) Login(ctx context.Context, req *security.LoginRequest) (*secur
 	if asString(user["status"]) != "Active" {
 		return &security.LoginResponse{Code: errcode.Forbidden, Message: "账号已被禁用"}, nil
 	}
-	if h.MFAEnforced != nil && h.MFAEnforced(ctx) && !asBool(user["mfa"]) && !strings.EqualFold(asString(user["username"]), "admin") {
-		return &security.LoginResponse{Code: errcode.Forbidden, Message: "平台已启用强制 MFA，请先完成 MFA 绑定"}, nil
-	}
 	hash := asString(user["passwordHash"])
 	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
 		return &security.LoginResponse{Code: errcode.Unauthorized, Message: "用户名或密码错误"}, nil
@@ -137,9 +140,21 @@ func (h *Handler) Login(ctx context.Context, req *security.LoginRequest) (*secur
 	}
 
 	roles := toStrings(user["roles"])
+	identity, identityErr := rbac.EffectiveIdentity(ctx, h.DB, asString(user["username"]), roles, asString(user["clusters"]))
+	if identityErr != nil {
+		logger.Printf("[security] 计算用户 RBAC 角色失败: %v", identityErr)
+	} else {
+		roles = identity.Roles
+	}
+	effectiveClusters := asString(user["clusters"])
+	if identityErr == nil {
+		effectiveClusters = identity.Clusters
+	}
+	// 平台强制 MFA 而用户尚未绑定时不能在登录前直接拒绝（用户将永远无法进入个人中心完成绑定）。
+	// 这里签发“待绑定”状态的令牌，网关据此只放行个人中心接口，完成绑定后状态自动恢复。
 	info := toUserInfo(
 		asString(user["username"]), asString(user["name"]), asString(user["email"]),
-		roles, asString(user["clusters"]), mfaEnabled, asString(user["status"]),
+		roles, effectiveClusters, mfaEnabled, h.effectiveStatus(ctx, user, mfaEnabled),
 	)
 	ttl := 8 * time.Hour
 	if h.SessionTTL != nil {
@@ -204,15 +219,56 @@ func (h *Handler) VerifyToken(ctx context.Context, req *security.VerifyRequest) 
 		return &security.VerifyResponse{Code: errcode.Unauthorized, Message: "登录状态已失效，请重新登录"}, nil
 	}
 	roles := toStrings(user["roles"])
+	identity, identityErr := rbac.EffectiveIdentity(ctx, h.DB, asString(user["username"]), roles, asString(user["clusters"]))
+	if identityErr != nil {
+		logger.Printf("[security] 计算用户 RBAC 角色失败: %v", identityErr)
+	} else {
+		roles = identity.Roles
+	}
+	effectiveClusters := asString(user["clusters"])
+	if identityErr == nil {
+		effectiveClusters = identity.Clusters
+	}
 	mfaEnabled := asBool(user["mfa"]) && asString(user["mfaSecretEnc"]) != ""
 	return &security.VerifyResponse{
 		Code:    0,
 		Message: "ok",
 		User: toUserInfo(
 			asString(user["username"]), asString(user["name"]), asString(user["email"]),
-			roles, asString(user["clusters"]), mfaEnabled, asString(user["status"]),
+			roles, effectiveClusters, mfaEnabled, h.effectiveStatus(ctx, user, mfaEnabled),
 		),
 	}, nil
+}
+
+// effectiveStatus 返回对网关生效的用户状态：平台强制 MFA 且用户尚未绑定时返回 StatusMFARequired。
+func (h *Handler) effectiveStatus(ctx context.Context, user map[string]any, mfaEnabled bool) string {
+	status := asString(user["status"])
+	if status != "Active" {
+		return status
+	}
+	if mfaEnabled || !h.mfaEnforcedCached(ctx) {
+		return status
+	}
+	return auth.StatusMFARequired
+}
+
+// mfaEnforcedCached 读取平台 MFA 强制开关并缓存 30 秒；VerifyToken 每个请求都会调用，避免每次都请求 system 服务。
+func (h *Handler) mfaEnforcedCached(ctx context.Context) bool {
+	if h.MFAEnforced == nil {
+		return false
+	}
+	h.mfaMu.Lock()
+	fresh := time.Since(h.mfaCheckedAt) < 30*time.Second
+	cached := h.mfaValue
+	h.mfaMu.Unlock()
+	if fresh {
+		return cached
+	}
+	enforced := h.MFAEnforced(ctx)
+	h.mfaMu.Lock()
+	h.mfaValue, h.mfaCheckedAt = enforced, time.Now()
+	h.mfaMu.Unlock()
+	return enforced
 }
 
 // WriteAudit 写入审计日志，并在配置了 Kafka 时异步发布审计事件。

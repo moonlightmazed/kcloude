@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Button, message, Modal, Form, Input, InputNumber } from 'antd'
+import { Button, message, Modal, Form, Input } from 'antd'
 import { PlusOutlined, PlayCircleOutlined, DatabaseOutlined } from '@ant-design/icons'
 import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable, doAction, showActionOutput } from '../components/ui.jsx'
 import { createResource, request, resourceFetcher } from '../api/client'
@@ -7,10 +7,17 @@ import { useAppStore } from '../store/useAppStore'
 
 const fetchBackups = resourceFetcher('ops', 'backups')
 
+const BACKUP_EDIT_FIELDS = [
+  { name: 'namespace', label: '范围（命名空间，填“全部”表示所有命名空间）' },
+  { name: 'schedule', label: '调度表达式（5 段 cron）' },
+  { name: 'retention', label: '保留期（如 7 天 / 30d，或“永久”）' },
+]
+
 export function Backup() {
   const showRepos = async () => {
     try {
-      const res = await request('/ops/backup-repository')
+      const cluster = useAppStore.getState().clusterId || ''
+      const res = await request('/ops/backup-repository', { params: cluster ? { cluster } : undefined })
       const repo = res.data || {}
       Modal.info({
         title: '备份仓库',
@@ -38,13 +45,13 @@ export function Backup() {
     { title: '大小', dataIndex: 'size' },
     { title: '保留策略', dataIndex: 'retention' },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v === 'Paused' ? 'Paused' : v} /> },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" icon={<PlayCircleOutlined />} onClick={() => doAction('ops', 'backups', r, 'run', undefined, '已触发立即备份')}>立即备份</Button><RowActions items={['恢复演练', '暂停/启用', '查看备份记录', '编辑策略', '删除']} resource={{ module: 'ops', resource: 'backups', row: r }} actionMap={{ 恢复演练: 'restore', '暂停/启用': 'toggle' }} /></div> },
+    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" icon={<PlayCircleOutlined />} onClick={() => doAction('ops', 'backups', r, 'run', undefined, '已在后台执行备份，稍后刷新查看结果')}>立即备份</Button><RowActions items={['恢复到新 PVC', '暂停/启用', '查看备份记录', '编辑策略', '删除']} resource={{ module: 'ops', resource: 'backups', row: r, editFields: BACKUP_EDIT_FIELDS }} actionMap={{ '恢复到新 PVC': 'restore', '暂停/启用': 'toggle' }} /></div> },
   ]
   return (
     <>
       <DataTablePage
         title="备份恢复"
-        desc="按命名空间或应用定时备份集群资源与持久卷数据，支持跨集群恢复和定期恢复演练。"
+        desc="按命名空间定时为 PVC 创建 VolumeSnapshot（需集群安装 snapshot-controller），按保留期自动清理旧快照，并可从快照恢复出新的 PVC。"
         fetchData={fetchBackups}
         module="ops"
         resource="backups"
@@ -55,12 +62,10 @@ export function Backup() {
         createText="创建备份策略"
         createFields={[
           { name: 'name', label: '策略名称', required: true },
-          { name: 'namespace', label: '范围（命名空间）', required: true, initialValue: 'default' },
+          { name: 'namespace', label: '范围（命名空间，填“全部”表示所有命名空间）', required: true, placeholder: 'default 或 全部' },
           { name: 'cluster', label: '集群', required: true, initialValue: useAppStore.getState().clusterId || '' },
-          { name: 'schedule', label: '调度表达式', initialValue: '0 2 * * *' },
-          { name: 'size', label: '大小', initialValue: '0 GiB' },
-          { name: 'retention', label: '保留策略', initialValue: '保留 30 天' },
-          { name: 'status', label: '状态', type: 'select', options: ['Active', 'Paused'], initialValue: 'Active' },
+          { name: 'schedule', label: '调度表达式（5 段 cron）', required: true, initialValue: '0 2 * * *', placeholder: '0 2 * * *' },
+          { name: 'retention', label: '保留期', initialValue: '7 天', placeholder: '7 天 / 30d / 2 周 / 永久' },
         ]}
       />
     </>
@@ -96,9 +101,9 @@ export function Inspection() {
         schedule: v.schedule || '0 6 * * *',
         lastRun: '-',
         duration: '-',
-        passed: v.passed ?? 0,
-        warnings: v.warnings ?? 0,
-        failed: v.failed ?? 0,
+        passed: 0,
+        warnings: 0,
+        failed: 0,
         status: '待执行',
       })
       message.success('巡检任务已创建')
@@ -120,13 +125,13 @@ export function Inspection() {
     { title: '警告', dataIndex: 'warnings', render: (v) => <span style={{ color: v ? '#c5821e' : undefined, fontWeight: v ? 600 : 400 }}>{v}</span> },
     { title: '失败', dataIndex: 'failed', render: (v) => <span style={{ color: v ? '#d9534f' : undefined, fontWeight: v ? 600 : 400 }}>{v}</span> },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
-    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => showActionOutput('ops', 'inspections', r, 'report', '巡检报告')}>查看报告</Button><RowActions items={['立即执行', '编辑调度', '删除']} resource={{ module: 'ops', resource: 'inspections', row: r }} actionMap={{ 立即执行: 'run' }} /></div> },
+    { title: '操作', key: 'op', fixed: 'right', render: (_, r) => <div style={{ display: 'flex' }}><Button type="link" size="small" onClick={() => showActionOutput('ops', 'inspections', r, 'report', '巡检报告')}>查看报告</Button><RowActions items={['立即执行', '编辑调度', '删除']} resource={{ module: 'ops', resource: 'inspections', row: r, editFields: [{ name: 'cluster', label: '集群（或“全部”）' }, { name: 'schedule', label: '调度表达式（5 段 cron）' }] }} actionMap={{ 立即执行: 'run' }} /></div> },
   ]
   return (
     <>
       <PageHead
         title="巡检任务"
-        desc="定时检查集群组件、节点、证书、存储与配置风险，输出可追踪的巡检报告。"
+        desc="定时检查节点就绪与资源压力、异常 Pod 与频繁重启、Deployment 就绪、PVC 绑定情况，输出可追踪的巡检报告。"
         extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>创建巡检</Button>}
       />
       <div className="grid stat-grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', marginBottom: 14 }}>
@@ -139,13 +144,10 @@ export function Inspection() {
         <ServerTable module="ops" resource="inspections" columns={columns} pagination={false} onData={computeInspectionStats} />
       </div>
       <Modal title="创建巡检任务" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={submitCreate} confirmLoading={submitting} okText="创建" cancelText="取消" destroyOnClose>
-        <Form form={form} layout="vertical" style={{ marginTop: 12 }} initialValues={{ cluster: '全部', schedule: '0 6 * * *', passed: 0, warnings: 0, failed: 0 }}>
+        <Form form={form} layout="vertical" style={{ marginTop: 12 }} initialValues={{ cluster: '全部', schedule: '0 6 * * *' }}>
           <Form.Item label="任务名称" name="name" rules={[{ required: true, message: '请输入任务名称' }]}><Input /></Form.Item>
-          <Form.Item label="集群" name="cluster"><Input /></Form.Item>
-          <Form.Item label="调度表达式" name="schedule"><Input placeholder="0 6 * * *" /></Form.Item>
-          <Form.Item label="通过项" name="passed"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
-          <Form.Item label="警告项" name="warnings"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
-          <Form.Item label="失败项" name="failed"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
+          <Form.Item label="集群" name="cluster" extra="填集群名称只巡检该集群，填“全部”巡检所有集群。"><Input placeholder="全部" /></Form.Item>
+          <Form.Item label="调度表达式" name="schedule" rules={[{ required: true, message: '请输入调度表达式' }]} extra="5 段 cron，例如每天 06:00 执行：0 6 * * *"><Input placeholder="0 6 * * *" /></Form.Item>
         </Form>
       </Modal>
     </>

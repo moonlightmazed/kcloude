@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -91,7 +92,7 @@ func volumeBeforeCreate(ctx context.Context, body map[string]any) error {
 	if err != nil {
 		return err
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -154,7 +155,7 @@ func volumeBeforeUpdate(ctx context.Context, id uint64, current, body map[string
 	if name == "" {
 		return fmt.Errorf("PVC 名称不能为空")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -205,7 +206,7 @@ func volumeBeforeDelete(ctx context.Context, current map[string]any) error {
 	if name == "" {
 		return fmt.Errorf("缺少 PVC 名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -227,7 +228,7 @@ func expandVolumeAction(ctx context.Context, a *crud.ActionContext) (map[string]
 	name := fieldText(a.Current, "name", "")
 	namespace := fieldText(a.Current, "namespace", "default")
 	cluster := fieldText(a.Current, "cluster", "")
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +238,18 @@ func expandVolumeAction(ctx context.Context, a *crud.ActionContext) (map[string]
 	}
 	if cur, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok && qty.Cmp(cur) < 0 {
 		return nil, fmt.Errorf("目标容量不能小于当前容量 %s", cur.String())
+	} else if ok && qty.Cmp(cur) == 0 {
+		return nil, fmt.Errorf("目标容量与当前容量相同（%s），无需扩容", cur.String())
+	}
+	// 卷扩容要求 StorageClass 开启 allowVolumeExpansion，否则请求只会一直停留在 Pending 或被 API 拒绝。
+	if className := pvc.Spec.StorageClassName; className != nil && *className != "" {
+		sc, err := clients.Kube.StorageV1().StorageClasses().Get(ctx, *className, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("读取 StorageClass %s 失败: %v", *className, err)
+		}
+		if sc.AllowVolumeExpansion == nil || !*sc.AllowVolumeExpansion {
+			return nil, fmt.Errorf("StorageClass %s 未开启卷扩容（allowVolumeExpansion），无法扩容该 PVC", *className)
+		}
 	}
 	if pvc.Spec.Resources.Requests == nil {
 		pvc.Spec.Resources.Requests = corev1.ResourceList{}
@@ -291,9 +304,20 @@ func classBeforeCreate(ctx context.Context, body map[string]any) error {
 		VolumeBindingMode:    &binding,
 		AllowVolumeExpansion: &allowExpansion,
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	parameters, err := parseClassParameters(fieldText(body, "parameters", ""))
 	if err != nil {
 		return err
+	}
+	sc.Parameters = parameters
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	// 新的默认 StorageClass 必须撤销其它类的默认标记，否则会出现多个默认类（API 会拒绝创建）。
+	if isDefault {
+		if err := clearOtherDefaultClasses(ctx, clients, name); err != nil {
+			return err
+		}
 	}
 	if _, err := clients.Kube.StorageV1().StorageClasses().Create(ctx, sc, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -309,8 +333,52 @@ func classBeforeCreate(ctx context.Context, body map[string]any) error {
 	body["allowExpansion"] = allowExpansion
 	body["isDefault"] = isDefault
 	body["volumes"] = 0
+	if len(parameters) > 0 {
+		raw, _ := json.Marshal(parameters)
+		body["parameters"] = string(raw)
+	} else {
+		delete(body, "parameters")
+	}
 	return nil
 }
+
+// parseClassParameters 解析 StorageClass 参数（JSON 对象，键值均为字符串）。
+func parseClassParameters(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	params := map[string]string{}
+	if err := json.Unmarshal([]byte(raw), &params); err != nil {
+		return nil, fmt.Errorf("StorageClass 参数必须是 JSON 对象，例如 {\"type\":\"gp3\"}")
+	}
+	return params, nil
+}
+
+// clearOtherDefaultClasses 撤销除 except 之外所有 StorageClass 的默认标记。
+func clearOtherDefaultClasses(ctx context.Context, clients *kubeclient.Clients, except string) error {
+	list, err := clients.Kube.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("读取 StorageClass 失败: %v", err)
+	}
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Name == except || item.Annotations[defaultClassAnnotation] != "true" {
+			continue
+		}
+		if item.Annotations == nil {
+			continue
+		}
+		item.Annotations[defaultClassAnnotation] = "false"
+		if _, err := clients.Kube.StorageV1().StorageClasses().Update(ctx, item, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("更新 StorageClass %s 失败: %v", item.Name, err)
+		}
+	}
+	return nil
+}
+
+// defaultClassAnnotation 是 Kubernetes 识别默认 StorageClass 的注解。
+const defaultClassAnnotation = "storageclass.kubernetes.io/is-default-class"
 
 func classBeforeUpdate(ctx context.Context, id uint64, current, body map[string]any) error {
 	merged := mergeStorageFields(current, body)
@@ -319,7 +387,7 @@ func classBeforeUpdate(ctx context.Context, id uint64, current, body map[string]
 	if name == "" {
 		return fmt.Errorf("StorageClass 名称不能为空")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -360,13 +428,24 @@ func classBeforeUpdate(ctx context.Context, id uint64, current, body map[string]
 	}
 	allowExpansion := boolField(merged, "allowExpansion", allowDefault)
 	sc.AllowVolumeExpansion = &allowExpansion
+	if _, has := body["parameters"]; has {
+		parameters, err := parseClassParameters(fieldText(body, "parameters", ""))
+		if err != nil {
+			return err
+		}
+		sc.Parameters = parameters
+	}
+	isDefault := boolField(merged, "isDefault", false)
 	if sc.Annotations == nil {
 		sc.Annotations = map[string]string{}
 	}
-	if boolField(merged, "isDefault", false) {
-		sc.Annotations["storageclass.kubernetes.io/is-default-class"] = "true"
+	if isDefault {
+		if err := clearOtherDefaultClasses(ctx, clients, name); err != nil {
+			return err
+		}
+		sc.Annotations[defaultClassAnnotation] = "true"
 	} else {
-		delete(sc.Annotations, "storageclass.kubernetes.io/is-default-class")
+		delete(sc.Annotations, defaultClassAnnotation)
 	}
 	updated, err := clients.Kube.StorageV1().StorageClasses().Update(ctx, sc, metav1.UpdateOptions{})
 	if err != nil {
@@ -375,10 +454,23 @@ func classBeforeUpdate(ctx context.Context, id uint64, current, body map[string]
 	body["name"] = updated.Name
 	body["cluster"] = cluster
 	body["provisioner"] = updated.Provisioner
-	body["reclaimPolicy"] = string(*updated.ReclaimPolicy)
-	body["bindingMode"] = string(*updated.VolumeBindingMode)
+	// 回收策略与绑定模式在集群对象上是可选字段，为空时不能解引用。
+	body["reclaimPolicy"] = ""
+	if updated.ReclaimPolicy != nil {
+		body["reclaimPolicy"] = string(*updated.ReclaimPolicy)
+	}
+	body["bindingMode"] = ""
+	if updated.VolumeBindingMode != nil {
+		body["bindingMode"] = string(*updated.VolumeBindingMode)
+	}
 	body["allowExpansion"] = updated.AllowVolumeExpansion != nil && *updated.AllowVolumeExpansion
-	body["isDefault"] = updated.Annotations["storageclass.kubernetes.io/is-default-class"] == "true"
+	body["isDefault"] = updated.Annotations[defaultClassAnnotation] == "true"
+	if len(updated.Parameters) > 0 {
+		raw, _ := json.Marshal(updated.Parameters)
+		body["parameters"] = string(raw)
+	} else {
+		delete(body, "parameters")
+	}
 	return nil
 }
 
@@ -388,7 +480,7 @@ func classBeforeDelete(ctx context.Context, current map[string]any) error {
 	if name == "" {
 		return fmt.Errorf("缺少 StorageClass 名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -401,7 +493,7 @@ func classBeforeDelete(ctx context.Context, current map[string]any) error {
 func setDefaultClassAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name := fieldText(a.Current, "name", "")
 	cluster := fieldText(a.Current, "cluster", "")
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -438,6 +530,45 @@ func setDefaultClassAction(ctx context.Context, a *crud.ActionContext) (map[stri
 }
 
 var volumeSnapshotGVR = schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}
+var volumeSnapshotClassGVR = schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshotclasses"}
+
+func buildVolumeSnapshotObject(name, namespace, source, className string) *unstructured.Unstructured {
+	spec := map[string]any{
+		"source": map[string]any{"persistentVolumeClaimName": source},
+	}
+	if strings.TrimSpace(className) != "" {
+		spec["volumeSnapshotClassName"] = className
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshot",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"spec":       spec,
+	}}
+}
+
+func chooseSnapshotClassName(body map[string]any, classes []unstructured.Unstructured) (string, error) {
+	if explicit := fieldText(body, "snapshotClass", ""); explicit != "" {
+		return explicit, nil
+	}
+	if len(classes) == 0 {
+		return "", fmt.Errorf("集群未安装 VolumeSnapshotClass，请先安装快照 CRD 与 CSI snapshotter")
+	}
+	defaultName := ""
+	for i := range classes {
+		if classes[i].GetAnnotations()["snapshot.storage.kubernetes.io/is-default-class"] == "true" {
+			defaultName = classes[i].GetName()
+			break
+		}
+	}
+	if defaultName != "" {
+		return defaultName, nil
+	}
+	if len(classes) == 1 {
+		return classes[0].GetName(), nil
+	}
+	return "", fmt.Errorf("集群存在多个 VolumeSnapshotClass 且没有默认类，请显式选择 snapshotClass")
+}
 
 func snapshotBeforeCreate(ctx context.Context, body map[string]any) error {
 	name := fieldText(body, "name", "")
@@ -447,23 +578,22 @@ func snapshotBeforeCreate(ctx context.Context, body map[string]any) error {
 	if name == "" || source == "" || source == "-" {
 		return fmt.Errorf("快照名称与来源 PVC 不能为空")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
-	obj := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "snapshot.storage.k8s.io/v1",
-		"kind":       "VolumeSnapshot",
-		"metadata": map[string]any{
-			"name":      name,
-			"namespace": namespace,
-		},
-		"spec": map[string]any{
-			"source": map[string]any{
-				"persistentVolumeClaimName": source,
-			},
-		},
-	}}
+	className := fieldText(body, "snapshotClass", "")
+	if className == "" {
+		classList, err := clients.Dynamic.Resource(volumeSnapshotClassGVR).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("读取 VolumeSnapshotClass 失败（请确认集群已安装 snapshot CRD）: %v", err)
+		}
+		className, err = chooseSnapshotClassName(body, classList.Items)
+		if err != nil {
+			return err
+		}
+	}
+	obj := buildVolumeSnapshotObject(name, namespace, source, className)
 	if _, err := clients.Dynamic.Resource(volumeSnapshotGVR).Namespace(namespace).Create(ctx, obj, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			return fmt.Errorf("快照 %s 已存在于命名空间 %s", name, namespace)
@@ -474,9 +604,11 @@ func snapshotBeforeCreate(ctx context.Context, body map[string]any) error {
 	body["namespace"] = namespace
 	body["cluster"] = cluster
 	body["source"] = source
+	body["snapshotClass"] = className
 	body["status"] = "Pending"
 	body["created"] = time.Now().Format("2006-01-02 15:04:05")
 	body["expires"] = fieldText(body, "expires", "-")
+	kubeclient.TriggerClusterSync(cluster)
 	return nil
 }
 
@@ -498,7 +630,7 @@ func snapshotBeforeDelete(ctx context.Context, current map[string]any) error {
 	if name == "" {
 		return fmt.Errorf("缺少快照名称")
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -523,7 +655,7 @@ func restoreSnapshotAction(ctx context.Context, a *crud.ActionContext) (map[stri
 	if len(targetName) > 63 {
 		targetName = targetName[:63]
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -537,6 +669,28 @@ func restoreSnapshotAction(ctx context.Context, a *crud.ActionContext) (map[stri
 	}
 	capacityText := fieldText(statusMap, "restoreSize", fieldText(a.Body, "capacity", ""))
 	capacity := resource.MustParse("1Gi")
+	accessModes := []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+	var storageClassName *string
+	var volumeMode *corev1.PersistentVolumeMode
+	sourcePVCName, _, _ := unstructured.NestedString(src.Object, "spec", "source", "persistentVolumeClaimName")
+	if sourcePVCName != "" {
+		if sourcePVC, pvcErr := clients.Kube.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, sourcePVCName, metav1.GetOptions{}); pvcErr == nil {
+			if q, ok := sourcePVC.Spec.Resources.Requests[corev1.ResourceStorage]; ok && q.Sign() > 0 {
+				capacity = q.DeepCopy()
+			}
+			if len(sourcePVC.Spec.AccessModes) > 0 {
+				accessModes = append([]corev1.PersistentVolumeAccessMode(nil), sourcePVC.Spec.AccessModes...)
+			}
+			if sourcePVC.Spec.StorageClassName != nil {
+				sc := *sourcePVC.Spec.StorageClassName
+				storageClassName = &sc
+			}
+			if sourcePVC.Spec.VolumeMode != nil {
+				mode := *sourcePVC.Spec.VolumeMode
+				volumeMode = &mode
+			}
+		}
+	}
 	if capacityText != "" {
 		if q, err := resource.ParseQuantity(capacityText); err == nil && q.Sign() > 0 {
 			capacity = q
@@ -546,9 +700,11 @@ func restoreSnapshotAction(ctx context.Context, a *crud.ActionContext) (map[stri
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: targetName, Namespace: namespace, Annotations: map[string]string{"kcloudde.io/restored-from": snapshotName}},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: capacity}},
-			DataSource:  &corev1.TypedLocalObjectReference{APIGroup: &snapshotAPIGroup, Kind: "VolumeSnapshot", Name: snapshotName},
+			AccessModes:      accessModes,
+			VolumeMode:       volumeMode,
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: capacity}},
+			DataSource:       &corev1.TypedLocalObjectReference{APIGroup: &snapshotAPIGroup, Kind: "VolumeSnapshot", Name: snapshotName},
+			StorageClassName: storageClassName,
 		},
 	}
 	if sc := fieldText(a.Body, "storageClass", ""); sc != "" {

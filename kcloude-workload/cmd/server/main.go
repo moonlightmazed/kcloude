@@ -5,14 +5,18 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"kcloude/kcloude-common/crud"
+	kubeclient "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/response"
 )
 
@@ -177,15 +181,20 @@ var resources = []*crud.Resource{
 		Sort:          []string{"name", "restarts", "namespace", "node"},
 		Numeric:       []string{"restarts"},
 		ClusterScoped: true,
+		BeforeCreate: func(ctx context.Context, body map[string]any) error {
+			// 直接创建 Pod 记录只会写数据库，不会在集群中产生 Pod；Pod 应由 Deployment/StatefulSet/Job 等控制器创建。
+			return fmt.Errorf("Pod 由工作负载控制器创建，请通过创建 Deployment/StatefulSet/Job 或导入 YAML 生成 Pod")
+		},
 		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
 			return fmt.Errorf("Pod 状态由 Kubernetes 维护，不支持直接编辑")
 		},
 		BeforeDelete: podBeforeDelete,
 		Actions: map[string]crud.ActionFunc{
-			"restart":  podRestartAction,
-			"logs":     podLogsAction,
-			"terminal": podTerminalAction,
-			"events":   podEventsAction,
+			"restart":        podRestartAction,
+			"logs":           podLogsAction,
+			"terminal":       podTerminalAction,
+			"terminalTicket": podTerminalTicketAction,
+			"events":         podEventsAction,
 		},
 	},
 	{
@@ -251,6 +260,8 @@ var resources = []*crud.Resource{
 			"toggle":  cronJobToggleAction,
 		},
 	},
+	catalogRepoResource(),
+	helmOperationsResource(),
 	{
 		Name:          "helm-apps",
 		Table:         "workload_helm_apps",
@@ -265,21 +276,40 @@ var resources = []*crud.Resource{
 		Actions: map[string]crud.ActionFunc{
 			"values":    helmValuesAction,
 			"history":   helmHistoryAction,
-			"upgrade":   helmUnsupported("升级"),
-			"rollback":  helmUnsupported("回滚"),
-			"uninstall": helmUnsupported("卸载"),
+			"upgrade":   helmUpgradeAction,
+			"rollback":  helmRollbackAction,
+			"uninstall": helmUninstallAction,
 		},
 	},
 }
 
-func start(h *server.Hertz, _ *crud.Registry, _ *sql.DB) error {
+func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
+	workloadDB = conn
+	startHelmOperationQueue(conn)
+	registerLiveResources(h)
+	h.GET("/api/workload/catalog-repos/:id/icon", catalogRepoIconHandler())
+	h.GET("/v1/pod-terminal", podTerminalWSHandler())
 	h.GET("/api/workload/namespaces", func(ctx context.Context, c *app.RequestContext) {
 		cluster := strings.TrimSpace(string(c.Query("cluster")))
-		names, err := listKubeNamespaces(ctx, cluster)
+		clients, err := kubeclient.ClientsForCluster(ctx, cluster)
 		if err != nil {
 			response.Fail(c, http.StatusBadGateway, "读取集群命名空间失败: "+err.Error())
 			return
 		}
+		list, err := clients.Kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			response.Fail(c, http.StatusBadGateway, "读取集群命名空间失败: "+err.Error())
+			return
+		}
+		allowed, restricted := middleware.NamespaceScopeFromRequest(c)
+		names := make([]string, 0, len(list.Items))
+		for _, item := range list.Items {
+			if restricted && !allowed[item.Name] {
+				continue
+			}
+			names = append(names, item.Name)
+		}
+		slices.Sort(names)
 		response.OK(c, names)
 	})
 	h.POST("/api/workload/yaml", applyWorkloadYAML)

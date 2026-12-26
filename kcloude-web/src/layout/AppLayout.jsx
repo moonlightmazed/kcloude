@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { Menu, Select, Badge, Dropdown, Tooltip, Modal, message, Form, Input, Switch } from 'antd'
+import { Menu, Select, Badge, Dropdown, Tooltip, Modal, message, Form, Input, Button, Alert } from 'antd'
 import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
@@ -31,6 +31,27 @@ export default function AppLayout() {
   const [mfaSetup, setMfaSetup] = useState(null)
   const [mfaCode, setMfaCode] = useState('')
   const [mfaBusy, setMfaBusy] = useState(false)
+
+  const completeLogout = async () => {
+    let result = {}
+    try {
+      result = await revokeSession()
+    } catch (err) {
+      message.error(err.message || '服务端注销失败，仍将退出本地会话')
+    }
+    logout()
+    if (result?.idpRedirectUrl) {
+      window.location.assign(result.idpRedirectUrl)
+      return
+    }
+    if (result?.postForm) {
+      document.open()
+      document.write(result.postForm)
+      document.close()
+      return
+    }
+    navigate('/login', { replace: true })
+  }
 
   const openProfile = async () => {
     setProfileOpen(true)
@@ -74,13 +95,48 @@ export default function AppLayout() {
       const merged = { ...(useAppStore.getState().user || {}), ...updated }
       persistAuth(getToken(), merged)
       useAppStore.setState({ user: merged })
-      message.success('个人资料已更新')
       setProfileOpen(false)
+      if (v.password) {
+        // 修改密码会使服务端吊销当前会话的令牌，继续留在页面只会收到一串 401，直接回到登录页。
+        message.success('密码已更新，请使用新密码重新登录')
+        completeLogout()
+        return
+      }
+      message.success('个人资料已更新')
     } catch (err) {
       message.error(err.message || '更新个人资料失败')
     } finally {
       setSavingProfile(false)
     }
+  }
+
+  // 平台强制 MFA 且当前用户尚未绑定时，只放行个人中心；这里引导用户完成绑定，期间不渲染业务页面。
+  const mfaRequired = user?.status === 'MFARequired'
+
+  useEffect(() => {
+    if (mfaRequired && !mfaOpen && !mfaBusy) startEnableMfa()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mfaRequired, mfaOpen])
+
+  const loadClusters = () => {
+    listResource('cluster', 'clusters', { page: 1, pageSize: 100 })
+      .then((r) => {
+        const rawAccess = useAppStore.getState().user?.clusters
+        const allowAll = !rawAccess || rawAccess === '全部' || rawAccess === '*'
+        const allowedList = allowAll
+          ? r.data
+          : r.data.filter((c) => String(rawAccess).split(/[,，;；]/).map((x) => x.trim()).includes(c.name || c.id))
+        setClusters(allowedList)
+        const current = useAppStore.getState().clusterId
+        if (allowedList.length && !allowedList.some((c) => (c.id || c.name) === current)) {
+          const preferred = useAppStore.getState().defaultCluster
+          const hit = allowedList.find((c) => (c.id || c.name) === preferred)
+          const target = hit || allowedList[0]
+          setClusterId(target.id || target.name)
+          window.dispatchEvent(new Event('kcloudde:data-changed'))
+        }
+      })
+      .catch(() => {})
   }
 
   useEffect(() => {
@@ -110,27 +166,10 @@ export default function AppLayout() {
 
   useEffect(() => {
     let alive = true
-    listResource('cluster', 'clusters', { page: 1, pageSize: 100 })
-      .then((r) => {
-        if (!alive) return
-        const rawAccess = useAppStore.getState().user?.clusters
-        const allowAll = !rawAccess || rawAccess === '全部' || rawAccess === '*'
-        const allowedList = allowAll
-          ? r.data
-          : r.data.filter((c) => String(rawAccess).split(/[,，;；]/).map((x) => x.trim()).includes(c.name || c.id))
-        if (allowedList.length) {
-          setClusters(allowedList)
-          const current = useAppStore.getState().clusterId
-          if (!allowedList.some((c) => (c.id || c.name) === current)) {
-            const preferred = useAppStore.getState().defaultCluster
-            const hit = allowedList.find((c) => (c.id || c.name) === preferred)
-            const target = hit || allowedList[0]
-            setClusterId(target.id || target.name)
-            window.dispatchEvent(new Event('kcloudde:data-changed'))
-          }
-        }
-      })
-      .catch(() => {})
+    // 首次进入以及数据变化（例如导入集群）后都刷新集群选择器，否则新导入的集群不会出现在下拉框里。
+    loadClusters()
+    const onChanged = () => loadClusters()
+    window.addEventListener('kcloudde:data-changed', onChanged)
     fetchOverview()
       .then((d) => {
         if (alive) setFiringCount(d.firingAlerts || 0)
@@ -138,6 +177,7 @@ export default function AppLayout() {
       .catch(() => {})
     return () => {
       alive = false
+      window.removeEventListener('kcloudde:data-changed', onChanged)
     }
   }, [])
 
@@ -290,10 +330,7 @@ export default function AppLayout() {
                 onClick: ({ key }) => {
                   if (key === 'settings') navigate('/settings')
                   else if (key === 'logout') {
-                    revokeSession().finally(() => {
-                      logout()
-                      navigate('/login', { replace: true })
-                    })
+                    completeLogout()
                   } else openProfile()
                 },
               }}
@@ -306,7 +343,16 @@ export default function AppLayout() {
           </div>
         </header>
         <main className="page-body">
-          <Outlet />
+          {mfaRequired ? (
+            <Alert
+              type="warning"
+              showIcon
+              message="请先绑定多因素认证（MFA）"
+              description="平台已启用强制 MFA，绑定完成前无法访问其他功能。请按弹窗提示使用认证器完成绑定；如暂时无法绑定，可退出登录后联系管理员。"
+            />
+          ) : (
+            <Outlet />
+          )}
         </main>
       </div>
       <Modal title="个人中心" open={profileOpen} onCancel={() => setProfileOpen(false)} onOk={submitProfile} confirmLoading={savingProfile} okText="保存" cancelText="取消" width={460}>
@@ -343,14 +389,30 @@ export default function AppLayout() {
       <Modal
         title={mfaMode === 'enable' ? '启用多因素认证 (MFA)' : '关闭多因素认证 (MFA)'}
         open={mfaOpen}
-        onCancel={() => { setMfaOpen(false); setMfaSetup(null); setMfaCode('') }}
+        onCancel={() => {
+          // 平台强制绑定时不能跳过，只能完成绑定或退出登录。
+          if (mfaRequired && mfaMode === 'enable') return
+          setMfaOpen(false); setMfaSetup(null); setMfaCode('')
+        }}
         onOk={submitMfa}
         confirmLoading={mfaBusy}
         okText={mfaMode === 'enable' ? '验证并启用' : '验证并关闭'}
         cancelText="取消"
         width={520}
         destroyOnClose
+        closable={!(mfaRequired && mfaMode === 'enable')}
+        maskClosable={!(mfaRequired && mfaMode === 'enable')}
+        cancelButtonProps={mfaRequired && mfaMode === 'enable' ? { style: { display: 'none' } } : undefined}
       >
+        {mfaRequired && mfaMode === 'enable' && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="平台要求所有账号绑定 MFA"
+            description="绑定完成后即可正常使用平台。"
+          />
+        )}
         {mfaMode === 'enable' && mfaSetup && (
           <div style={{ marginBottom: 12 }}>
             <p style={{ marginTop: 4 }}>请把以下密钥添加到认证器（Google Authenticator / Microsoft Authenticator 等），或手动使用 otpauth 地址：</p>

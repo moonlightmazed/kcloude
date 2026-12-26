@@ -1,0 +1,813 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"kcloude/kcloude-common/cache"
+	"kcloude/kcloude-common/config"
+	"kcloude/kcloude-common/crud"
+	kubeclient "kcloude/kcloude-common/k8s"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
+)
+
+const (
+	helmOperationQueueSize = 256
+	helmOperationWorkers   = 2
+	helmOperationTimeout   = 4 * time.Minute
+)
+
+var (
+	helmOperationQueueMu  sync.Mutex
+	helmOperationQueue    chan uint64
+	helmOperationInsertMu sync.Mutex
+)
+
+func helmOperationsResource() *crud.Resource {
+	return &crud.Resource{
+		Name:           "helm-operations",
+		Table:          "workload_helm_operations",
+		NameField:      "name",
+		IdentityFields: []string{"name"},
+		Hidden:         []string{"payload", "roles", "groups"},
+		Search:         []string{"action", "release", "namespace", "cluster", "status", "chart"},
+		Filter:         []string{"status", "action", "namespace", "cluster"},
+		Sort:           []string{"name", "createdAt", "updatedAt", "status", "action"},
+		ClusterScoped:  true,
+		BeforeCreate:   helmOperationBeforeCreate,
+		BeforeUpdate:   helmOperationBeforeUpdate,
+		BeforeDelete:   helmOperationBeforeDelete,
+		AfterCreate:    helmOperationAfterCreate,
+		Actions: map[string]crud.ActionFunc{
+			"logs":  helmOperationLogsAction,
+			"retry": helmOperationRetryAction,
+		},
+	}
+}
+
+func prepareHelmOperationCreate(ctx context.Context, body map[string]any) error {
+	action := strings.ToLower(mapString(body, "action", ""))
+	if action != "install" {
+		return fmt.Errorf("仅支持通过 Helm 操作安装应用；升级、回滚、卸载请在 Helm 应用上执行对应动作")
+	}
+	release := mapString(body, "release", mapString(body, "releaseName", ""))
+	cluster := mapString(body, "cluster", "")
+	namespace := mapString(body, "namespace", "default")
+	if release == "" || cluster == "" {
+		return fmt.Errorf("Helm 操作缺少 Release 名称或集群")
+	}
+	if strings.HasPrefix(namespace, "kube-") || namespace == "local-path-storage" ||
+		strings.HasPrefix(namespace, "kcloude-") || strings.HasPrefix(namespace, "cattle-") {
+		return fmt.Errorf("系统命名空间不允许通过 Helm 操作写入")
+	}
+	repo := mapString(body, "repo", "")
+	chart := mapString(body, "chart", "")
+	version := mapString(body, "version", "")
+	chartURL := mapString(body, "chartUrl", mapString(body, "chartSource", ""))
+	if repo == "" && chartURL == "" {
+		lowerChart := strings.ToLower(chart)
+		if !strings.HasPrefix(lowerChart, "http://") && !strings.HasPrefix(lowerChart, "https://") &&
+			!strings.HasPrefix(lowerChart, "oci://") && !strings.HasPrefix(lowerChart, "file://") &&
+			!strings.HasPrefix(chart, "/") {
+			return fmt.Errorf("Helm 操作缺少 chart 来源")
+		}
+		chartURL = chart
+	}
+	if repo != "" && chart == "" {
+		return fmt.Errorf("选择 Catalog 仓库时必须指定 Chart")
+	}
+	if _, _, err := helmValuesFromBody(body); err != nil {
+		return err
+	}
+	payload := map[string]any{}
+	for _, key := range []string{"values", "chartUrl", "chartSource", "chartName", "description"} {
+		if value, exists := body[key]; exists {
+			payload[key] = value
+		}
+	}
+	delete(body, "values")
+	delete(body, "chartUrl")
+	delete(body, "chartSource")
+	delete(body, "chartName")
+	delete(body, "releaseName")
+	delete(body, "branch")
+	body["payload"] = payload
+	body["action"] = "install"
+	body["release"] = release
+	body["namespace"] = namespace
+	body["cluster"] = cluster
+	body["repo"] = repo
+	body["chart"] = chart
+	body["version"] = version
+	body["description"] = mapString(body, "description", "Installed by Kcloude")
+	body["status"] = "Pending"
+	body["progress"] = 0
+	body["createdAt"] = crud.Now()
+	body["updatedAt"] = crud.Now()
+	body["logs"] = []string{"操作已进入 Helm 队列"}
+	body["name"] = fmt.Sprintf("helm-op-%d", time.Now().UnixNano())
+	applyHelmOperationIdentity(ctx, body)
+	return nil
+}
+
+func applyHelmOperationIdentity(ctx context.Context, body map[string]any) {
+	identity := middleware.IdentityFromContext(ctx)
+	if identity == nil {
+		body["actor"] = "system"
+		body["roles"] = []string{}
+		body["groups"] = []string{}
+		return
+	}
+	body["actor"] = identity.Actor
+	body["roles"] = append([]string{}, identity.Roles...)
+	body["groups"] = append([]string{}, identity.Groups...)
+}
+
+func helmOperationBeforeCreate(ctx context.Context, body map[string]any) error {
+	return prepareHelmOperationCreate(ctx, body)
+}
+
+func helmOperationBeforeUpdate(_ context.Context, _ uint64, _, _ map[string]any) error {
+	return fmt.Errorf("Helm 操作记录不可修改，请通过重试创建新操作")
+}
+
+func helmOperationBeforeDelete(_ context.Context, _ map[string]any) error {
+	return fmt.Errorf("Helm 操作记录不可删除")
+}
+
+func helmOperationAfterCreate(_ context.Context, _ *sql.DB, id uint64, _ map[string]any) error {
+	return enqueueHelmOperationID(id)
+}
+
+func helmOperationPublicView(op map[string]any) map[string]any {
+	keys := []string{
+		"_id", "id", "name", "action", "status", "progress", "release", "namespace", "cluster",
+		"chart", "version", "repo", "description", "message", "error", "result", "createdAt",
+		"startedAt", "finishedAt", "updatedAt", "retriedFrom", "attempt", "logs",
+	}
+	out := map[string]any{}
+	for _, key := range keys {
+		if value, ok := op[key]; ok {
+			out[key] = value
+		}
+	}
+	return out
+}
+
+func startHelmOperationQueue(conn *sql.DB) {
+	workloadDB = conn
+	helmOperationQueueMu.Lock()
+	if helmOperationQueue != nil {
+		helmOperationQueueMu.Unlock()
+		return
+	}
+	queue := make(chan uint64, helmOperationQueueSize)
+	helmOperationQueue = queue
+	helmOperationQueueMu.Unlock()
+	for i := 0; i < helmOperationWorkers; i++ {
+		go helmOperationWorker(queue)
+	}
+	recoverHelmOperations(conn)
+	logger.Printf("[workload] Helm 操作队列已启动（workers=%d）", helmOperationWorkers)
+}
+
+func currentHelmOperationQueue() chan uint64 {
+	helmOperationQueueMu.Lock()
+	defer helmOperationQueueMu.Unlock()
+	return helmOperationQueue
+}
+
+func enqueueHelmOperationID(id uint64) error {
+	queue := currentHelmOperationQueue()
+	if queue == nil {
+		return fmt.Errorf("Helm 操作队列暂不可用")
+	}
+	queue <- id
+	return nil
+}
+
+func recoverHelmOperations(conn *sql.DB) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rows, err := conn.QueryContext(ctx,
+		"SELECT id, data FROM `workload_helm_operations` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.status')) IN ('Pending','Running') ORDER BY id")
+	if err != nil {
+		logger.Printf("[workload] 恢复 Helm 操作队列失败: %v", err)
+		return
+	}
+	type pendingOperation struct {
+		id     uint64
+		status string
+	}
+	pending := make([]pendingOperation, 0)
+	for rows.Next() {
+		var id uint64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			continue
+		}
+		data := map[string]any{}
+		if json.Unmarshal(raw, &data) != nil {
+			continue
+		}
+		pending = append(pending, pendingOperation{id: id, status: mapString(data, "status", "")})
+	}
+	_ = rows.Close()
+	for _, item := range pending {
+		if item.status == "Running" {
+			_ = mutateHelmOperation(item.id, func(op map[string]any) error {
+				op["status"] = "Failed"
+				op["error"] = "服务重启导致 Helm 操作中断，请重试"
+				op["finishedAt"] = crud.Now()
+				op["updatedAt"] = crud.Now()
+				op["logs"] = appendHelmOperationLog(op, "操作因服务重启中断")
+				return nil
+			})
+			continue
+		}
+		_ = enqueueHelmOperationID(item.id)
+	}
+}
+
+func appendHelmOperationLog(op map[string]any, line string) []any {
+	lines := []any{}
+	switch current := op["logs"].(type) {
+	case []any:
+		lines = append(lines, current...)
+	case []string:
+		for _, item := range current {
+			lines = append(lines, item)
+		}
+	}
+	lines = append(lines, fmt.Sprintf("%s %s", crud.Now(), line))
+	if len(lines) > 200 {
+		lines = lines[len(lines)-200:]
+	}
+	return lines
+}
+
+func helmOperationLogLines(op map[string]any) []string {
+	lines := make([]string, 0)
+	switch current := op["logs"].(type) {
+	case []any:
+		for _, item := range current {
+			lines = append(lines, fmt.Sprint(item))
+		}
+	case []string:
+		lines = append(lines, current...)
+	}
+	return lines
+}
+
+func helmOperationStringSlice(op map[string]any, key string) []string {
+	switch current := op[key].(type) {
+	case []string:
+		return append([]string{}, current...)
+	case []any:
+		out := make([]string, 0, len(current))
+		for _, item := range current {
+			if value := strings.TrimSpace(fmt.Sprint(item)); value != "" {
+				out = append(out, value)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func helmOperationContext(parent context.Context, op map[string]any) context.Context {
+	ctx := middleware.WithIdentityGroups(parent, mapString(op, "actor", "system"),
+		helmOperationStringSlice(op, "roles"), helmOperationStringSlice(op, "groups"))
+	return ctx
+}
+
+func loadHelmOperation(id uint64) (map[string]any, error) {
+	if workloadDB == nil {
+		return nil, fmt.Errorf("Helm 操作存储不可用")
+	}
+	var raw []byte
+	if err := workloadDB.QueryRow("SELECT data FROM `workload_helm_operations` WHERE id = ?", id).Scan(&raw); err != nil {
+		return nil, err
+	}
+	op := map[string]any{}
+	if err := json.Unmarshal(raw, &op); err != nil {
+		return nil, err
+	}
+	op["_id"] = id
+	return op, nil
+}
+
+func saveHelmOperation(op map[string]any) error {
+	if workloadDB == nil {
+		return fmt.Errorf("Helm 操作存储不可用")
+	}
+	id := helmOperationID(op)
+	if id <= 0 {
+		return fmt.Errorf("Helm 操作缺少 ID")
+	}
+	op["updatedAt"] = crud.Now()
+	rawData := cloneMap(op)
+	delete(rawData, "_id")
+	raw, err := json.Marshal(rawData)
+	if err != nil {
+		return err
+	}
+	if _, err := workloadDB.Exec("UPDATE `workload_helm_operations` SET data = ? WHERE id = ?", raw, id); err != nil {
+		return err
+	}
+	bumpWorkloadCRUDCache("workload_helm_operations")
+	return nil
+}
+
+func helmOperationID(op map[string]any) int {
+	switch value := op["_id"].(type) {
+	case uint64:
+		return int(value)
+	case int:
+		return value
+	case int64:
+		return int(value)
+	case float64:
+		return int(value)
+	case json.Number:
+		n, _ := value.Int64()
+		return int(n)
+	case string:
+		n, _ := strconv.Atoi(value)
+		return n
+	default:
+		return 0
+	}
+}
+
+func mutateHelmOperation(id uint64, mutate func(map[string]any) error) error {
+	op, err := loadHelmOperation(id)
+	if err != nil {
+		return err
+	}
+	if err := mutate(op); err != nil {
+		return err
+	}
+	return saveHelmOperation(op)
+}
+
+func bumpWorkloadCRUDCache(table string) {
+	cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0).
+		Bump(context.Background(), "kcloudde:crud:"+table+":ver")
+}
+
+func helmOperationWorker(queue chan uint64) {
+	for id := range queue {
+		runHelmOperation(id)
+	}
+}
+
+func runHelmOperation(id uint64) {
+	op, err := loadHelmOperation(id)
+	if err != nil {
+		logger.Printf("[workload] 读取 Helm 操作 %d 失败: %v", id, err)
+		return
+	}
+	if mapString(op, "status", "") != "Pending" {
+		return
+	}
+	startedAt := crud.Now()
+	if err := mutateHelmOperation(id, func(current map[string]any) error {
+		current["status"] = "Running"
+		current["progress"] = 10
+		current["startedAt"] = startedAt
+		current["logs"] = appendHelmOperationLog(current, "开始执行 "+mapString(current, "action", "")+" "+mapString(current, "release", ""))
+		return nil
+	}); err != nil {
+		logger.Printf("[workload] 更新 Helm 操作 %d 为 Running 失败: %v", id, err)
+		return
+	}
+	parent, cancel := context.WithTimeout(context.Background(), helmOperationTimeout)
+	defer cancel()
+	ctx := helmOperationContext(parent, op)
+	result, execErr := executeHelmOperation(ctx, op)
+	action := mapString(op, "action", "")
+	release := mapString(op, "release", "")
+	namespace := mapString(op, "namespace", "default")
+	cluster := mapString(op, "cluster", "")
+	chart := mapString(op, "chart", "")
+	version := mapString(op, "version", "")
+	if execErr != nil {
+		refreshParent, refreshCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		refreshCtx := helmOperationContext(refreshParent, op)
+		_ = refreshHelmAppFromCluster(refreshCtx, op)
+		refreshCancel()
+		_ = mutateHelmOperation(id, func(current map[string]any) error {
+			current["status"] = "Failed"
+			current["progress"] = 0
+			current["error"] = execErr.Error()
+			current["finishedAt"] = crud.Now()
+			current["logs"] = appendHelmOperationLog(current, "操作失败: "+execErr.Error())
+			return nil
+		})
+		auditHelmOperation(mapString(op, "actor", "system"), action, cluster, namespace, release, chart, version, "失败", execErr.Error())
+		return
+	}
+	if err := mutateHelmOperation(id, func(current map[string]any) error {
+		current["status"] = "Succeeded"
+		current["progress"] = 100
+		delete(current, "error")
+		current["result"] = result
+		current["finishedAt"] = crud.Now()
+		current["logs"] = appendHelmOperationLog(current, "操作成功")
+		return nil
+	}); err != nil {
+		logger.Printf("[workload] 保存 Helm 操作 %d 成功结果失败: %v", id, err)
+	}
+	auditHelmOperation(mapString(op, "actor", "system"), action, cluster, namespace, release, chart, version, "成功", "Helm 操作完成")
+}
+
+func executeHelmOperation(ctx context.Context, op map[string]any) (map[string]any, error) {
+	action := mapString(op, "action", "")
+	payload, _ := op["payload"].(map[string]any)
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	switch action {
+	case "install":
+		request := map[string]any{
+			"name":      mapString(op, "release", ""),
+			"namespace": mapString(op, "namespace", "default"),
+			"cluster":   mapString(op, "cluster", ""),
+			"repo":      mapString(op, "repo", ""),
+			"chart":     mapString(op, "chart", ""),
+			"version":   mapString(op, "version", ""),
+		}
+		for key, value := range payload {
+			request[key] = value
+		}
+		summary, err := performHelmInstall(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		id, err := upsertHelmAppRow(ctx, summary)
+		if err != nil {
+			return nil, fmt.Errorf("保存 Helm 应用记录失败: %w", err)
+		}
+		return map[string]any{"appId": id, "release": summary}, nil
+	case "upgrade":
+		appID, ok := crud.Int(payload, "appId")
+		if !ok || appID <= 0 {
+			return nil, fmt.Errorf("升级操作缺少 Helm 应用 ID")
+		}
+		current, err := loadWorkloadRowByID(ctx, "workload_helm_apps", uint64(appID))
+		if err != nil {
+			return nil, fmt.Errorf("读取 Helm 应用失败: %w", err)
+		}
+		request := map[string]any{}
+		for key, value := range payload {
+			if key != "appId" {
+				request[key] = value
+			}
+		}
+		summary, err := performHelmUpgrade(ctx, current, request)
+		if err != nil {
+			return nil, err
+		}
+		updated := mergeWorkloadFields(current, summary)
+		if err := saveWorkloadRow(ctx, "workload_helm_apps", uint64(appID), updated); err != nil {
+			return nil, err
+		}
+		if summary["chartSource"] == nil {
+			summary["chartSource"] = updated["chartSource"]
+		}
+		return map[string]any{"appId": appID, "release": updated}, nil
+	case "rollback":
+		appID, ok := crud.Int(payload, "appId")
+		revision, hasRevision := crud.Int(payload, "revision")
+		if !ok || appID <= 0 || !hasRevision || revision < 1 {
+			return nil, fmt.Errorf("回滚操作缺少应用 ID 或有效 revision")
+		}
+		current, err := loadWorkloadRowByID(ctx, "workload_helm_apps", uint64(appID))
+		if err != nil {
+			return nil, fmt.Errorf("读取 Helm 应用失败: %w", err)
+		}
+		updated, err := performHelmRollback(ctx, current, revision)
+		if err != nil {
+			return nil, err
+		}
+		if err := saveWorkloadRow(ctx, "workload_helm_apps", uint64(appID), updated); err != nil {
+			return nil, err
+		}
+		return map[string]any{"appId": appID, "targetRevision": revision, "release": updated}, nil
+	case "uninstall":
+		appID, ok := crud.Int(payload, "appId")
+		if !ok || appID <= 0 {
+			return nil, fmt.Errorf("卸载操作缺少 Helm 应用 ID")
+		}
+		current, err := loadWorkloadRowByID(ctx, "workload_helm_apps", uint64(appID))
+		if err != nil {
+			return nil, fmt.Errorf("读取 Helm 应用失败: %w", err)
+		}
+		if err := helmUninstallRelease(ctx, current); err != nil {
+			return nil, err
+		}
+		if err := deleteWorkloadRow(ctx, "workload_helm_apps", uint64(appID)); err != nil {
+			return nil, err
+		}
+		return map[string]any{"appId": appID, "uninstalled": true, "release": mapString(current, "name", "")}, nil
+	default:
+		return nil, fmt.Errorf("不支持的 Helm 操作 %s", action)
+	}
+}
+
+func loadWorkloadRowByID(ctx context.Context, table string, id uint64) (map[string]any, error) {
+	if workloadDB == nil {
+		return nil, fmt.Errorf("数据库不可用")
+	}
+	var raw []byte
+	if err := workloadDB.QueryRowContext(ctx, fmt.Sprintf("SELECT data FROM `%s` WHERE id = ?", table), id).Scan(&raw); err != nil {
+		return nil, err
+	}
+	data := map[string]any{}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, err
+	}
+	data["_id"] = id
+	return data, nil
+}
+
+func saveWorkloadRow(ctx context.Context, table string, id uint64, data map[string]any) error {
+	if workloadDB == nil {
+		return fmt.Errorf("数据库不可用")
+	}
+	name := mapString(data, "name", mapString(data, "app", ""))
+	rowData := cloneMap(data)
+	delete(rowData, "_id")
+	raw, err := json.Marshal(rowData)
+	if err != nil {
+		return err
+	}
+	if _, err := workloadDB.ExecContext(ctx, fmt.Sprintf("UPDATE `%s` SET name = ?, data = ? WHERE id = ?", table), name, raw, id); err != nil {
+		return err
+	}
+	bumpWorkloadCRUDCache(table)
+	return nil
+}
+
+func deleteWorkloadRow(ctx context.Context, table string, id uint64) error {
+	if workloadDB == nil {
+		return fmt.Errorf("数据库不可用")
+	}
+	if _, err := workloadDB.ExecContext(ctx, fmt.Sprintf("DELETE FROM `%s` WHERE id = ?", table), id); err != nil {
+		return err
+	}
+	bumpWorkloadCRUDCache(table)
+	return nil
+}
+
+func upsertHelmAppRow(ctx context.Context, summary map[string]any) (uint64, error) {
+	if workloadDB == nil {
+		return 0, fmt.Errorf("数据库不可用")
+	}
+	name := mapString(summary, "name", "")
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := workloadDB.ExecContext(ctx,
+		"INSERT INTO `workload_helm_apps` (name, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name), data = VALUES(data)",
+		name, raw); err != nil {
+		return 0, err
+	}
+	var id uint64
+	err = workloadDB.QueryRowContext(ctx,
+		"SELECT id FROM `workload_helm_apps` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')) = ? AND name = ? LIMIT 1",
+		mapString(summary, "cluster", ""), mapString(summary, "namespace", "default"), name).Scan(&id)
+	bumpWorkloadCRUDCache("workload_helm_apps")
+	return id, err
+}
+
+func refreshHelmAppFromCluster(ctx context.Context, op map[string]any) error {
+	payload, _ := op["payload"].(map[string]any)
+	appID, _ := crud.Int(payload, "appId")
+	cluster := mapString(op, "cluster", "")
+	namespace := mapString(op, "namespace", "default")
+	release := mapString(op, "release", "")
+	repo := mapString(op, "repo", "-")
+	var current map[string]any
+	var err error
+	if appID > 0 {
+		current, err = loadWorkloadRowByID(ctx, "workload_helm_apps", uint64(appID))
+		if err != nil {
+			return err
+		}
+		repo = mapString(current, "repo", repo)
+	}
+	releases, err := helmReleaseHistory(ctx, cluster, namespace, release)
+	if err != nil || len(releases) == 0 {
+		return err
+	}
+	latest := releases[len(releases)-1]
+	summary := storedHelmReleaseSummary(latest, repo)
+	summary["cluster"] = cluster
+	summary["namespace"] = namespace
+	if current == nil {
+		_, err = upsertHelmAppRow(ctx, summary)
+		return err
+	}
+	updated := mergeWorkloadFields(current, summary)
+	return saveWorkloadRow(ctx, "workload_helm_apps", uint64(appID), updated)
+}
+
+func storedHelmReleaseSummary(rel *kubeclient.HelmRelease, repo string) map[string]any {
+	if rel == nil {
+		return map[string]any{}
+	}
+	updated := rel.Info.LastDeployed
+	if updated == "" {
+		updated = rel.Info.FirstDeployed
+	}
+	if parsed, err := time.Parse(time.RFC3339, updated); err == nil {
+		updated = parsed.Local().Format("2006-01-02 15:04:05")
+	}
+	return map[string]any{
+		"name":        rel.Name,
+		"namespace":   rel.Namespace,
+		"chart":       rel.Chart.Metadata.Name,
+		"repo":        repo,
+		"version":     rel.Chart.Metadata.Version,
+		"appVersion":  rel.Chart.Metadata.AppVersion,
+		"status":      strings.ToLower(rel.Info.Status),
+		"revision":    rel.Version,
+		"updated":     updated,
+		"description": rel.Info.Description,
+	}
+}
+
+func insertAndEnqueueHelmOperation(ctx context.Context, a *crud.ActionContext, op map[string]any) (map[string]any, error) {
+	helmOperationInsertMu.Lock()
+	defer helmOperationInsertMu.Unlock()
+	active, err := hasActiveHelmOperation(ctx, mapString(op, "cluster", ""), mapString(op, "namespace", "default"), mapString(op, "release", ""))
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		return nil, fmt.Errorf("该 Release 已有进行中的 Helm 操作，请等待完成")
+	}
+	id, err := a.Insert(ctx, "workload_helm_operations", "name", op)
+	if err != nil {
+		return nil, fmt.Errorf("创建 Helm 操作失败: %w", err)
+	}
+	op["_id"] = id
+	bumpWorkloadCRUDCache("workload_helm_operations")
+	if err := enqueueHelmOperationID(id); err != nil {
+		_ = mutateHelmOperation(id, func(current map[string]any) error {
+			current["status"] = "Failed"
+			current["error"] = err.Error()
+			current["finishedAt"] = crud.Now()
+			return nil
+		})
+		return nil, err
+	}
+	return helmOperationPublicView(op), nil
+}
+
+func hasActiveHelmOperation(ctx context.Context, cluster, namespace, release string) (bool, error) {
+	if workloadDB == nil {
+		return false, fmt.Errorf("数据库不可用")
+	}
+	var count int
+	err := workloadDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM `workload_helm_operations` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.namespace')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.release')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.status')) IN ('Pending','Running')",
+		cluster, namespace, release).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func newHelmOperationBase(ctx context.Context, action, release, namespace, cluster, chart, version, repo string) map[string]any {
+	op := map[string]any{
+		"name":      fmt.Sprintf("helm-op-%d", time.Now().UnixNano()),
+		"action":    action,
+		"release":   release,
+		"namespace": namespace,
+		"cluster":   cluster,
+		"chart":     chart,
+		"version":   version,
+		"repo":      repo,
+		"status":    "Pending",
+		"progress":  0,
+		"createdAt": crud.Now(),
+		"updatedAt": crud.Now(),
+		"logs":      []string{"操作已进入 Helm 队列"},
+	}
+	applyHelmOperationIdentity(ctx, op)
+	return op
+}
+
+func enqueueHelmAppOperation(ctx context.Context, a *crud.ActionContext, action string, body map[string]any) (map[string]any, error) {
+	release := mapString(a.Current, "name", "")
+	namespace := mapString(a.Current, "namespace", "default")
+	cluster := mapString(a.Current, "cluster", "")
+	chart := mapString(body, "chart", mapString(a.Current, "chart", ""))
+	version := mapString(body, "version", mapString(a.Current, "version", ""))
+	repo := mapString(body, "repo", mapString(a.Current, "repo", ""))
+	op := newHelmOperationBase(ctx, action, release, namespace, cluster, chart, version, repo)
+	payload := map[string]any{"appId": a.ID}
+	switch action {
+	case "upgrade":
+		if _, _, err := helmValuesFromBody(body); err != nil {
+			return nil, err
+		}
+		for _, key := range []string{"values", "repo", "chart", "version", "chartUrl", "chartSource", "chartName", "description"} {
+			if value, exists := body[key]; exists {
+				payload[key] = value
+			}
+		}
+	case "rollback":
+		revision, ok := crud.Int(body, "revision")
+		if !ok || revision < 1 {
+			return nil, fmt.Errorf("回滚需要正整数 revision")
+		}
+		payload["revision"] = revision
+	case "uninstall":
+	default:
+		return nil, fmt.Errorf("不支持的 Helm 应用操作 %s", action)
+	}
+	op["payload"] = payload
+	return insertAndEnqueueHelmOperation(ctx, a, op)
+}
+
+func helmOperationLogsAction(_ context.Context, a *crud.ActionContext) (map[string]any, error) {
+	lines := helmOperationLogLines(a.Current)
+	if len(lines) == 0 {
+		lines = []string{"暂无操作日志"}
+	}
+	return map[string]any{
+		"name":   mapString(a.Current, "name", ""),
+		"status": mapString(a.Current, "status", ""),
+		"error":  mapString(a.Current, "error", ""),
+		"lines":  lines,
+		"result": a.Current["result"],
+	}, nil
+}
+
+func helmOperationRetryAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
+	if mapString(a.Current, "status", "") != "Failed" {
+		return nil, fmt.Errorf("只有失败的 Helm 操作可以重试")
+	}
+	payload, _ := a.Current["payload"].(map[string]any)
+	if payload == nil {
+		return nil, fmt.Errorf("原 Helm 操作缺少执行参数")
+	}
+	action := mapString(a.Current, "action", "")
+	op := newHelmOperationBase(ctx, action,
+		mapString(a.Current, "release", ""), mapString(a.Current, "namespace", "default"),
+		mapString(a.Current, "cluster", ""), mapString(a.Current, "chart", ""),
+		mapString(a.Current, "version", ""), mapString(a.Current, "repo", ""))
+	op["payload"] = cloneMap(payload)
+	op["retriedFrom"] = mapString(a.Current, "name", "")
+	attempt, _ := crud.Int(a.Current, "attempt")
+	op["attempt"] = attempt + 1
+	return insertAndEnqueueHelmOperation(ctx, a, op)
+}
+
+func cloneMap(source map[string]any) map[string]any {
+	raw, _ := json.Marshal(source)
+	out := map[string]any{}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func auditHelmOperation(actor, action, cluster, namespace, release, chart, version, result, detail string) {
+	payload, _ := json.Marshal(map[string]any{
+		"actor":    actor,
+		"action":   "helm." + action,
+		"resource": "helm-apps",
+		"cluster":  cluster,
+		"detail":   strings.TrimSpace(fmt.Sprintf("%s/%s chart=%s version=%s: %s", namespace, release, chart, version, detail)),
+		"result":   result,
+	})
+	target := strings.TrimRight(config.Get("SVC_SECURITY", "http://127.0.0.1:9006"), "/") + "/internal/audit"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		logger.Printf("[workload] 写入 Helm 操作审计失败: %v", err)
+		return
+	}
+	_ = resp.Body.Close()
+}

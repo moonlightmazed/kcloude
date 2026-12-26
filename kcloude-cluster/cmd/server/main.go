@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -52,15 +53,35 @@ var resources = []*crud.Resource{
 		Filter:        []string{"status", "env", "provider"},
 		Sort:          []string{"name", "nodes", "readyNodes", "pods", "cpu", "mem", "disk", "updatedAt"},
 		Numeric:       []string{"nodes", "readyNodes", "pods", "cpu", "mem", "disk"},
-		Hidden:        []string{"kubeconfigEnc"},
+		Hidden:        []string{"kubeconfigEnc", "agentCredentialHash"},
 		ClusterScoped: true,
 		ClusterField:  "name",
+		BeforeCreate: func(ctx context.Context, body map[string]any) error {
+			return fmt.Errorf("集群只能通过 Agent 注册或导入 kubeconfig 接入")
+		},
+		BeforeWrite: func(body map[string]any) {
+			// 凭据只能由导入流程写入加密后的 kubeconfig，通用编辑接口不得覆盖或注入。
+			delete(body, "kubeconfigEnc")
+			delete(body, "agentCredentialHash")
+			delete(body, "clusterId")
+			delete(body, "importMode")
+			delete(body, "driver")
+			delete(body, "agentStatus")
+			delete(body, "agentLastHeartbeatAt")
+		},
 		BeforeDeleteDB: func(ctx context.Context, conn *sql.DB, id uint64, current map[string]any) error {
-			return cleanupClusterData(ctx, conn, targetName(current["name"]))
+			return cleanupClusterData(ctx, conn, current)
 		},
 		Actions: map[string]crud.ActionFunc{
-			"selfcheck": selfCheckClusterAction,
-			"upgrade":   upgradeClusterAction,
+			"selfcheck":          selfCheckClusterAction,
+			"upgrade":            upgradeClusterAction,
+			"upgradeKubernetes":  upgradeKubernetesAction,
+			"upgradeAgent":       upgradeAgentAction,
+			"sync":               syncClusterAction,
+			"resetRegistration":  resetRegistrationAction,
+			"generateKubeconfig": generateKubeconfigAction,
+			"revokeKubeconfig":   revokeKubeconfigAction,
+			"shellTicket":        shellTicketAction,
 		},
 	},
 	{
@@ -75,10 +96,15 @@ var resources = []*crud.Resource{
 		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
 			return fmt.Errorf("节点信息由集群同步维护，请使用调度或驱逐操作")
 		},
+		BeforeDelete: func(ctx context.Context, current map[string]any) error {
+			// 只删数据库记录会留下“节点已移除”的假象，下一次同步它又会回来。
+			return fmt.Errorf("节点由集群维护，请先在集群中移除节点，平台会在下次同步时更新列表")
+		},
 		Actions: map[string]crud.ActionFunc{
 			"cordon":   nodeCordonAction,
 			"uncordon": nodeUncordonAction,
 			"drain":    nodeDrainAction,
+			"metadata": nodeMetadataAction,
 		},
 	},
 	{
@@ -88,36 +114,48 @@ var resources = []*crud.Resource{
 		Search:        []string{"id", "type", "target", "operator", "status"},
 		Filter:        []string{"status", "type", "target"},
 		Sort:          []string{"id", "startedAt", "target"},
+		DefaultSort:   "id",
+		DefaultOrder:  "descend",
 		ClusterScoped: true,
 		ClusterField:  "target",
+		BeforeCreate: func(ctx context.Context, body map[string]any) error {
+			// 运维记录是只追加的台账，唯一键是 (目标集群, 编号)，而登记表单不要求填写编号：
+			// 编号缺失时每条记录的 name 列都是空串，同一集群的第二条记录就会撞唯一键。
+			if crud.TextField(body, "id") == "" {
+				body["id"] = crud.GenerateID("OPS")
+			}
+			if crud.TextField(body, "type") == "" {
+				body["type"] = "其他"
+			}
+			if crud.TextField(body, "status") == "" {
+				body["status"] = "成功"
+			}
+			if crud.TextField(body, "operator") == "" {
+				body["operator"] = middleware.ActorFromContext(ctx)
+			}
+			if crud.TextField(body, "startedAt") == "" {
+				body["startedAt"] = crud.Now()
+			}
+			return nil
+		},
 		Actions: map[string]crud.ActionFunc{
+			// 该模块只登记运维操作记录，并不实际执行任务；“日志”返回记录摘要，而不是编造的执行日志。
 			"logs": func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-				id := targetName(a.Current["id"])
-				taskType := targetName(a.Current["type"])
-				target := targetName(a.Current["target"])
-				from := targetName(a.Current["from"])
-				to := targetName(a.Current["to"])
-				status := targetName(a.Current["status"])
-				operator := targetName(a.Current["operator"])
-				started := targetName(a.Current["startedAt"])
-				duration := targetName(a.Current["duration"])
 				lines := []string{
-					fmt.Sprintf("%s INFO 运维任务 %s 开始：%s", started, id, taskType),
-					fmt.Sprintf("%s INFO 目标集群 %s，变更 %s -> %s", started, target, from, to),
-					fmt.Sprintf("%s INFO 操作人 %s，状态 %s，耗时 %s", started, operator, status, duration),
+					"以下为运维记录摘要（平台未执行该任务，无实时日志）",
+					fmt.Sprintf("任务：%s（%s）", targetName(a.Current["id"]), targetName(a.Current["type"])),
+					fmt.Sprintf("目标集群：%s", targetName(a.Current["target"])),
+					fmt.Sprintf("变更：%s -> %s", targetName(a.Current["from"]), targetName(a.Current["to"])),
+					fmt.Sprintf("操作人：%s，状态：%s，耗时：%s", targetName(a.Current["operator"]), targetName(a.Current["status"]), targetName(a.Current["duration"])),
+					fmt.Sprintf("开始时间：%s", targetName(a.Current["startedAt"])),
 				}
-				if status == "失败" {
-					lines = append(lines, fmt.Sprintf("%s ERROR 运维任务执行失败，请查看集群事件", started))
-				} else {
-					lines = append(lines, fmt.Sprintf("%s INFO 运维任务执行完成", started))
+				if notes := targetName(a.Current["notes"]); notes != "" && notes != "<nil>" {
+					lines = append(lines, "备注："+notes)
 				}
-				return map[string]any{"name": id, "id": id, "lines": lines}, nil
+				return map[string]any{"name": targetName(a.Current["id"]), "lines": lines}, nil
 			},
 			"rerun": func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-				a.Current["status"] = "运行中"
-				a.Current["startedAt"] = crud.Now()
-				a.Current["duration"] = "0 秒"
-				return a.Save(ctx)
+				return nil, fmt.Errorf("该记录仅用于登记运维操作，平台不支持重新执行；请在集群中执行后重新登记")
 			},
 		},
 	},
@@ -127,8 +165,18 @@ type kubeNode struct {
 	Metadata struct {
 		Name              string            `json:"name"`
 		Labels            map[string]string `json:"labels"`
+		Annotations       map[string]string `json:"annotations"`
 		CreationTimestamp string            `json:"creationTimestamp"`
 	} `json:"metadata"`
+	Spec struct {
+		// unschedulable 位于 spec 而不是 status，对应 kubectl cordon。
+		Unschedulable bool `json:"unschedulable"`
+		Taints        []struct {
+			Key    string `json:"key"`
+			Value  string `json:"value"`
+			Effect string `json:"effect"`
+		} `json:"taints"`
+	} `json:"spec"`
 	Status struct {
 		Capacity   map[string]string `json:"capacity"`
 		Conditions []struct {
@@ -143,12 +191,7 @@ type kubeNode struct {
 			OSImage        string `json:"osImage"`
 			KubeletVersion string `json:"kubeletVersion"`
 		} `json:"nodeInfo"`
-		Allocatable   map[string]string `json:"allocatable"`
-		Unschedulable bool              `json:"unschedulable"`
-		Taints        []struct {
-			Key    string `json:"key"`
-			Effect string `json:"effect"`
-		} `json:"taints"`
+		Allocatable map[string]string `json:"allocatable"`
 	} `json:"status"`
 }
 
@@ -351,7 +394,8 @@ type kubeNetworkPolicy struct {
 type kubeVolumeSnapshot struct {
 	Metadata kubeResourceMeta `json:"metadata"`
 	Spec     struct {
-		Source struct {
+		VolumeSnapshotClassName string `json:"volumeSnapshotClassName"`
+		Source                  struct {
 			PersistentVolumeClaimName string `json:"persistentVolumeClaimName"`
 		} `json:"source"`
 	} `json:"spec"`
@@ -366,12 +410,14 @@ type kubeConfigMap struct {
 	Metadata   kubeResourceMeta  `json:"metadata"`
 	Data       map[string]string `json:"data"`
 	BinaryData map[string]string `json:"binaryData"`
+	Immutable  *bool             `json:"immutable"`
 }
 
 type kubeSecret struct {
-	Metadata kubeResourceMeta  `json:"metadata"`
-	Type     string            `json:"type"`
-	Data     map[string]string `json:"data"`
+	Metadata  kubeResourceMeta  `json:"metadata"`
+	Type      string            `json:"type"`
+	Data      map[string]string `json:"data"`
+	Immutable *bool             `json:"immutable"`
 }
 
 type kubePVC struct {
@@ -651,6 +697,19 @@ func resourceKey(m map[string]any) string {
 	return ns + "/" + name
 }
 
+func syncProvenanceKey(table string) string {
+	if table == "storage_snapshots" {
+		// VolumeSnapshot uses source for the source PVC, so K8s sync ownership
+		// must be tracked separately instead of overwriting it with "k8s".
+		return "origin"
+	}
+	return "source"
+}
+
+func syncRowOwnedByK8s(data map[string]any) bool {
+	return targetName(data["source"]) == "k8s" || targetName(data["origin"]) == "k8s"
+}
+
 // syncTable 将某集群的同步结果按 (namespace/name) 幂等写入表：
 // 已有记录原地更新并保留平台扩展字段（如 metrics），K8s 已删除且来源为 k8s 的记录被清理。
 func syncTable(ctx context.Context, conn sqlExecutor, table, cluster string, rows []map[string]any) error {
@@ -690,7 +749,7 @@ func syncTable(ctx context.Context, conn sqlExecutor, table, cluster string, row
 
 	seen := make(map[string]bool, len(rows))
 	for _, row := range rows {
-		row["source"] = "k8s"
+		row[syncProvenanceKey(table)] = "k8s"
 		key := resourceKey(row)
 		seen[key] = true
 		if cur, ok := existing[key]; ok {
@@ -727,7 +786,7 @@ func syncTable(ctx context.Context, conn sqlExecutor, table, cluster string, row
 		if seen[key] {
 			continue
 		}
-		if targetName(cur.data["source"]) == "k8s" {
+		if syncRowOwnedByK8s(cur.data) {
 			if _, err := conn.ExecContext(ctx, fmt.Sprintf("DELETE FROM `%s` WHERE id = ?", table), cur.id); err != nil {
 				return err
 			}
@@ -1194,7 +1253,8 @@ func syncKubeResources(ctx context.Context, conn sqlExecutor, dyn dynamic.Interf
 			}
 			snapRows = append(snapRows, map[string]any{
 				"name": snap.Metadata.Name, "namespace": snap.Metadata.Namespace, "cluster": cluster,
-				"source": source, "size": size, "status": status,
+				"source": source, "snapshotClass": snap.Spec.VolumeSnapshotClassName,
+				"size": size, "status": status,
 				"created": formatKubeTime(created), "expires": "-",
 			})
 		}
@@ -1214,7 +1274,8 @@ func syncKubeResources(ctx context.Context, conn sqlExecutor, dyn dynamic.Interf
 	for _, cm := range configmaps.Items {
 		cmRows = append(cmRows, map[string]any{
 			"name": cm.Metadata.Name, "namespace": cm.Metadata.Namespace, "cluster": cluster,
-			"keys": len(cm.Data) + len(cm.BinaryData), "usedBy": "-",
+			"keys": len(cm.Data) + len(cm.BinaryData), "binaryKeyCount": len(cm.BinaryData),
+			"immutable": cm.Immutable != nil && *cm.Immutable, "usedBy": "-",
 			"updated": formatKubeTime(cm.Metadata.CreationTimestamp),
 		})
 	}
@@ -1234,7 +1295,8 @@ func syncKubeResources(ctx context.Context, conn sqlExecutor, dyn dynamic.Interf
 		secretRows = append(secretRows, map[string]any{
 			"name": sec.Metadata.Name, "namespace": sec.Metadata.Namespace, "cluster": cluster,
 			"type": sec.Type, "keys": len(sec.Data), "expires": "-",
-			"updated": formatKubeTime(sec.Metadata.CreationTimestamp),
+			"immutable": sec.Immutable != nil && *sec.Immutable,
+			"updated":   formatKubeTime(sec.Metadata.CreationTimestamp),
 		})
 	}
 	if err := syncTable(ctx, conn, "config_secrets", cluster, secretRows); err != nil {
@@ -1407,10 +1469,14 @@ func syncKubeResources(ctx context.Context, conn sqlExecutor, dyn dynamic.Interf
 	return counts, podCounts, nil
 }
 
-// loadKubeconfigContent 读取请求体中的 kubeconfig 内容；未提供时回退本机 KUBECONFIG。
+// loadKubeconfigContent 读取请求体中的 kubeconfig 内容。
+// 回退到服务所在机器的本地 kubeconfig 会把“服务器本机的凭据”静默接入平台，仅在显式设置 KUBECONFIG_ALLOW_LOCAL=1 时允许。
 func loadKubeconfigContent(body map[string]any) ([]byte, error) {
 	if content := targetName(body["kubeconfig"]); strings.TrimSpace(content) != "" {
 		return []byte(content), nil
+	}
+	if !localKubeconfigAllowed() {
+		return nil, errors.New("未提供 kubeconfig 内容，请粘贴 kubeconfig 文件内容")
 	}
 	if env := os.Getenv("KUBECONFIG"); env != "" {
 		for _, p := range filepath.SplitList(env) {
@@ -1429,6 +1495,11 @@ func loadKubeconfigContent(body map[string]any) ([]byte, error) {
 		}
 	}
 	return nil, errors.New("未找到 kubeconfig，请粘贴内容或设置 KUBECONFIG")
+}
+
+func localKubeconfigAllowed() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("KUBECONFIG_ALLOW_LOCAL")))
+	return v == "1" || v == "true" || v == "yes"
 }
 
 func nodeToMap(node kubeNode, cluster string, podCount int, now time.Time) map[string]any {
@@ -1475,7 +1546,7 @@ func nodeToMapWithUsage(node kubeNode, cluster string, podCount int, now time.Ti
 		}
 	}
 	taints := make([]string, 0)
-	for _, taint := range node.Status.Taints {
+	for _, taint := range node.Spec.Taints {
 		taints = append(taints, taint.Key+":"+taint.Effect)
 	}
 	taintText := "无"
@@ -1496,6 +1567,10 @@ func nodeToMapWithUsage(node kubeNode, cluster string, podCount int, now time.Ti
 		"podsMax": podsMax,
 		"uptime":  uptime,
 		"taints":  taintText,
+		// schedulable 由节点 spec 得出，平台外执行的 cordon 也能在界面上体现。
+		"schedulable": !node.Spec.Unschedulable,
+		"labels":      node.Metadata.Labels,
+		"annotations": node.Metadata.Annotations,
 	}
 }
 
@@ -1555,6 +1630,15 @@ func nodeUsagePercent(node kubeNode, usage [2]float64) (float64, float64) {
 
 func upsertCluster(ctx context.Context, conn sqlExecutor, data map[string]any) (map[string]any, error) {
 	name := targetName(data["name"])
+	clusterID := targetName(data["clusterId"])
+	if !stableClusterIDPattern.MatchString(clusterID) {
+		generated, err := newClusterID()
+		if err != nil {
+			return nil, err
+		}
+		clusterID = generated
+	}
+	data["clusterId"] = clusterID
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return nil, err
@@ -1562,7 +1646,7 @@ func upsertCluster(ctx context.Context, conn sqlExecutor, data map[string]any) (
 	var id int64
 	err = conn.QueryRowContext(ctx, "SELECT id FROM `cluster_clusters` WHERE name = ? ORDER BY id LIMIT 1", name).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		res, err := conn.ExecContext(ctx, "INSERT INTO `cluster_clusters` (name, data) VALUES (?, ?)", name, raw)
+		res, err := conn.ExecContext(ctx, "INSERT INTO `cluster_clusters` (name, cluster_id, data) VALUES (?, ?, ?)", name, clusterID, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -1570,7 +1654,7 @@ func upsertCluster(ctx context.Context, conn sqlExecutor, data map[string]any) (
 	} else if err != nil {
 		return nil, err
 	} else {
-		if _, err := conn.ExecContext(ctx, "UPDATE `cluster_clusters` SET data = ? WHERE id = ?", raw, id); err != nil {
+		if _, err := conn.ExecContext(ctx, "UPDATE `cluster_clusters` SET cluster_id = ?, data = ? WHERE id = ?", clusterID, raw, id); err != nil {
 			return nil, err
 		}
 	}
@@ -1582,12 +1666,14 @@ func syncClusterNodes(ctx context.Context, conn sqlExecutor, cluster string, nod
 	return syncTable(ctx, conn, "cluster_nodes", cluster, nodes)
 }
 
+// importKubeconfig 导入 kubeconfig：解析上下文、校验覆盖风险后执行一次完整同步并保存凭据。
 func importKubeconfig(ctx context.Context, conn *sql.DB, body map[string]any) (map[string]any, error) {
 	content, err := loadKubeconfigContent(body)
 	if err != nil {
 		return nil, err
 	}
-	contextName, clusterName, server, err := k8s.InspectKubeconfig(content)
+	// 支持在包含多个上下文的 kubeconfig 中指定要接入的上下文；未指定时使用 current-context。
+	contextName, clusterName, server, err := k8s.InspectContext(content, strings.TrimSpace(targetName(body["context"])))
 	if err != nil {
 		return nil, err
 	}
@@ -1595,12 +1681,57 @@ func importKubeconfig(ctx context.Context, conn *sql.DB, body map[string]any) (m
 	if err != nil {
 		return nil, err
 	}
-	name := targetName(body["name"])
+	name := strings.TrimSpace(targetName(body["name"]))
 	if name == "" {
 		name = contextName
 	}
+	// 同名集群默认不覆盖：导入表单很容易把另一个集群写进已有记录，导致凭据与同步数据被静默替换。
+	if existing := existingClusterServer(ctx, conn, name); existing != "" && server != "" && existing != server {
+		if overwrite, _ := body["overwrite"].(bool); !overwrite {
+			return nil, fmt.Errorf("集群 %s 已接入（API Server %s），本次导入的是 %s；如确认替换请勾选“覆盖已有集群”", name, existing, server)
+		}
+	}
+	encryptedKubeconfig, err := k8s.EncryptSecret(string(content))
+	if err != nil {
+		return nil, fmt.Errorf("加密 kubeconfig 失败: %w", err)
+	}
+	return syncClusterNow(ctx, conn, name, clients, encryptedKubeconfig, map[string]any{
+		"env":               targetName(body["env"]),
+		"provider":          targetName(body["provider"]),
+		"region":            targetName(body["region"]),
+		"importMode":        "kubeconfig",
+		"driver":            "imported",
+		"kubeconfigContext": contextName,
+		"kubeconfigCluster": clusterName,
+		"apiServer":         server,
+	})
+}
+
+// existingClusterServer 返回已接入集群的 API Server；集群不存在时返回空串。
+func existingClusterServer(ctx context.Context, conn *sql.DB, name string) string {
+	var raw []byte
+	err := conn.QueryRowContext(ctx, "SELECT data FROM `cluster_clusters` WHERE name = ? ORDER BY id LIMIT 1", name).Scan(&raw)
+	if err != nil {
+		return ""
+	}
+	data := map[string]any{}
+	if json.Unmarshal(raw, &data) != nil {
+		return ""
+	}
+	return strings.TrimSpace(targetName(data["apiServer"]))
+}
+
+// syncClusterNow 用给定客户端执行一次完整同步：拉取业务资源与节点，写回集群记录及各模块同步表。
+// 加锁串行化以避免并发同步互相覆盖；encryptedKubeconfig 为空时保留已保存的凭据，meta 中的空值沿用原记录。
+func syncClusterNow(ctx context.Context, conn *sql.DB, name string, clients *k8s.Clients, encryptedKubeconfig string, meta map[string]any) (map[string]any, error) {
 	importMu.Lock()
 	defer importMu.Unlock()
+	var existingRaw []byte
+	existing := map[string]any{}
+	if err := conn.QueryRowContext(ctx, "SELECT data FROM `cluster_clusters` WHERE name = ? ORDER BY id LIMIT 1", name).Scan(&existingRaw); err == nil {
+		_ = json.Unmarshal(existingRaw, &existing)
+	}
+	delete(existing, "_id")
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -1636,41 +1767,66 @@ func importKubeconfig(ctx context.Context, conn *sql.DB, body map[string]any) (m
 	if len(nodes) == 0 || ready < len(nodes) {
 		status = "Degraded"
 	}
-	env := targetName(body["env"])
-	if env == "" {
-		env = "开发"
+	// 以已有记录为基础合并，保留备注、同步状态等平台字段；本次提供的元数据优先。
+	cluster := map[string]any{}
+	for k, v := range existing {
+		cluster[k] = v
 	}
-	provider := targetName(body["provider"])
-	if provider == "" {
-		provider = "本地 kubeconfig"
+	defaults := map[string]string{"env": "开发", "provider": "本地 kubeconfig", "region": "本地"}
+	for _, key := range []string{"env", "provider", "region", "importMode", "driver", "kubeconfigContext", "kubeconfigCluster", "apiServer"} {
+		if v := strings.TrimSpace(targetName(meta[key])); v != "" {
+			cluster[key] = v
+		} else if d, ok := defaults[key]; ok && strings.TrimSpace(targetName(cluster[key])) == "" {
+			cluster[key] = d
+		}
 	}
-	region := targetName(body["region"])
-	if region == "" {
-		region = "本地"
+	if strings.TrimSpace(targetName(cluster["importMode"])) == "" {
+		cluster["importMode"] = "kubeconfig"
 	}
-	encryptedKubeconfig, err := k8s.EncryptSecret(string(content))
-	if err != nil {
-		return nil, fmt.Errorf("加密 kubeconfig 失败: %w", err)
+	if strings.TrimSpace(targetName(cluster["driver"])) == "" {
+		cluster["driver"] = "imported"
 	}
-	cluster := map[string]any{
-		"id":                name,
-		"name":              name,
-		"env":               env,
-		"status":            status,
-		"version":           version,
-		"provider":          provider,
-		"region":            region,
-		"nodes":             len(nodes),
-		"readyNodes":        ready,
-		"pods":              resourceCounts["pods"],
-		"cpu":               averageNodeMetric(nodes, "cpu"),
-		"mem":               averageNodeMetric(nodes, "mem"),
-		"disk":              0,
-		"updatedAt":         crud.Now(),
-		"kubeconfigContext": contextName,
-		"kubeconfigCluster": clusterName,
-		"apiServer":         server,
-		"kubeconfigEnc":     encryptedKubeconfig,
+	if strings.TrimSpace(targetName(cluster["clusterId"])) == "" {
+		clusterID, err := newClusterID()
+		if err != nil {
+			return nil, err
+		}
+		cluster["clusterId"] = clusterID
+	}
+	nowText := crud.Now()
+	if upgradeState := reconcileKubernetesUpgradeState(ctx, cluster, clients, nodes); upgradeState != nil {
+		cluster["kubernetesUpgrade"] = upgradeState
+		phase := targetName(upgradeState["phase"])
+		status := "True"
+		reason := "Upgraded"
+		if phase == "Failed" {
+			status = "False"
+			reason = "UpgradeFailed"
+		}
+		cluster["conditions"] = updateClusterConditionList(cluster["conditions"], map[string]any{
+			"type": "Upgraded", "status": status, "reason": reason, "message": targetName(upgradeState["message"]),
+		}, nowText)
+	}
+	cluster["conditions"] = updateClusterConditionList(cluster["conditions"], map[string]any{
+		"type": "Ready", "status": "True", "reason": "Synced",
+		"message": fmt.Sprintf("集群同步完成：%d 个节点，%d 个就绪", len(nodes), ready),
+	}, nowText)
+	cluster["id"] = name
+	cluster["name"] = name
+	cluster["status"] = status
+	cluster["version"] = version
+	cluster["nodes"] = len(nodes)
+	cluster["readyNodes"] = ready
+	cluster["pods"] = resourceCounts["pods"]
+	cluster["cpu"] = averageNodeMetric(nodes, "cpu")
+	cluster["mem"] = averageNodeMetric(nodes, "mem")
+	cluster["disk"] = 0
+	cluster["updatedAt"] = crud.Now()
+	cluster["lastSyncAt"] = crud.Now()
+	cluster["syncStatus"] = "Success"
+	delete(cluster, "syncError")
+	if encryptedKubeconfig != "" {
+		cluster["kubeconfigEnc"] = encryptedKubeconfig
 	}
 	cluster, err = upsertCluster(ctx, tx, cluster)
 	if err != nil {
@@ -1688,10 +1844,14 @@ func importKubeconfig(ctx context.Context, conn *sql.DB, body map[string]any) (m
 }
 
 // cleanupClusterData 删除集群时级联清理该集群的同步数据与运维记录。
-func cleanupClusterData(ctx context.Context, conn *sql.DB, cluster string) error {
+func cleanupClusterData(ctx context.Context, conn *sql.DB, current map[string]any) error {
+	cluster := targetName(current["name"])
 	if strings.TrimSpace(cluster) == "" {
 		return nil
 	}
+	mode := targetName(current["importMode"])
+	clusterID := targetName(current["clusterId"])
+	tolerateFailures := cleanupFailuresTolerated(mode)
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1715,33 +1875,60 @@ func cleanupClusterData(ctx context.Context, conn *sql.DB, cluster string) error
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	if clusterID != "" {
+		if _, err := conn.ExecContext(ctx, "DELETE FROM `cluster_registration_tokens` WHERE cluster_id = ?", clusterID); err != nil {
+			logger.Printf("[cluster] 清理集群 %s 注册 Token 失败: %v", cluster, err)
+		}
+		if err := callSystemInternal(ctx, http.MethodPost, "/internal/kubeconfig-tokens/revoke-cluster", map[string]any{
+			"clusterId": clusterID,
+		}, nil); err != nil {
+			logger.Printf("[cluster] 撤销集群 %s kubeconfig Token 失败: %v", cluster, err)
+		}
+	}
 	// 业务模块通过各自内部接口清理本模块数据，禁止 cluster 服务直接写入其他模块表。
-	services := []string{
-		"SVC_WORKLOAD", "SVC_NETWORK", "SVC_STORAGE", "SVC_CONFIG",
-		"SVC_OBSERVABILITY", "SVC_OPS", "SVC_DELIVERY", "SVC_OPERATION",
+	// 安全模块的检查结果按目标集群归属，删除集群时一并清理。
+	services, defaults := cleanupServiceURLs()
+	payload, err := json.Marshal(map[string]string{"cluster": cluster})
+	if err != nil {
+		return err
 	}
-	defaults := map[string]string{
-		"SVC_WORKLOAD": "http://127.0.0.1:9002", "SVC_NETWORK": "http://127.0.0.1:9003",
-		"SVC_STORAGE": "http://127.0.0.1:9004", "SVC_CONFIG": "http://127.0.0.1:9005",
-		"SVC_OBSERVABILITY": "http://127.0.0.1:9007", "SVC_OPS": "http://127.0.0.1:9008",
-		"SVC_DELIVERY": "http://127.0.0.1:9009", "SVC_OPERATION": "http://127.0.0.1:9010",
-	}
+	cleanupErrors := make([]string, 0)
 	for _, key := range services {
 		target := strings.TrimRight(config.Get(key, defaults[key]), "/")
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target+"/internal/cleanup-cluster", strings.NewReader(`{"cluster":"`+cluster+`"}`))
+		err := retryCleanup(ctx, 3, func(ctx context.Context) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, target+"/internal/cleanup-cluster", bytes.NewReader(payload))
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Content-Type", "application/json")
+			middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+			if err != nil {
+				return err
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 300 {
+				return fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
+			return nil
+		})
 		if err != nil {
-			return err
+			cleanupErrors = append(cleanupErrors, fmt.Sprintf("%s: %v", key, err))
 		}
-		req.Header.Set("Content-Type", "application/json")
-		middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
-		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-		if err != nil {
-			return fmt.Errorf("清理模块 %s 失败: %w", key, err)
+	}
+	if tolerateFailures {
+		if err := deleteAgentSystemNamespace(ctx, cluster, clusterID); err != nil {
+			cleanupErrors = append(cleanupErrors, "kcloude-system: "+err.Error())
 		}
-		_ = resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			return fmt.Errorf("清理模块 %s 失败: HTTP %d", key, resp.StatusCode)
+		if len(cleanupErrors) > 0 {
+			warnings := formatCleanupWarnings(cluster, cleanupErrors)
+			recordClusterCleanupWarning(ctx, conn, cluster, warnings)
+			logger.Printf("[cluster] %s", strings.Join(warnings, "; "))
 		}
+		return nil
+	}
+	if len(cleanupErrors) > 0 {
+		return fmt.Errorf("清理部分业务模块失败，可重试删除集群: %s", strings.Join(cleanupErrors, "; "))
 	}
 	return nil
 }
@@ -1766,7 +1953,31 @@ func invalidateResourceCache(c *cache.Client) {
 }
 
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
+	if err := ensureClusterIdentitySchema(context.Background(), conn); err != nil {
+		return err
+	}
+	if err := ensureRegistrationSchema(context.Background(), conn); err != nil {
+		return err
+	}
 	cacheClient := cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0)
+	invalidateClusterCache := func() { invalidateResourceCache(cacheClient) }
+	runtime := &clusterRuntime{conn: conn, registry: clusterAgentRegistry}
+	h.GET("/api/k8s/discovery", genericDiscoveryHandler)
+	h.GET("/api/k8s/openapi/:group/:version", genericOpenAPIHandler)
+	h.GET("/api/k8s/events", genericEventsHandler)
+	h.POST("/api/k8s/events/ticket", clusterEventsTicketHandler(conn))
+	h.POST("/api/k8s/resources/apply", genericApplyHandler)
+	h.POST("/api/k8s/resources/diff", genericDiffHandler)
+	h.Any("/api/k8s/resources/:group/:version/:resource", genericListHandler)
+	h.Any("/api/k8s/resources/:group/:version/:resource/:name", genericItemHandler)
+	h.POST("/api/cluster/import", agentImportHandler(conn, invalidateClusterCache))
+	h.POST("/v1/agent/register", agentRegisterHandler(conn))
+	h.GET("/v1/agent/connect", agentConnectHandler(conn, clusterAgentRegistry))
+	h.GET("/v1/import/:clusterId/:file", publicRegistrationManifest(conn))
+	h.Any("/internal/k8s-proxy/:clusterRef/*target", runtime.internalK8sProxy)
+	h.GET("/api/cluster/clusters/:id/kubeconfigs", clusterKubeconfigsHandler(conn))
+	h.GET("/v1/cluster-shell", clusterShellHandler(conn, clusterAgentRegistry))
+	h.GET("/v1/k8s-events", clusterEventsWSHandler())
 	h.POST("/api/cluster/import-kubeconfig", func(ctx context.Context, c *app.RequestContext) {
 		raw, err := c.Body()
 		if err != nil {
@@ -1830,6 +2041,53 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 			"kubeconfig": plain,
 		})
 	})
+	h.POST("/api/cluster/kubeconfig-contexts", func(ctx context.Context, c *app.RequestContext) {
+		// 解析粘贴的 kubeconfig，返回可选上下文，供导入界面在多集群 kubeconfig 中选择目标集群。
+		body := map[string]any{}
+		if raw, err := c.Body(); err == nil && len(raw) > 0 {
+			if json.Unmarshal(raw, &body) != nil || body == nil {
+				response.Fail(c, http.StatusBadRequest, "请求体必须是 JSON 对象")
+				return
+			}
+		}
+		content, err := loadKubeconfigContent(body)
+		if err != nil {
+			response.Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		current, names, err := k8s.ListContexts(content)
+		if err != nil {
+			response.Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		contexts := make([]map[string]any, 0, len(names))
+		for _, name := range names {
+			ctxName, clusterName, server, err := k8s.InspectContext(content, name)
+			if err != nil {
+				continue
+			}
+			contexts = append(contexts, map[string]any{"name": ctxName, "cluster": clusterName, "server": server})
+		}
+		response.OK(c, map[string]any{"current": current, "contexts": contexts})
+	})
+	h.POST("/internal/sync-cluster", func(ctx context.Context, c *app.RequestContext) {
+		// 供其他模块在直接变更集群资源（如 YAML 导入）后触发同步，使平台数据尽快反映真实状态。
+		name := strings.TrimSpace(string(c.Query("cluster")))
+		if name == "" {
+			body := map[string]any{}
+			if raw, err := c.Body(); err == nil && len(raw) > 0 {
+				_ = json.Unmarshal(raw, &body)
+			}
+			name = targetName(body["cluster"])
+		}
+		if name == "" {
+			response.Fail(c, http.StatusBadRequest, "缺少集群名称")
+			return
+		}
+		response.OK(c, map[string]any{"cluster": name, "started": triggerClusterSync(conn, name)})
+	})
+	startClusterSyncLoop(conn, cacheClient)
+	startAgentTimeoutLoop(conn, clusterAgentRegistry)
 	return nil
 }
 

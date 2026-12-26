@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,12 +22,14 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"kcloude/kcloude-api/kitex_gen/security/securityservice"
+	"kcloude/kcloude-auth/internal/rbac"
 	"kcloude/kcloude-auth/internal/rpc"
 	"kcloude/kcloude-common/cache"
 	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/crud"
 	kubeutil "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/mq"
 	"kcloude/kcloude-common/response"
 	"kcloude/kcloude-common/search"
@@ -160,15 +164,27 @@ var resources = []*crud.Resource{
 		Search:    []string{"username", "name", "email", "clusters"},
 		Filter:    []string{"status"},
 		Sort:      []string{"username", "lastLogin", "status"},
-		Hidden:    []string{"passwordHash", "mfaSecretEnc", "mfaSecretPending"},
+		Hidden:    []string{"passwordHash", "mfaSecretEnc", "mfaSecretPending", "providerAccessTokenEnc"},
 		ValidateCreate: func(ctx context.Context, conn *sql.DB, body map[string]any) error {
 			if err := validatePasswordField(ctx, body["password"], true); err != nil {
 				return err
 			}
 			username, _ := body["username"].(string)
-			return checkUsernameUnique(ctx, conn, username, 0)
+			if err := checkUsernameUnique(ctx, conn, username, 0); err != nil {
+				return err
+			}
+			// 记录写入前就按“写入后”的角色分布刷新各角色的绑定用户数。
+			syncRoleUserCounts(ctx, conn, roleNames(body["roles"]), 0)
+			return nil
 		},
 		ValidateUpdate: func(ctx context.Context, conn *sql.DB, id uint64, current, body map[string]any) error {
+			if v, has := body["roles"]; has {
+				if strings.EqualFold(strings.TrimSpace(fmt.Sprint(current["username"])), "admin") {
+					// 内置管理员的角色修改会被后面的校验拒绝，不能按新角色统计。
+					return fmt.Errorf("内置管理员角色不允许修改")
+				}
+				syncRoleUserCounts(ctx, conn, roleNames(v), id)
+			}
 			if rawPwd, has := body["password"]; has {
 				if err := validatePasswordField(ctx, rawPwd, false); err != nil {
 					return err
@@ -215,12 +231,26 @@ var resources = []*crud.Resource{
 				a.Current["tokenVersion"] = bumpTokenVersion(a.Current["tokenVersion"])
 				return a.Save(ctx)
 			},
+			"resetMfa": func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
+				// 用户丢失动态码设备时由管理员重置：清空密钥、关闭开关并吊销旧会话，用户下次登录后重新绑定。
+				a.Current["mfa"] = false
+				delete(a.Current, "mfaSecretEnc")
+				delete(a.Current, "mfaSecretPending")
+				delete(a.Current, "mfaEnabledAt")
+				a.Current["tokenVersion"] = bumpTokenVersion(a.Current["tokenVersion"])
+				return a.Save(ctx)
+			},
 		},
 		BeforeWrite: func(body map[string]any) {
 			// 客户端永远不能直接写入密码哈希与 MFA 密钥。
 			delete(body, "passwordHash")
 			delete(body, "mfaSecretEnc")
 			delete(body, "mfaSecretPending")
+			delete(body, "providerAccessTokenEnc")
+			if v, has := body["roles"]; has {
+				// 登录与网关鉴权按字符串数组读取角色；统一成数组，避免逗号分隔的字符串被当成“没有角色”。
+				body["roles"] = roleNames(v)
+			}
 			pwd, ok := body["password"].(string)
 			if !ok || pwd == "" {
 				delete(body, "password")
@@ -234,14 +264,19 @@ var resources = []*crud.Resource{
 		},
 		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
 			if v, has := body["mfa"]; has {
-				if enabled, _ := v.(bool); !enabled {
-					return fmt.Errorf("关闭 MFA 请由用户本人通过个人中心验证动态码后执行")
-				} else {
-					secretEnc := strings.TrimSpace(fmt.Sprint(current["mfaSecretEnc"]))
-					if secretEnc == "" || secretEnc == "<nil>" {
-						return fmt.Errorf("不能直接把 MFA 开关设为开启，请通过个人中心完成绑定")
-					}
+				// 仅当开关真的发生变化才校验：编辑表单会原样回传 mfa 字段，未变化时不能误报。
+				enabled, _ := v.(bool)
+				currentEnabled := false
+				if secretEnc := strings.TrimSpace(fmt.Sprint(current["mfaSecretEnc"])); secretEnc != "" && secretEnc != "<nil>" {
+					currentEnabled, _ = current["mfa"].(bool)
 				}
+				if enabled != currentEnabled {
+					if !enabled {
+						return fmt.Errorf("关闭 MFA 请由用户本人通过个人中心验证动态码后执行")
+					}
+					return fmt.Errorf("不能直接把 MFA 开关设为开启，请通过个人中心完成绑定")
+				}
+				delete(body, "mfa")
 			}
 			if strings.EqualFold(strings.TrimSpace(fmt.Sprint(current["username"])), "admin") {
 				if _, has := body["roles"]; has {
@@ -258,6 +293,23 @@ var resources = []*crud.Resource{
 			}
 			return nil
 		},
+		BeforeDelete: func(ctx context.Context, current map[string]any) error {
+			username := strings.TrimSpace(fmt.Sprint(current["username"]))
+			if strings.EqualFold(username, "admin") {
+				return fmt.Errorf("不能删除内置管理员账号")
+			}
+			if actor := middleware.ActorFromContext(ctx); actor != "" && strings.EqualFold(actor, username) {
+				return fmt.Errorf("不能删除当前登录的账号")
+			}
+			return nil
+		},
+		BeforeDeleteDB: func(ctx context.Context, conn *sql.DB, id uint64, current map[string]any) error {
+			if err := ensureAdminRemains(ctx, conn, id, current); err != nil {
+				return err
+			}
+			syncRoleUserCounts(ctx, conn, nil, id)
+			return nil
+		},
 	},
 	{
 		Name:      "roles",
@@ -267,6 +319,45 @@ var resources = []*crud.Resource{
 		Filter:    []string{"builtin"},
 		Sort:      []string{"role", "users"},
 		Numeric:   []string{"users"},
+		// 用户的角色绑定与网关的权限约定都引用角色名，所以角色名创建后不可修改；
+		// 内置标记与绑定用户数由平台维护，不接受手工写入。
+		BeforeCreate: func(ctx context.Context, body map[string]any) error {
+			role := strings.TrimSpace(fmt.Sprint(body["role"]))
+			if role == "" || role == "<nil>" {
+				return fmt.Errorf("角色名称不能为空")
+			}
+			if strings.ContainsAny(role, ",，;；") {
+				return fmt.Errorf("角色名称不能包含逗号或分号")
+			}
+			body["role"] = role
+			body["builtin"] = false
+			body["users"] = 0
+			return nil
+		},
+		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
+			if v, has := body["role"]; has {
+				if strings.TrimSpace(fmt.Sprint(v)) != strings.TrimSpace(fmt.Sprint(current["role"])) {
+					return fmt.Errorf("角色名称创建后不可修改：用户绑定与权限约定都引用角色名，请改为新建角色")
+				}
+			}
+			delete(body, "builtin")
+			delete(body, "users")
+			return nil
+		},
+		BeforeDeleteDB: func(ctx context.Context, conn *sql.DB, id uint64, current map[string]any) error {
+			role := strings.TrimSpace(fmt.Sprint(current["role"]))
+			if builtin, _ := crud.Bool(current, "builtin"); builtin {
+				return fmt.Errorf("内置角色「%s」不能删除", role)
+			}
+			used, err := countUsersWithRole(ctx, conn, role)
+			if err != nil {
+				return err
+			}
+			if used > 0 {
+				return fmt.Errorf("仍有 %d 个用户绑定了角色「%s」，请先在用户管理中调整这些用户的角色", used, role)
+			}
+			return nil
+		},
 	},
 	{
 		Name:      "tenants",
@@ -284,6 +375,15 @@ var resources = []*crud.Resource{
 		Filter:    []string{"user", "cluster", "result", "action"},
 		Sort:      []string{"time", "id", "user"},
 		Numeric:   []string{"id"},
+		// 审计日志默认按时间倒序；只允许追加，过期数据由留存策略自动清理。
+		DefaultSort:  "time",
+		DefaultOrder: "descend",
+		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
+			return fmt.Errorf("审计日志只允许追加，不允许修改")
+		},
+		BeforeDelete: func(ctx context.Context, current map[string]any) error {
+			return fmt.Errorf("审计日志不允许手动删除，超过留存期的数据会自动清理")
+		},
 		ExternalList: func(ctx context.Context, q crud.ListQuery) (crud.ListResult, bool, error) {
 			if auditES == nil {
 				return crud.ListResult{}, false, nil
@@ -303,7 +403,216 @@ var resources = []*crud.Resource{
 		Search:    []string{"category", "item", "target", "severity", "status", "finding"},
 		Filter:    []string{"category", "severity", "status"},
 		Sort:      []string{"category", "item", "severity"},
+		// 检查项按目标集群归属：集群受限用户只看到自己集群的结果，删除集群时随集群一并清理。
+		ClusterScoped: true,
+		ClusterField:  "target",
 	},
+}
+
+// ensureAdminRemains 保证删除用户后平台至少还有一个启用的管理员账号。
+func ensureAdminRemains(ctx context.Context, conn *sql.DB, id uint64, current map[string]any) error {
+	if !hasAdminRole(current["roles"]) {
+		return nil
+	}
+	rows, err := conn.QueryContext(ctx, "SELECT id, data FROM `security_users` WHERE id <> ?", id)
+	if err != nil {
+		return fmt.Errorf("校验管理员数量失败")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var otherID uint64
+		var raw []byte
+		if err := rows.Scan(&otherID, &raw); err != nil {
+			return fmt.Errorf("校验管理员数量失败")
+		}
+		data := map[string]any{}
+		if json.Unmarshal(raw, &data) != nil || fmt.Sprint(data["status"]) != "Active" {
+			continue
+		}
+		if hasAdminRole(data["roles"]) {
+			return nil
+		}
+	}
+	return fmt.Errorf("至少需要保留一个启用的管理员账号")
+}
+
+func hasAdminRole(v any) bool {
+	switch roles := v.(type) {
+	case []string:
+		for _, role := range roles {
+			if strings.EqualFold(strings.TrimSpace(role), "platform-admin") || strings.EqualFold(strings.TrimSpace(role), "admin") {
+				return true
+			}
+		}
+	case []any:
+		for _, role := range roles {
+			if s, ok := role.(string); ok && (strings.EqualFold(strings.TrimSpace(s), "platform-admin") || strings.EqualFold(strings.TrimSpace(s), "admin")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// roleNames 返回一条用户记录里绑定的全部角色名：兼容数组与逗号分隔字符串（分隔符与网关一致）。
+func roleNames(v any) []string {
+	out := make([]string, 0, 4)
+	switch roles := v.(type) {
+	case []string:
+		out = append(out, roles...)
+	case []any:
+		for _, role := range roles {
+			if s, ok := role.(string); ok {
+				out = append(out, s)
+			}
+		}
+	case string:
+		out = append(out, middleware.SplitList(roles)...)
+	}
+	cleaned := out[:0]
+	for _, role := range out {
+		if role = strings.TrimSpace(role); role != "" {
+			cleaned = append(cleaned, role)
+		}
+	}
+	return cleaned
+}
+
+// roleUserCounts 扫描全部用户记录，统计每个角色（不区分大小写）当前绑定的用户数。
+func roleUserCounts(ctx context.Context, conn *sql.DB, excludeID uint64) (map[string]int, error) {
+	rows, err := conn.QueryContext(ctx, "SELECT id, data FROM `security_users`")
+	if err != nil {
+		return nil, fmt.Errorf("统计角色绑定用户数失败")
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var id uint64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, fmt.Errorf("统计角色绑定用户数失败")
+		}
+		if id == excludeID {
+			continue
+		}
+		data := map[string]any{}
+		if json.Unmarshal(raw, &data) != nil {
+			continue
+		}
+		for _, role := range roleNames(data["roles"]) {
+			counts[strings.ToLower(role)]++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("统计角色绑定用户数失败")
+	}
+	return counts, nil
+}
+
+// countUsersWithRole 返回绑定了指定角色的用户数。
+func countUsersWithRole(ctx context.Context, conn *sql.DB, role string) (int, error) {
+	counts, err := roleUserCounts(ctx, conn, 0)
+	if err != nil {
+		return 0, err
+	}
+	return counts[strings.ToLower(strings.TrimSpace(role))], nil
+}
+
+// syncRoleUserCounts 把每个角色实际绑定的用户数写回角色记录的 users 字段（界面上不再显示手填的数字）。
+// 用户记录的增删改发生在钩子里、早于数据库写入，因此用 excludeID 排除正在变更的那条记录，
+// 用 pendingRoles 表示它即将生效的角色，这样统计结果就等于写入完成后的状态。
+func syncRoleUserCounts(ctx context.Context, conn *sql.DB, pendingRoles []string, excludeID uint64) {
+	counts, err := roleUserCounts(ctx, conn, excludeID)
+	if err != nil {
+		logger.Printf("[auth] %v", err)
+		return
+	}
+	for _, role := range pendingRoles {
+		if role = strings.TrimSpace(role); role != "" {
+			counts[strings.ToLower(role)]++
+		}
+	}
+	rows, err := conn.QueryContext(ctx, "SELECT id, data FROM `security_roles`")
+	if err != nil {
+		logger.Printf("[auth] 读取角色列表失败: %v", err)
+		return
+	}
+	type roleRec struct {
+		id    uint64
+		data  map[string]any
+		count int
+	}
+	updates := make([]roleRec, 0)
+	for rows.Next() {
+		var id uint64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			continue
+		}
+		data := map[string]any{}
+		if json.Unmarshal(raw, &data) != nil {
+			continue
+		}
+		name := strings.TrimSpace(fmt.Sprint(data["role"]))
+		current, _ := data["users"].(float64)
+		if want := counts[strings.ToLower(name)]; int(current) != want {
+			updates = append(updates, roleRec{id: id, data: data, count: want})
+		}
+	}
+	_ = rows.Close()
+	for _, u := range updates {
+		u.data["users"] = u.count
+		raw, err := json.Marshal(u.data)
+		if err != nil {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, "UPDATE `security_roles` SET data = ? WHERE id = ?", raw, u.id); err != nil {
+			logger.Printf("[auth] 更新角色「%s」的绑定用户数失败: %v", u.data["role"], err)
+		}
+	}
+	if len(updates) > 0 {
+		cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0).
+			Bump(ctx, "kcloudde:crud:security_roles:ver")
+	}
+}
+
+// auditRetentionDays 解析系统设置中的审计日志留存期；返回 0 表示永久保留。
+func auditRetentionDays(ctx context.Context) int {
+	raw, ok := fetchSystemSetting(ctx, "auditRetention")
+	if !ok {
+		return 0
+	}
+	m := retentionDaysPattern.FindStringSubmatch(strings.TrimSpace(raw))
+	if m == nil {
+		return 0
+	}
+	days, _ := strconv.Atoi(m[1])
+	return days
+}
+
+var retentionDaysPattern = regexp.MustCompile(`^(\d+)`)
+
+// startAuditRetentionLoop 每隔一段时间清理超过留存期的审计日志（MySQL 部分；ES 索引需通过 ILM/定时任务清理）。
+func startAuditRetentionLoop(conn *sql.DB) {
+	go func() {
+		for {
+			days := auditRetentionDays(context.Background())
+			if days > 0 {
+				cutoff := time.Now().AddDate(0, 0, -days).Format("2006-01-02 15:04:05")
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				res, err := conn.ExecContext(ctx,
+					"DELETE FROM `security_audit_logs` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.time')) < ?", cutoff)
+				if err != nil {
+					logger.Printf("[security] 清理过期审计日志失败: %v", err)
+				} else if n, _ := res.RowsAffected(); n > 0 {
+					logger.Printf("[security] 已清理 %d 条 %d 天前的审计日志", n, days)
+					cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0).Bump(ctx, "kcloudde:crud:security_audit_logs:ver")
+				}
+				cancel()
+			}
+			time.Sleep(time.Hour)
+		}
+	}()
 }
 
 func main() {
@@ -352,56 +661,6 @@ func backfillAuditES(conn *sql.DB, es *search.Client) {
 	logger.Printf("[security] 审计日志 ES 回填完成，共 %d 条", count)
 }
 
-// scanChecks 重新扫描全部安全检查项：更新 scannedAt 并返回统计结果。
-func scanChecks(ctx context.Context, conn *sql.DB) (map[string]any, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT id, data FROM security_checks")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	type item struct {
-		id   uint64
-		data map[string]any
-	}
-	items := make([]item, 0)
-	for rows.Next() {
-		var id uint64
-		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			return nil, err
-		}
-		data := map[string]any{}
-		if err := json.Unmarshal(raw, &data); err != nil {
-			continue
-		}
-		items = append(items, item{id: id, data: data})
-	}
-	now := time.Now().Format("2006-01-02 15:04:05")
-	pass, warn, fail := 0, 0, 0
-	for _, it := range items {
-		it.data["scannedAt"] = now
-		switch it.data["status"] {
-		case "Pass":
-			pass++
-		case "Warn":
-			warn++
-		case "Fail":
-			fail++
-		}
-		raw, _ := json.Marshal(it.data)
-		if _, err := conn.ExecContext(ctx, "UPDATE security_checks SET data = ? WHERE id = ?", raw, it.id); err != nil {
-			return nil, err
-		}
-	}
-	return map[string]any{
-		"total":     len(items),
-		"pass":      pass,
-		"warn":      warn,
-		"fail":      fail,
-		"scannedAt": now,
-	}, nil
-}
-
 func lookupUserProfile(ctx context.Context, conn *sql.DB, username string) (uint64, map[string]any, error) {
 	var id uint64
 	var raw []byte
@@ -425,7 +684,7 @@ func lookupUserProfile(ctx context.Context, conn *sql.DB, username string) (uint
 func publicProfile(data map[string]any) map[string]any {
 	out := make(map[string]any, len(data))
 	for k, v := range data {
-		if k == "passwordHash" || k == "mfaSecretEnc" || k == "mfaSecretPending" {
+		if k == "passwordHash" || k == "mfaSecretEnc" || k == "mfaSecretPending" || k == "providerAccessTokenEnc" {
 			continue
 		}
 		out[k] = v
@@ -454,13 +713,46 @@ func decodeJSONBody(c *app.RequestContext) (map[string]any, error) {
 }
 
 func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
+	authDB = conn
+	startRBACHTTP(h)
+	h.POST("/internal/rbac/fleet-workspace-sync", func(ctx context.Context, c *app.RequestContext) {
+		cluster := fleetManagementCluster(ctx, conn)
+		if cluster == "" {
+			response.OK(c, map[string]any{"synced": false, "reason": "Fleet 管理集群尚未配置"})
+			return
+		}
+		if err := reconcileFleetWorkspaceBindings(ctx, conn, cluster); err != nil {
+			logger.Printf("[auth] 立即同步 Fleet Workspace RBAC 失败: %v", err)
+			response.Fail(c, http.StatusInternalServerError, "同步 Fleet Workspace RBAC 失败")
+			return
+		}
+		response.OK(c, map[string]any{"synced": true, "managementCluster": cluster})
+	})
 	if err := ensureBootstrapAdmin(context.Background(), conn); err != nil {
 		return err
 	}
+	if err := rbac.Install(context.Background(), conn); err != nil {
+		return fmt.Errorf("初始化 RBAC 内置角色与兼容绑定失败: %w", err)
+	}
+	if err := ensureBindingCleanupTaskSchema(context.Background(), conn); err != nil {
+		return fmt.Errorf("初始化 RBAC 清理任务表失败: %w", err)
+	}
+	if err := ensureDefaultAuthConfigs(context.Background(), conn); err != nil {
+		return fmt.Errorf("初始化认证 Provider 配置失败: %w", err)
+	}
+	startAuthProviderHTTP(h, conn)
+	startSAMLProviderHTTP(h, conn)
+	startAuthProviderRefreshLoop(conn)
+	startDownstreamReconcile(conn)
+	startFleetWorkspaceRBACSync(conn)
+	// 启动时按真实的用户记录校正一次各角色的绑定用户数（种子数据里的数字只是初始值）。
+	syncRoleUserCounts(context.Background(), conn, nil, 0)
 	cacheClient := cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0)
 	invalidateUsers := func(ctx context.Context) {
 		cacheClient.Bump(ctx, "kcloudde:crud:security_users:ver")
 	}
+	startAuditRetentionLoop(conn)
+	h.POST("/internal/audit", auditHTTPHandler(conn))
 	h.GET("/api/security/profile", func(ctx context.Context, c *app.RequestContext) {
 		username := strings.TrimSpace(string(c.GetHeader("X-Auth-User")))
 		if username == "" {
@@ -477,7 +769,13 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 			response.Fail(c, http.StatusNotFound, "用户不存在")
 			return
 		}
-		response.OK(c, publicProfile(data))
+		profile := publicProfile(data)
+		identity, identityErr := rbac.EffectiveIdentity(ctx, conn, username, roleNames(data["roles"]), crud.TextField(data, "clusters"))
+		if identityErr == nil {
+			profile["roles"] = identity.Roles
+			profile["clusters"] = identity.Clusters
+		}
+		response.OK(c, profile)
 	})
 	h.PUT("/api/security/profile", func(ctx context.Context, c *app.RequestContext) {
 		username := strings.TrimSpace(string(c.GetHeader("X-Auth-User")))
@@ -721,6 +1019,10 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		}
 		_, data, err := lookupUserProfile(ctx, conn, username)
 		if err == nil && data != nil {
+			if err := enforceProviderLogoutPolicy(ctx, conn, data); err != nil {
+				response.Fail(c, http.StatusBadRequest, err.Error())
+				return
+			}
 			data["tokenVersion"] = bumpTokenVersion(data["tokenVersion"])
 			raw, _ := json.Marshal(data)
 			_, _ = conn.ExecContext(ctx, "UPDATE `security_users` SET data = ? WHERE name = ?", raw, username)

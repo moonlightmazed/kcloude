@@ -1,0 +1,377 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+
+	kubeclient "kcloude/kcloude-common/k8s"
+)
+
+func TestObservabilityChartSpecsPinRancherV211Versions(t *testing.T) {
+	t.Setenv("OBSERVABILITY_CHART_BASE_URL", "https://charts.rancher.io/assets")
+	cases := map[string]struct {
+		mainName string
+		crdName  string
+		version  string
+	}{
+		"monitoring": {
+			mainName: "rancher-monitoring",
+			crdName:  "rancher-monitoring-crd",
+			version:  monitoringChartVersion,
+		},
+		"logging": {
+			mainName: "rancher-logging",
+			crdName:  "rancher-logging-crd",
+			version:  loggingChartVersion,
+		},
+	}
+	if monitoringChartVersion != "106.0.0+up66.7.1-rancher.2" {
+		t.Fatalf("monitoring version = %q", monitoringChartVersion)
+	}
+	if loggingChartVersion != "106.0.0+up4.10.0-rancher.1" {
+		t.Fatalf("logging version = %q", loggingChartVersion)
+	}
+	for component, want := range cases {
+		specs, err := observabilityChartSpecs(component)
+		if err != nil {
+			t.Fatalf("%s specs: %v", component, err)
+		}
+		if len(specs) != 2 {
+			t.Fatalf("%s spec count = %d, want 2", component, len(specs))
+		}
+		if specs[0].Name != want.crdName || specs[1].Name != want.mainName {
+			t.Fatalf("%s order = %s,%s", component, specs[0].Name, specs[1].Name)
+		}
+		for _, spec := range specs {
+			if spec.Version != want.version {
+				t.Fatalf("%s version = %q, want %q", spec.Name, spec.Version, want.version)
+			}
+			wantURL := "https://charts.rancher.io/assets/" + spec.Name + "/" + spec.Name + "-" + want.version + ".tgz"
+			if spec.URL != wantURL {
+				t.Fatalf("%s URL = %q, want %q", spec.Name, spec.URL, wantURL)
+			}
+		}
+	}
+	if _, err := observabilityChartSpecs("unknown"); err == nil {
+		t.Fatal("unknown component should fail")
+	}
+}
+
+func TestObservabilityChartValuesUseKcloudeMinimalHAProfile(t *testing.T) {
+	monitoring := monitoringChartValues()
+	for key, want := range map[string]bool{
+		"prometheus-adapter": false,
+		"thanosRuler":        false,
+		"windowsMonitoring":  false,
+		"rancherMonitoring":  false,
+	} {
+		entry, ok := monitoring[key].(map[string]any)
+		if !ok {
+			t.Fatalf("monitoring values missing %s", key)
+		}
+		if enabled, _ := entry["enabled"].(bool); enabled != want {
+			t.Fatalf("monitoring %s.enabled = %v, want %v", key, enabled, want)
+		}
+	}
+	prometheus, _ := monitoring["prometheus"].(map[string]any)
+	spec, _ := prometheus["prometheusSpec"].(map[string]any)
+	if spec["scrapeInterval"] != "30s" || spec["evaluationInterval"] != "15s" {
+		t.Fatalf("prometheus intervals = %v/%v", spec["scrapeInterval"], spec["evaluationInterval"])
+	}
+	if replicas, _ := spec["replicas"].(int); replicas != 1 {
+		t.Fatalf("prometheus replicas = %v, want 1", spec["replicas"])
+	}
+	if _, ok := spec["resources"].(map[string]any); !ok {
+		t.Fatal("prometheus resources must be explicit")
+	}
+
+	logging := loggingChartValues()
+	loggingSpec, _ := logging["logging"].(map[string]any)
+	if enabled, _ := loggingSpec["enabled"].(bool); !enabled {
+		t.Fatal("logging.enabled must be true")
+	}
+	if loggingSpec["controlNamespace"] != loggingNamespace {
+		t.Fatalf("logging controlNamespace = %v, want %s", loggingSpec["controlNamespace"], loggingNamespace)
+	}
+	if disablePVC, _ := logging["disablePvc"].(bool); !disablePVC {
+		t.Fatal("logging disablePvc must be true")
+	}
+}
+
+func TestMonitoringChartValuesAllowKubectlHookImageOverride(t *testing.T) {
+	t.Setenv("OBSERVABILITY_KUBECTL_REPOSITORY", "rancher/shell")
+	t.Setenv("OBSERVABILITY_KUBECTL_TAG", "v0.2.1")
+	values := monitoringChartValues()
+	global, _ := values["global"].(map[string]any)
+	kubectl, _ := global["kubectl"].(map[string]any)
+	if kubectl["repository"] != "rancher/shell" || kubectl["tag"] != "v0.2.1" {
+		t.Fatalf("global.kubectl override = %#v", kubectl)
+	}
+}
+
+func TestQueryObservabilityStacksUsesRealCRDsAndWorkloads(t *testing.T) {
+	ctx := context.Background()
+
+	emptyKube := k8sfake.NewSimpleClientset()
+	emptyDynamic := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	empty := &kubeclient.Clients{Kube: emptyKube, Dynamic: emptyDynamic}
+	status, err := queryObservabilityStacksWithClients(ctx, empty)
+	if err != nil {
+		t.Fatalf("empty query: %v", err)
+	}
+	monitoring := status["monitoring"].(map[string]any)
+	if monitoring["installed"].(bool) || monitoring["ready"].(bool) {
+		t.Fatalf("empty monitoring must not be installed/ready: %#v", monitoring)
+	}
+
+	discoveryResources := []*metav1.APIResourceList{
+		{
+			GroupVersion: "monitoring.coreos.com/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "prometheuses"}, {Name: "alertmanagers"}, {Name: "prometheusrules"},
+				{Name: "servicemonitors"}, {Name: "podmonitors"},
+			},
+		},
+		{
+			GroupVersion: "monitoring.coreos.com/v1alpha1",
+			APIResources: []metav1.APIResource{{Name: "alertmanagerconfigs"}},
+		},
+		{
+			GroupVersion: "logging.banzaicloud.io/v1beta1",
+			APIResources: []metav1.APIResource{
+				{Name: "loggings"}, {Name: "flows"}, {Name: "clusterflows"},
+				{Name: "outputs"}, {Name: "clusteroutputs"},
+			},
+		},
+	}
+
+	notReadyKube := k8sfake.NewSimpleClientset(
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "rancher-monitoring-operator", Namespace: monitoringNamespace},
+			Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(1)},
+			Status:     appsv1.DeploymentStatus{ReadyReplicas: 0},
+		},
+	)
+	setDiscoveryResources(notReadyKube, discoveryResources)
+	notReady := &kubeclient.Clients{
+		Kube:    notReadyKube,
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	status, err = queryObservabilityStacksWithClients(ctx, notReady)
+	if err != nil {
+		t.Fatalf("not-ready query: %v", err)
+	}
+	if !status["monitoring"].(map[string]any)["installed"].(bool) {
+		t.Fatal("CRDs present should report installed=true")
+	}
+	if status["monitoring"].(map[string]any)["ready"].(bool) {
+		t.Fatal("unready deployment must keep ready=false")
+	}
+
+	readyObjects := []runtime.Object{
+		readyDeployment("rancher-monitoring-operator", monitoringNamespace),
+		readyDeployment("rancher-monitoring-grafana", monitoringNamespace),
+		readyDeployment("rancher-monitoring-kube-state-metrics", monitoringNamespace),
+		readyStatefulSet("prometheus-rancher-monitoring-prometheus", monitoringNamespace),
+		readyStatefulSet("alertmanager-rancher-monitoring-alertmanager", monitoringNamespace),
+		readyDaemonSet("rancher-monitoring-prometheus-node-exporter", monitoringNamespace),
+		zeroDaemonSet("rancher-monitoring-windows-exporter", monitoringNamespace),
+		readyDeployment("rancher-logging", loggingNamespace),
+		readyStatefulSet("rancher-logging-root-fluentd", loggingNamespace),
+		readyDaemonSet("rancher-logging-root-fluentbit", loggingNamespace),
+		helmReleaseSecret("rancher-monitoring", monitoringNamespace, "rancher-monitoring", monitoringChartVersion),
+		helmReleaseSecret("rancher-logging", loggingNamespace, "rancher-logging", loggingChartVersion),
+	}
+	readyKube := k8sfake.NewSimpleClientset(readyObjects...)
+	setDiscoveryResources(readyKube, discoveryResources)
+	ready := &kubeclient.Clients{
+		Kube:    readyKube,
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	status, err = queryObservabilityStacksWithClients(ctx, ready)
+	if err != nil {
+		t.Fatalf("ready query: %v", err)
+	}
+	monitoring = status["monitoring"].(map[string]any)
+	if !monitoring["ready"].(bool) {
+		t.Fatalf("monitoring should be ready: %#v", monitoring)
+	}
+	if monitoring["version"] != monitoringChartVersion {
+		t.Fatalf("monitoring version = %v, want %s", monitoring["version"], monitoringChartVersion)
+	}
+	if !status["logging"].(map[string]any)["ready"].(bool) {
+		t.Fatalf("logging should be ready: %#v", status["logging"])
+	}
+}
+
+func TestMonitoringUIAccessClusterRoleIsAggregatedAndResourceNameScoped(t *testing.T) {
+	role := monitoringUIAccessClusterRole()
+	if role.Name != monitoringUIAccessRoleName {
+		t.Fatalf("role name = %q", role.Name)
+	}
+	if role.Labels["rbac.authorization.k8s.io/aggregate-to-view"] != "true" ||
+		role.Labels["rbac.authorization.k8s.io/aggregate-to-edit"] != "true" {
+		t.Fatalf("aggregation labels = %#v", role.Labels)
+	}
+	if len(role.Rules) != 2 {
+		t.Fatalf("rule count = %d, want 2", len(role.Rules))
+	}
+	proxyRule := role.Rules[0]
+	if len(proxyRule.ResourceNames) != 6 || proxyRule.Resources[0] != "services/proxy" {
+		t.Fatalf("proxy rule = %#v", proxyRule)
+	}
+	for _, name := range proxyRule.ResourceNames {
+		if !strings.Contains(name, "rancher-monitoring-") && !strings.Contains(name, "grafana") {
+			t.Fatalf("unexpected proxy resource name %q", name)
+		}
+	}
+	endpointRule := role.Rules[1]
+	if len(endpointRule.ResourceNames) != 3 || endpointRule.Resources[0] != "endpoints" {
+		t.Fatalf("endpoint rule = %#v", endpointRule)
+	}
+
+	fakeKube := k8sfake.NewSimpleClientset()
+	clients := &kubeclient.Clients{Kube: fakeKube, Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())}
+	if err := ensureMonitoringUIViewAccess(context.Background(), clients); err != nil {
+		t.Fatalf("ensure role: %v", err)
+	}
+	got, err := fakeKube.RbacV1().ClusterRoles().Get(context.Background(), monitoringUIAccessRoleName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read created role: %v", err)
+	}
+	if len(got.Rules) != len(role.Rules) {
+		t.Fatalf("created rules = %#v", got.Rules)
+	}
+}
+
+func TestConfigureLoggingPipelineCreatesRealKafkaFlowAndOutput(t *testing.T) {
+	t.Setenv("LOGGING_KAFKA_BROKERS", "p5-kafka:9092")
+	t.Setenv("KCLOUDE_LOG_TOPIC", "kcloudde.logs")
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	clients := &kubeclient.Clients{Kube: k8sfake.NewSimpleClientset(), Dynamic: dyn}
+	if err := configureLoggingPipeline(context.Background(), clients, "local"); err != nil {
+		t.Fatalf("configure pipeline: %v", err)
+	}
+	output, err := dyn.Resource(gvrLoggingClusterOutputs).Namespace(loggingNamespace).Get(context.Background(), loggingDefaultOutputName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get cluster output: %v", err)
+	}
+	brokers, _, _ := unstructured.NestedString(output.Object, "spec", "kafka", "brokers")
+	topic, _, _ := unstructured.NestedString(output.Object, "spec", "kafka", "default_topic")
+	formatType, _, _ := unstructured.NestedString(output.Object, "spec", "kafka", "format", "type")
+	if brokers != "p5-kafka:9092" || topic != "kcloudde.logs" || formatType != "json" {
+		t.Fatalf("output spec = %#v", output.Object["spec"])
+	}
+	flow, err := dyn.Resource(gvrLoggingClusterFlows).Namespace(loggingNamespace).Get(context.Background(), loggingDefaultFlowName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get cluster flow: %v", err)
+	}
+	refs, _, _ := unstructured.NestedStringSlice(flow.Object, "spec", "globalOutputRefs")
+	if len(refs) != 1 || refs[0] != loggingDefaultOutputName {
+		t.Fatalf("flow outputRefs = %#v", refs)
+	}
+	filters, _, _ := unstructured.NestedSlice(flow.Object, "spec", "filters")
+	if len(filters) != 1 {
+		t.Fatalf("flow filters = %#v", filters)
+	}
+	transformer, _ := filters[0].(map[string]any)["record_transformer"].(map[string]any)
+	records, _ := transformer["records"].([]any)
+	if len(records) != 1 || records[0].(map[string]any)["cluster"] != "local" {
+		t.Fatalf("flow filter records = %#v", records)
+	}
+
+	t.Setenv("LOGGING_KAFKA_BROKERS", "")
+	emptyDyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	emptyClients := &kubeclient.Clients{Kube: k8sfake.NewSimpleClientset(), Dynamic: emptyDyn}
+	if err := configureLoggingPipeline(context.Background(), emptyClients, "local"); err != nil {
+		t.Fatalf("unconfigured pipeline: %v", err)
+	}
+	for _, action := range emptyDyn.Actions() {
+		if action.GetVerb() != "list" && action.GetVerb() != "get" {
+			t.Fatalf("unconfigured pipeline must not write objects: %#v", action)
+		}
+	}
+}
+
+func setDiscoveryResources(client *k8sfake.Clientset, resources []*metav1.APIResourceList) {
+	discovery, ok := client.Discovery().(*fakediscovery.FakeDiscovery)
+	if !ok {
+		panic("unexpected discovery client")
+	}
+	discovery.Resources = resources
+}
+
+func int32Ptr(value int32) *int32 { return &value }
+
+func readyDeployment(name, namespace string) *appsv1.Deployment {
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(1)},
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
+	}
+}
+
+func readyStatefulSet(name, namespace string) *appsv1.StatefulSet {
+	return &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec:       appsv1.StatefulSetSpec{Replicas: int32Ptr(1)},
+		Status:     appsv1.StatefulSetStatus{ReadyReplicas: 1},
+	}
+}
+
+func readyDaemonSet(name, namespace string) *appsv1.DaemonSet {
+	return &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Status:     appsv1.DaemonSetStatus{DesiredNumberScheduled: 1, NumberReady: 1},
+	}
+}
+
+func zeroDaemonSet(name, namespace string) *appsv1.DaemonSet {
+	return &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Status:     appsv1.DaemonSetStatus{DesiredNumberScheduled: 0, NumberReady: 0},
+	}
+}
+
+func helmReleaseSecret(name, namespace, releaseName, version string) *corev1.Secret {
+	release := map[string]any{
+		"name": releaseName,
+		"info": map[string]any{"status": "deployed"},
+		"chart": map[string]any{
+			"metadata": map[string]any{"name": releaseName, "version": version},
+		},
+	}
+	raw, _ := json.Marshal(release)
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, _ = writer.Write(raw)
+	_ = writer.Close()
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sh.helm.release.v1." + releaseName + ".v1",
+			Namespace: namespace,
+			Labels: map[string]string{
+				"owner":   "helm",
+				"name":    releaseName,
+				"version": "1",
+			},
+		},
+		Data: map[string][]byte{
+			"release": []byte(base64.StdEncoding.EncodeToString(compressed.Bytes())),
+		},
+	}
+}

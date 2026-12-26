@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -220,13 +219,7 @@ func (gw *Gateway) proxy(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusBadRequest, "读取请求体失败")
 		return
 	}
-	timeout := 15 * time.Second
-	if method != http.MethodGet {
-		timeout = 60 * time.Second
-	}
-	if path == "/api/cluster/import-kubeconfig" {
-		timeout = 10 * time.Minute
-	}
+	timeout := proxyRequestTimeout(method, path)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, targetURL, bytes.NewReader(reqBody))
@@ -240,7 +233,33 @@ func (gw *Gateway) proxy(ctx context.Context, c *app.RequestContext) {
 	req.Header.Set(middleware.HeaderGatewayAuth, middleware.GatewayAuthValue(config.JWTSecret()))
 	if v, ok := c.Get("user"); ok {
 		if u, ok := v.(*common.UserInfo); ok && u != nil {
-			middleware.SetGatewayIdentity(req.Header, config.JWTSecret(), u.Username, strings.Join(u.Roles, ","), u.Clusters)
+			clusters := u.Clusters
+			namespaces := ""
+			var groups []string
+			if decision, ok := c.Get("rbacDecision"); ok {
+				if d, ok := decision.(*rbacDecision); ok && d != nil {
+					if d.Admin || d.AllClusters {
+						clusters = "全部"
+					} else if len(d.Clusters) > 0 {
+						clusters = strings.Join(d.Clusters, ",")
+					} else {
+						clusters = "-"
+					}
+					if !d.AllNamespaces {
+						if len(d.Namespaces) > 0 {
+							namespaces = strings.Join(d.Namespaces, ",")
+						} else {
+							namespaces = "-"
+						}
+					}
+					groups = d.Groups
+				}
+			}
+			if groups != nil {
+				middleware.SetGatewayIdentityForUser(req.Header, config.JWTSecret(), u.Username, u.Roles, []string{clusters}, []string{namespaces}, groups)
+			} else {
+				middleware.SetGatewayIdentityWithNamespaces(req.Header, config.JWTSecret(), u.Username, strings.Join(u.Roles, ","), clusters, namespaces)
+			}
 		}
 	}
 
@@ -265,6 +284,15 @@ func (gw *Gateway) proxy(ctx context.Context, c *app.RequestContext) {
 	if resp.StatusCode >= 400 {
 		gw.recordDeniedAudit(c, method, path, resp.StatusCode, string(respBody))
 	}
+	// 外部认证流程的 3xx（OAuth/OIDC/SAML 跳转）必须原样透传给浏览器，
+	// 不能按业务错误信封改写，否则浏览器无法继续跳转到 IdP。
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if location := resp.Header.Get("Location"); location != "" {
+			c.Response.Header.Set("Location", location)
+		}
+		c.Data(resp.StatusCode, resp.Header.Get("Content-Type"), respBody)
+		return
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(respBody))
 		var parsed response.Envelope
@@ -278,59 +306,71 @@ func (gw *Gateway) proxy(ctx context.Context, c *app.RequestContext) {
 		c.JSON(resp.StatusCode, response.Envelope{Code: code, Message: msg})
 		return
 	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && method == http.MethodGet && path == "/api/cluster/clusters" {
-		if v, ok := c.Get("user"); ok {
-			if u, ok := v.(*common.UserInfo); ok && u != nil {
-				if allowed, restricted := restrictedClusters(u); restricted {
-					var env map[string]any
-					if json.Unmarshal(respBody, &env) == nil {
-						if rows, ok := env["data"].([]any); ok {
-							filtered := make([]any, 0, len(rows))
-							for _, raw := range rows {
-								row, ok := raw.(map[string]any)
-								if !ok {
-									continue
-								}
-								name := fmt.Sprint(row["name"])
-								if allowed[name] || allowed[fmt.Sprint(row["id"])] {
-									filtered = append(filtered, row)
-								}
-							}
-							page, _ := strconv.Atoi(string(c.Query("page")))
-							if page < 1 {
-								page = 1
-							}
-							pageSize, _ := strconv.Atoi(string(c.Query("pageSize")))
-							if pageSize < 1 {
-								pageSize = 10
-							}
-							start := (page - 1) * pageSize
-							end := start + pageSize
-							if start > len(filtered) {
-								start = len(filtered)
-							}
-							if end > len(filtered) {
-								end = len(filtered)
-							}
-							env["data"] = filtered[start:end]
-							env["total"] = float64(len(filtered))
-							env["page"] = float64(page)
-							env["pageSize"] = float64(pageSize)
-							if updated, err := json.Marshal(env); err == nil {
-								respBody = updated
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	// 集群白名单由各模块依据网关签名的 X-Auth-Clusters 在 SQL 层过滤，分页信息已是正确结果，网关不再二次过滤分页。
+	respBody = filterSettingsForUser(c, method, path, respBody)
 
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/json; charset=utf-8"
 	}
 	c.Data(resp.StatusCode, contentType, respBody)
+}
+
+func proxyRequestTimeout(method, path string) time.Duration {
+	if method == http.MethodGet || method == http.MethodHead {
+		return 15 * time.Second
+	}
+	if path == "/api/cluster/import-kubeconfig" {
+		return 10 * time.Minute
+	}
+	if method == http.MethodDelete && strings.HasPrefix(path, "/api/cluster/clusters/") {
+		return 10 * time.Minute
+	}
+	if method == http.MethodPost && strings.HasPrefix(path, "/api/cluster/nodes/") && strings.HasSuffix(path, "/drain") {
+		return 65 * time.Minute
+	}
+	return 60 * time.Second
+}
+
+// hiddenSettingKeys 是不对非管理员展示的系统设置项（通知渠道、Webhook、审计转发、许可证等）。
+var hiddenSettingKeys = map[string]bool{
+	"notifyChannels":   true,
+	"apiTokens":        true,
+	"webhookUrl":       true,
+	"auditForward":     true,
+	"auditForwardType": true,
+	"auditForwardUrl":  true,
+	"license":          true,
+}
+
+// filterSettingsForUser 对非管理员隐藏系统设置列表中的敏感项。
+func filterSettingsForUser(c *app.RequestContext, method, path string, body []byte) []byte {
+	if method != http.MethodGet || path != "/api/system/settings" {
+		return body
+	}
+	v, _ := c.Get("user")
+	u, _ := v.(*common.UserInfo)
+	if u == nil || isAdmin(u) {
+		return body
+	}
+	var env response.ListEnvelope
+	if json.Unmarshal(body, &env) != nil || env.Data == nil {
+		return body
+	}
+	kept := make([]map[string]any, 0, len(env.Data))
+	for _, row := range env.Data {
+		if hiddenSettingKeys[fmt.Sprint(row["key"])] {
+			continue
+		}
+		kept = append(kept, row)
+	}
+	env.Data = kept
+	env.Total = int64(len(kept))
+	updated, err := json.Marshal(env)
+	if err != nil {
+		return body
+	}
+	return updated
 }
 
 func sensitiveReadPath(path string) bool {
@@ -409,27 +449,36 @@ func (gw *Gateway) recordAudit(c *app.RequestContext, method, path string, statu
 }
 
 func (gw *Gateway) count(ctx context.Context, module, resource, query string) int64 {
+	n, _ := gw.countE(ctx, module, resource, query)
+	return n
+}
+
+// countE 统计资源总数；后端不可用或响应异常时返回错误，调用方可据此标记数据不完整。
+func (gw *Gateway) countE(ctx context.Context, module, resource, query string) (int64, error) {
 	target := gw.Services[module]
 	if target == "" {
-		return 0
+		return 0, fmt.Errorf("unknown module %s", module)
 	}
 	url := target + "/api/" + module + "/" + resource + "?page=1&pageSize=1" + query
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	req.Header.Set("X-Internal-Token", config.InternalToken())
 	req.Header.Set(middleware.HeaderGatewayAuth, middleware.GatewayAuthValue(config.JWTSecret()))
 	resp, err := gw.HTTP.Do(req)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	defer resp.Body.Close()
 	var parsed response.ListEnvelope
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return 0
+		return 0, err
 	}
-	return parsed.Total
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("%s/%s 返回 HTTP %d", module, resource, resp.StatusCode)
+	}
+	return parsed.Total, nil
 }
 
 func (gw *Gateway) fetchAllRows(ctx context.Context, module, resource, query string) ([]map[string]any, error) {
@@ -480,9 +529,10 @@ func (gw *Gateway) overview(ctx context.Context, c *app.RequestContext) {
 		{"services", "network", "services", ""},
 		{"firingAlerts", "observability", "alert-events", "&status=Firing"},
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	out := make(map[string]int64, len(items))
+	out := make(map[string]any, len(items)+3)
+	partial := false
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	clusterQuery := ""
@@ -493,9 +543,15 @@ func (gw *Gateway) overview(ctx context.Context, c *app.RequestContext) {
 		wg.Add(1)
 		go func(it item) {
 			defer wg.Done()
-			n := gw.count(callCtx, it.module, it.resource, it.query+clusterQuery)
+			n, err := gw.countE(callCtx, it.module, it.resource, it.query+clusterQuery)
+			if err != nil {
+				logger.Printf("[gateway] 概览统计 %s/%s 失败: %v", it.module, it.resource, err)
+			}
 			mu.Lock()
 			out[it.key] = n
+			if err != nil {
+				partial = true
+			}
 			mu.Unlock()
 		}(it)
 	}
@@ -508,21 +564,30 @@ func (gw *Gateway) overview(ctx context.Context, c *app.RequestContext) {
 				unhealthyPods++
 			}
 		}
+		out["unhealthyPods"] = unhealthyPods
+	} else {
+		// 查询失败时不写入 0，避免把“不可用”展示成“无异常”。
+		logger.Printf("[gateway] 概览统计异常 Pod 失败: %v", err)
+		partial = true
 	}
-	unhealthyServices := int64(0)
 	if services, err := gw.fetchAllRows(callCtx, "network", "services", clusterQuery); err == nil {
+		unhealthyServices := int64(0)
 		for _, svc := range services {
 			endpoints := fmt.Sprint(svc["endpoints"])
 			if endpoints == "" || endpoints == "<nil>" || strings.HasPrefix(endpoints, "0") {
 				unhealthyServices++
 			}
 		}
+		out["unhealthyServices"] = unhealthyServices
+	} else {
+		logger.Printf("[gateway] 概览统计异常 Service 失败: %v", err)
+		partial = true
 	}
 	if cluster != "" {
 		// 集群列表资源以 name 作为标识，不适用 cluster JSON 字段筛选。
 		out["clusters"] = 1
 	}
-	out["unhealthyPods"] = unhealthyPods
-	out["unhealthyServices"] = unhealthyServices
+	// partial=true 表示有后端模块未在预算时间内返回，前端应提示“部分数据不可用”而不是把缺失当作 0。
+	out["partial"] = partial
 	response.OK(c, out)
 }

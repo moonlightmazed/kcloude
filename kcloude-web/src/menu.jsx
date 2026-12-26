@@ -14,6 +14,8 @@ import {
   GlobalOutlined,
   HddOutlined,
   SlidersOutlined,
+  KeyOutlined,
+  CameraOutlined,
 } from '@ant-design/icons'
 
 export const menuGroups = [
@@ -27,6 +29,7 @@ export const menuGroups = [
     label: '集群',
     items: [
       { key: '/clusters', label: '集群管理', icon: <ClusterOutlined /> },
+      { key: '/k8s-resources', label: 'Kubernetes 资源', icon: <ApartmentOutlined /> },
       { key: '/nodes', label: '节点管理', icon: <CloudServerOutlined /> },
       { key: '/cluster-ops', label: '集群运维', icon: <ToolOutlined /> },
     ],
@@ -38,8 +41,10 @@ export const menuGroups = [
       { key: '/workloads/deployments', label: '无状态负载', icon: <DeploymentUnitOutlined /> },
       { key: '/workloads/pods', label: 'Pod', icon: <ApartmentOutlined /> },
       { key: '/workloads/stateful', label: '有状态与守护', icon: <DatabaseOutlined /> },
+      { key: '/workloads/replicasets', label: 'ReplicaSet', icon: <ApartmentOutlined /> },
       { key: '/workloads/jobs', label: '任务', icon: <BranchesOutlined /> },
       { key: '/workloads/helm', label: 'Helm 应用', icon: <AppstoreOutlined /> },
+      { key: '/workloads/catalog', label: 'Chart 仓库', icon: <DatabaseOutlined /> },
     ],
   },
   {
@@ -55,8 +60,10 @@ export const menuGroups = [
     key: 'g-storage',
     label: '存储',
     items: [
-      { key: '/storage/volumes', label: '存储卷', icon: <HddOutlined /> },
+      { key: '/storage/volumes', label: '存储卷（PVC）', icon: <HddOutlined /> },
+      { key: '/storage/persistent-volumes', label: '持久卷（PV）', icon: <HddOutlined /> },
       { key: '/storage/classes', label: 'StorageClass', icon: <DatabaseOutlined /> },
+      { key: '/storage/snapshot-classes', label: '快照类', icon: <CameraOutlined /> },
       { key: '/storage/snapshots', label: '卷快照', icon: <AppstoreOutlined /> },
     ],
   },
@@ -66,6 +73,8 @@ export const menuGroups = [
     items: [
       { key: '/config/configs', label: '配置与密钥', icon: <SettingOutlined /> },
       { key: '/config/autoscaling', label: '弹性伸缩', icon: <SlidersOutlined /> },
+      { key: '/config/policies', label: '策略与配额', icon: <SafetyCertificateOutlined /> },
+      { key: '/config/project-resources', label: 'Project 凭据', icon: <KeyOutlined /> },
     ],
   },
   {
@@ -73,7 +82,16 @@ export const menuGroups = [
     label: '权限与安全',
     items: [
       { key: '/security/users', label: '用户与角色', icon: <SafetyCertificateOutlined /> },
+      { key: '/security/role-templates', label: '角色模板', icon: <SafetyCertificateOutlined /> },
+      { key: '/security/global-roles', label: '全局角色', icon: <SafetyCertificateOutlined /> },
+      { key: '/security/global-bindings', label: '全局绑定', icon: <SafetyCertificateOutlined /> },
+      { key: '/security/cluster-bindings', label: '集群成员', icon: <ClusterOutlined /> },
+      { key: '/security/project-bindings', label: '项目成员', icon: <ClusterOutlined /> },
+      { key: '/security/auth-providers', label: '认证源', icon: <KeyOutlined /> },
       { key: '/security/tenants', label: '多租户', icon: <ClusterOutlined /> },
+      { key: '/security/projects', label: '项目', icon: <ClusterOutlined /> },
+      { key: '/security/project-namespaces', label: '项目命名空间', icon: <ApartmentOutlined /> },
+      { key: '/security/project-quotas', label: '项目配额', icon: <SlidersOutlined /> },
       { key: '/security/audit', label: '审计日志', icon: <FundOutlined /> },
       { key: '/security/checks', label: '安全检查', icon: <SafetyCertificateOutlined /> },
     ],
@@ -84,8 +102,12 @@ export const menuGroups = [
     items: [
       { key: '/observability/monitoring', label: '监控中心', icon: <FundOutlined /> },
       { key: '/observability/alerts', label: '告警规则', icon: <FundOutlined /> },
+      { key: '/observability/alertmanager', label: 'Alertmanager', icon: <FundOutlined /> },
       { key: '/observability/events', label: '告警事件', icon: <BranchesOutlined /> },
+      { key: '/observability/monitoring-resources', label: '监控资源', icon: <SlidersOutlined /> },
+      { key: '/observability/logging', label: '日志采集', icon: <AppstoreOutlined /> },
       { key: '/observability/logs', label: '日志中心', icon: <AppstoreOutlined /> },
+      { key: '/observability/k8s-events', label: '事件中心', icon: <BranchesOutlined /> },
     ],
   },
   {
@@ -100,8 +122,9 @@ export const menuGroups = [
     key: 'g-delivery',
     label: '应用交付',
     items: [
-      { key: '/delivery/gitops', label: 'GitOps', icon: <BranchesOutlined /> },
-      { key: '/delivery/releases', label: '发布管理', icon: <DeploymentUnitOutlined /> },
+      { key: '/delivery/fleet', label: 'Fleet 多集群 GitOps', icon: <CloudServerOutlined /> },
+      { key: '/delivery/gitops', label: 'Kcloude GitOps（自有）', icon: <BranchesOutlined /> },
+      { key: '/delivery/releases', label: 'Kcloude 发布（自有）', icon: <DeploymentUnitOutlined /> },
     ],
   },
   {

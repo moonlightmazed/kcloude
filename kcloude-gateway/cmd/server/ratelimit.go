@@ -14,6 +14,9 @@ type loginAttempt struct {
 	resetAt  time.Time
 }
 
+// loginLimiterSweepSize 是限流表的条目上限，超过后清理已过期的条目。
+const loginLimiterSweepSize = 10000
+
 // LoginLimiter 按 IP + 用户名统计登录失败次数，超过阈值后在时间窗口内拒绝登录。
 type LoginLimiter struct {
 	mu      sync.Mutex
@@ -53,6 +56,14 @@ func (l *LoginLimiter) entryLocked(key string, now time.Time) *loginAttempt {
 	if e == nil || now.After(e.resetAt) {
 		e = &loginAttempt{resetAt: now.Add(l.window)}
 		l.entries[key] = e
+	}
+	// 表无上限增长会被随机用户名撑爆内存：超过阈值时顺手清理已过期的条目。
+	if len(l.entries) > loginLimiterSweepSize {
+		for k, v := range l.entries {
+			if now.After(v.resetAt) {
+				delete(l.entries, k)
+			}
+		}
 	}
 	return e
 }

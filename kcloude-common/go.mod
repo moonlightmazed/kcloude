@@ -5,8 +5,10 @@ go 1.26.0
 require (
 	github.com/IBM/sarama v1.62.0
 	github.com/cloudwego/hertz v0.10.6
+	github.com/coder/websocket v1.8.17
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
+	github.com/hashicorp/yamux v0.1.2
 	github.com/redis/go-redis/v9 v9.24.1
 	k8s.io/apimachinery v0.37.0
 	k8s.io/client-go v0.37.0

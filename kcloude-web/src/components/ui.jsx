@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Input, InputNumber, Table, Button, Tag, Progress, Dropdown, Modal, message, Select, Form, Switch } from 'antd'
 import { SearchOutlined, PlusOutlined, ReloadOutlined, MoreOutlined } from '@ant-design/icons'
-import { createResource, downloadCsv, fetchAll, listResource, removeResource, runResourceAction, updateResource } from '../api/client'
+import { createResource, downloadCsv, fetchAll, listResource, removeResource, runResourceAction, updateResource, getCluster, isClusterScoped } from '../api/client'
 import { useAppStore } from '../store/useAppStore'
 
 export function PageHead({ title, desc, extra }) {
@@ -107,6 +107,7 @@ const STATUS_COLOR = {
   Success: 'success',
   deployed: 'success',
   Synced: 'success',
+  Connected: 'success',
   Normal: 'success',
   Pass: 'success',
   成功: 'success',
@@ -117,11 +118,18 @@ const STATUS_COLOR = {
   完成: 'success',
   // 处理中
   Updating: 'processing',
+  Syncing: 'processing',
   Pending: 'processing',
+  Waiting: 'default',
   Scaling: 'processing',
   Progressing: 'processing',
   处理中: 'processing',
   发布中: 'processing',
+  Resolved: 'success',
+  已回滚到此版本: 'warning',
+  已被回滚: 'default',
+  已被取代: 'default',
+  有警告: 'warning',
   // 警告
   Degraded: 'warning',
   OutOfSync: 'warning',
@@ -134,6 +142,8 @@ const STATUS_COLOR = {
   需关注: 'warning',
   // 错误
   NotReady: 'error',
+  Disconnected: 'error',
+  Revoked: 'error',
   Failed: 'error',
   failed: 'error',
   CrashLoopBackOff: 'error',
@@ -189,7 +199,7 @@ const defaultRowKey = (r) => r._id ?? r.id ?? r.name ?? r.username ?? r.role
  * 服务端表格：用于面板 / 标签页里的简单列表，进入时拉取一次第一页数据。
  * 监听到 kcloudde:data-changed 事件后自动刷新。
  */
-export function ServerTable({ module, resource, columns, rowKey = defaultRowKey, pageSize = 10, pagination, onData, filterRow, ...rest }) {
+export function ServerTable({ module, resource, columns, rowKey = defaultRowKey, pageSize = 10, pagination, onData, filterRow, params, ...rest }) {
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(false)
 
@@ -197,7 +207,11 @@ export function ServerTable({ module, resource, columns, rowKey = defaultRowKey,
     let alive = true
     const load = () => {
       setLoading(true)
-      fetchAll(module, resource)
+      // 集群级资源自动带上当前集群参数，否则集群受限账号会被网关以“缺少 cluster 参数”拒绝。
+      const cluster = getCluster()
+      const query = { ...(params || {}) }
+      if (cluster && isClusterScoped(module, resource) && query.cluster === undefined) query.cluster = cluster
+      fetchAll(module, resource, query)
         .then((rows) => {
           if (alive) {
             setRows(rows)
@@ -217,7 +231,7 @@ export function ServerTable({ module, resource, columns, rowKey = defaultRowKey,
       alive = false
       window.removeEventListener('kcloudde:data-changed', load)
     }
-  }, [module, resource])
+  }, [module, resource, JSON.stringify(params || null)])
 
   return (
     <Table
@@ -590,17 +604,31 @@ function DetailContent({ row }) {
   )
 }
 
+/** 编辑表单默认不展示、也不回传的服务端内部字段。 */
+const EDIT_INTERNAL_FIELDS = [
+  '_id', 'lastLogin', 'tokenVersion', 'evaluatedAt', 'lastEventID', 'lastEventAt', 'pendingSince', 'lastDetails',
+  'syncedCommit', 'previousRevision', 'appliedResources',
+]
+
+/** 根据字段值推断表单控件类型；对象/对象数组按 JSON 文本编辑，避免被 join/split 破坏。 */
+export function editFieldKind(v) {
+  if (Array.isArray(v)) return v.every((x) => x === null || typeof x !== 'object') ? 'array' : 'json'
+  if (v !== null && typeof v === 'object') return 'json'
+  return typeof v
+}
+
 /** 编辑记录弹窗：根据记录字段自动生成表单，保存时调用 PUT 接口。 */
 export function EditRecordModal({ open, title, module, resource, row, onClose, fields }) {
   const [form] = Form.useForm()
   const [saving, setSaving] = useState(false)
   const entries = useMemo(() => {
     if (!row) return []
-    if (fields?.length) return fields
-    return Object.keys(row).filter((k) => k !== '_id').map((k) => {
-      const v = row[k]
-      return { name: k, label: k, kind: Array.isArray(v) ? 'array' : typeof v }
-    })
+    // 显式传入 fields 时，未声明 kind 的字段按行数据推断类型：
+    // 否则布尔字段会被渲染成文本框，提交的是字符串 "true" 而不是布尔值。
+    if (fields?.length) return fields.map((f) => (f.kind ? f : { ...f, kind: editFieldKind(row[f.name]) }))
+    return Object.keys(row)
+      .filter((k) => k !== '_id' && !EDIT_INTERNAL_FIELDS.includes(k))
+      .map((k) => ({ name: k, label: k, kind: editFieldKind(row[k]) }))
   }, [row, fields])
 
   useEffect(() => {
@@ -608,7 +636,8 @@ export function EditRecordModal({ open, title, module, resource, row, onClose, f
     const init = {}
     entries.forEach((f) => {
       const v = row[f.name]
-      if (Array.isArray(v)) init[f.name] = v.join(', ')
+      if (f.kind === 'json') init[f.name] = v === undefined || v === null ? '' : JSON.stringify(v, null, 2)
+      else if (Array.isArray(v)) init[f.name] = v.join(', ')
       else init[f.name] = v
     })
     form.setFieldsValue(init)
@@ -621,16 +650,28 @@ export function EditRecordModal({ open, title, module, resource, row, onClose, f
     } catch {
       return
     }
-    entries.forEach((f) => {
+    for (const f of entries) {
+      const raw = values[f.name]
       if (f.kind === 'array') {
-        const raw = values[f.name]
-        values[f.name] = Array.isArray(raw) ? raw : String(raw || '').split(',').map((x) => x.trim()).filter(Boolean)
+        values[f.name] = Array.isArray(raw) ? raw : String(raw ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+      } else if (f.kind === 'json') {
+        if (String(raw ?? '').trim() === '') {
+          values[f.name] = null
+          continue
+        }
+        try {
+          values[f.name] = JSON.parse(raw)
+        } catch {
+          message.error(`字段 ${f.label} 不是合法的 JSON`)
+          return
+        }
       }
-    })
+    }
     setSaving(true)
     try {
-      const body = { ...row, ...values }
-      delete body._id
+      // 只提交表单里实际展示的字段；整行回传会把服务端维护的字段一并覆盖。
+      const body = { ...values }
+      if (!fields?.length && row.cluster !== undefined && body.cluster === undefined) body.cluster = row.cluster
       await updateResource(module, resource, row, body)
       message.success('保存成功')
       onClose?.()
@@ -655,13 +696,15 @@ export function EditRecordModal({ open, title, module, resource, row, onClose, f
     >
       <Form form={form} layout="vertical" style={{ marginTop: 12, maxHeight: 500, overflow: 'auto', paddingRight: 6 }}>
         {entries.map((f) => (
-          <Form.Item key={f.name} label={f.label} name={f.name}>
+          <Form.Item key={f.name} label={f.label} name={f.name} extra={f.kind === 'json' ? 'JSON 格式' : undefined}>
             {f.kind === 'boolean' ? (
               <Select options={[{ label: '是', value: true }, { label: '否', value: false }]} />
             ) : f.kind === 'number' ? (
               <InputNumber style={{ width: '100%' }} />
             ) : f.kind === 'array' ? (
               <Input placeholder="多个值用逗号分隔" />
+            ) : f.kind === 'json' ? (
+              <Input.TextArea rows={4} className="mono" style={{ fontSize: 12 }} />
             ) : (
               <Input />
             )}
@@ -670,6 +713,20 @@ export function EditRecordModal({ open, title, module, resource, row, onClose, f
       </Form>
     </Modal>
   )
+}
+
+/** 只读输出类标签：直接调用后端只读动作并以文本展示结果。 */
+const OUTPUT_LABELS = {
+  查看内容: { action: 'data', title: '内容' },
+  查看值: { action: 'values', title: '键值' },
+  查看记录: { action: 'logs', title: '记录' },
+  查看日志: { action: 'logs', title: '日志' },
+  查看巡检报告: { action: 'report', title: '巡检报告' },
+  查看证书: { action: 'tls', title: 'TLS 证书' },
+  关联日志: { action: 'related-logs', title: '关联日志' },
+  查看差异对比: { action: 'diff', title: '版本对比' },
+  版本对比: { action: 'diff', title: '版本对比' },
+  查看表达式测试: { action: 'test', title: '表达式测试' },
 }
 
 /**
@@ -700,8 +757,22 @@ export function RowActions({ items = ['查看 YAML', '编辑', '删除'], resour
         onOk: async () => {
           try {
             const def = typeof action === 'string' ? { name: action } : action
-            await runResourceAction(resource.module, resource.resource, row, def.name, def.body)
-            message.success(`${label}成功`)
+            const res = await runResourceAction(resource.module, resource.resource, row, def.name, def.body)
+            if (res?.message) message.success(res.message)
+            else message.success(`${label}成功`)
+            if (res?.error) message.warning(res.error)
+            if (Array.isArray(res?.lines) && res.lines.length) {
+              Modal.info({
+                title: `${label} · ${row?.name ?? row?.app ?? ''}`,
+                width: 760,
+                okText: '关闭',
+                content: (
+                  <pre className="mono" style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 12, maxHeight: 440, overflow: 'auto' }}>
+                    {res.lines.join('\n')}
+                  </pre>
+                ),
+              })
+            }
           } catch (err) {
             message.error(err.message || `${label}失败`)
             throw err
@@ -710,7 +781,9 @@ export function RowActions({ items = ['查看 YAML', '编辑', '删除'], resour
       })
       return
     }
-    if (label === '删除') {
+    if (OUTPUT_LABELS[label] && resource?.module && resource?.resource) {
+      await showActionOutput(resource.module, resource.resource, row, OUTPUT_LABELS[label].action, OUTPUT_LABELS[label].title)
+    } else if (label === '删除') {
       Modal.confirm({
         title: '确认删除',
         content: resource
@@ -753,7 +826,8 @@ export function RowActions({ items = ['查看 YAML', '编辑', '删除'], resour
               name: `snap-${row.name}-${Date.now()}`,
               namespace: row.namespace || 'default',
               cluster: row.cluster || useAppStore.getState().clusterId || '',
-              source: row.claim || row.name,
+              // 在存储卷列表上创建快照：来源是 PVC 名称；claim 字段是它绑定的 PV，不能用作来源。
+              source: row.name,
               size: row.capacity || '0 Gi',
               status: 'Pending',
               created: now,
@@ -800,6 +874,7 @@ export function RowActions({ items = ['查看 YAML', '编辑', '删除'], resour
           module={resource.module}
           resource={resource.resource}
           row={row}
+          fields={resource.editFields}
           onClose={() => setEditLabel('')}
         />
       )}

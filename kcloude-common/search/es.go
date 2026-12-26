@@ -51,11 +51,15 @@ type searchResp struct {
 // EnsureLogsIndex 在索引不存在时创建日志索引映射。
 func (c *Client) EnsureLogsIndex(ctx context.Context) error {
 	return c.ensureIndex(ctx, map[string]any{
-		"time":    map[string]any{"type": "keyword"},
-		"level":   map[string]any{"type": "keyword"},
-		"pod":     map[string]any{"type": "keyword"},
-		"msg":     map[string]any{"type": "text"},
-		"cluster": map[string]any{"type": "keyword"},
+		"id":        map[string]any{"type": "keyword"},
+		"time":      map[string]any{"type": "keyword"},
+		"level":     map[string]any{"type": "keyword"},
+		"pod":       map[string]any{"type": "keyword"},
+		"namespace": map[string]any{"type": "keyword"},
+		"cluster":   map[string]any{"type": "keyword"},
+		"container": map[string]any{"type": "keyword"},
+		"stream":    map[string]any{"type": "keyword"},
+		"msg":       map[string]any{"type": "text"},
 	})
 }
 
@@ -148,7 +152,7 @@ func (c *Client) IndexDoc(ctx context.Context, id string, doc map[string]any) er
 	return nil
 }
 
-func (c *Client) searchDocs(ctx context.Context, keyword string, searchFields []string, filters map[string]string, exactFilters bool, from, size int, defaultSort string, sortField, sortOrder string) ([]map[string]any, int64, error) {
+func (c *Client) searchDocs(ctx context.Context, keyword string, searchFields []string, filters map[string]string, exactFilters bool, from, size int, defaultSort string, sortField, sortOrder, start, end string) ([]map[string]any, int64, error) {
 	if c == nil {
 		return nil, 0, nil
 	}
@@ -177,6 +181,16 @@ func (c *Client) searchDocs(ctx context.Context, keyword string, searchFields []
 		} else {
 			filter = append(filter, map[string]any{"match_phrase": map[string]any{k: v}})
 		}
+	}
+	if start = strings.TrimSpace(start); start != "" || strings.TrimSpace(end) != "" {
+		timeRange := map[string]any{}
+		if start != "" {
+			timeRange["gte"] = start
+		}
+		if end = strings.TrimSpace(end); end != "" {
+			timeRange["lte"] = end
+		}
+		filter = append(filter, map[string]any{"range": map[string]any{"time": timeRange}})
 	}
 	var q map[string]any
 	switch {
@@ -244,11 +258,16 @@ func (c *Client) searchDocs(ctx context.Context, keyword string, searchFields []
 // SearchLogs 按关键字与精确筛选条件检索日志；keyword 为空时返回最新记录。
 // filters 支持 level、pod 等字段的精确匹配。
 func (c *Client) SearchLogs(ctx context.Context, keyword string, filters map[string]string, from, size int, sortField, sortOrder string) ([]map[string]any, int64, error) {
-	return c.searchDocs(ctx, keyword, []string{"msg^2", "pod", "level", "time"}, filters, true, from, size, "time", sortField, sortOrder)
+	return c.searchDocs(ctx, keyword, []string{"msg^2", "pod", "level", "time"}, filters, true, from, size, "time", sortField, sortOrder, "", "")
+}
+
+// SearchLogsWithRange 在日志检索中增加服务端时间范围过滤；时间字段沿用 Kcloude 规范化的 time。
+func (c *Client) SearchLogsWithRange(ctx context.Context, keyword string, filters map[string]string, from, size int, sortField, sortOrder, start, end string) ([]map[string]any, int64, error) {
+	return c.searchDocs(ctx, keyword, []string{"msg^2", "pod", "level", "time", "namespace", "cluster"}, filters, true, from, size, "time", sortField, sortOrder, start, end)
 }
 
 // SearchAuditLogs 按关键字与筛选条件检索审计日志（用户 / 集群 / 结果 / 操作等）。
 func (c *Client) SearchAuditLogs(ctx context.Context, keyword string, filters map[string]string, from, size int, sortField, sortOrder string) ([]map[string]any, int64, error) {
 	fields := []string{"user^2", "action^2", "resource", "cluster", "detail", "result", "time", "ip"}
-	return c.searchDocs(ctx, keyword, fields, filters, false, from, size, "time", sortField, sortOrder)
+	return c.searchDocs(ctx, keyword, fields, filters, false, from, size, "time", sortField, sortOrder, "", "")
 }

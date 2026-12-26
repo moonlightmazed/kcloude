@@ -26,8 +26,14 @@ import (
 	"kcloude/kcloude-common/response"
 )
 
+// serviceBaseDefaults 是未配置 SVC_* 时使用的本机默认地址；basePath 为空时请求会发往 "/api/..." 并必然失败。
+var serviceBaseDefaults = map[string]string{
+	"SVC_SECURITY": "http://127.0.0.1:9006",
+	"SVC_CLUSTER":  "http://127.0.0.1:9001",
+}
+
 func fetchServiceList(ctx context.Context, basePath, path string) ([]map[string]any, error) {
-	base := strings.TrimRight(config.Get(basePath, ""), "/")
+	base := strings.TrimRight(config.Get(basePath, serviceBaseDefaults[basePath]), "/")
 	client := &http.Client{Timeout: 3 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
 	if err != nil {
@@ -270,20 +276,29 @@ func calculateBudgetUsage(costText string, budget float64) float64 {
 func meteringLoop(ctx context.Context, conn *sql.DB, cacheClient *cache.Client, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	// 启动后先刷新一次，否则首次部署的成本页要等满一个周期才有数据。
+	initial := time.NewTimer(20 * time.Second)
+	defer initial.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-initial.C:
+			runMeteringRefresh(ctx, conn, cacheClient)
 		case <-ticker.C:
-			evalCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			updated, err := refreshCostRows(evalCtx, conn, cacheClient)
-			cancel()
-			if err != nil {
-				logger.Printf("[operation] 成本计量刷新失败: %v", err)
-			} else {
-				logger.Printf("[operation] 成本计量刷新完成，更新 %d 条记录", updated)
-			}
+			runMeteringRefresh(ctx, conn, cacheClient)
 		}
+	}
+}
+
+func runMeteringRefresh(ctx context.Context, conn *sql.DB, cacheClient *cache.Client) {
+	evalCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	updated, err := refreshCostRows(evalCtx, conn, cacheClient)
+	if err != nil {
+		logger.Printf("[operation] 成本计量刷新失败: %v", err)
+	} else {
+		logger.Printf("[operation] 成本计量刷新完成，更新 %d 条记录", updated)
 	}
 }
 

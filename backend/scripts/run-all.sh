@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键编译并启动全部后端模块（11 个业务服务 + 1 个网关），Ctrl+C 全部停止。
+# 一键编译并启动全部后端模块（12 个业务服务 + 1 个网关），Ctrl+C 全部停止。
 # 用法：在 backend 目录执行 bash scripts/run-all.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,6 +17,7 @@ echo "[1/3] 编译所有模块..."
 (cd ../kcloude-delivery && go build -o ../backend/bin/delivery ./cmd/server)
 (cd ../kcloude-operation && go build -o ../backend/bin/operation ./cmd/server)
 (cd ../kcloude-system && go build -o ../backend/bin/system ./cmd/server)
+(cd ../kcloude-fleet && go build -o ../backend/bin/fleet ./cmd/server)
 (cd ../kcloude-gateway && go build -o ../backend/bin/gateway ./cmd/server)
 
 PIDS=()
@@ -66,6 +67,11 @@ sleep 1
 
 echo "[2.28/3] 启动交付服务..."
 "./bin/delivery" > "logs/delivery.log" 2>&1 &
+PIDS+=($!)
+sleep 1
+
+echo "[2.275/3] 启动 Fleet 服务..."
+"./bin/fleet" > "logs/fleet.log" 2>&1 &
 PIDS+=($!)
 sleep 1
 

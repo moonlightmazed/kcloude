@@ -1,0 +1,9 @@
+FROM golang:1.26-alpine AS build
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/server ./kcloude-fleet/cmd/server
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates git
+COPY --from=build /out/server /usr/local/bin/server
+ENTRYPOINT ["/usr/local/bin/server"]

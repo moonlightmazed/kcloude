@@ -1,0 +1,26 @@
+# Docker 构建上下文为仓库根目录（见各模块 Dockerfile 与 deploy/Dockerfile.template 中的 COPY . .）。
+# 下列内容不参与镜像构建：既避免把本地密钥带进构建层，也避免上百 MB 的依赖与产物拖慢每次 docker build。
+
+# 版本库与本地工具
+.git
+.openidea
+.cloud-attachments
+**/.DS_Store
+
+# 本地环境变量（含密钥）；只保留示例文件
+**/.env
+**/.env.*
+!**/.env.example
+
+# 前端依赖与产物（后端镜像用不到）
+kcloude-web/node_modules
+kcloude-web/dist
+
+# 本地构建产物与日志（go build ./... 会把可执行文件写到模块目录下）
+backend/bin
+backend/logs
+kcloude-*/server
+server
+
+# 文档
+docs

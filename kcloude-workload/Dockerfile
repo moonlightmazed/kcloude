@@ -5,6 +5,6 @@ COPY . .
 RUN CGO_ENABLED=0 go build -o /out/server ./kcloude-workload/cmd/server
 
 FROM alpine:3.20
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates git openssh-client
 COPY --from=build /out/server /usr/local/bin/server
 ENTRYPOINT ["/usr/local/bin/server"]
