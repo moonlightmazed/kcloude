@@ -19,7 +19,7 @@ gateway（Hertz，8080） ── Kitex RPC ──▶ security（Kitex，8881）
   ├─▶ storage        9004   volumes, classes, snapshots
   ├─▶ config         9005   configmaps, secrets, hpas
   ├─▶ security       9006   users, roles, tenants, audit-logs, checks（同时提供 Kitex RPC）
-  ├─▶ observability  9007   alert-rules, alert-events, logs
+  ├─▶ observability  9007   monitoring stacks（Monitoring / Logging / Alerting Drivers）、监控资源、alert-events、logs、事件中心
   ├─▶ ops            9008   backups, inspections
   ├─▶ delivery       9009   gitops-apps, releases
   ├─▶ operation      9010   cost-rows, invoices, tickets
@@ -63,8 +63,8 @@ docker build -f kcloude-agent/Dockerfile -t kcloude-agent:dev .
 | --- | --- | --- | --- |
 | MySQL | 是 | 所有模块的数据存储 | 服务启动失败 |
 | Redis | 否 | 通用列表查询缓存（15 秒 TTL + 版本号失效），写操作自增版本号 | 自动降级为直连 MySQL |
-| Kafka | 否 | 安全服务发布 `kcloudde.audit` 审计事件；可观测性服务消费 `kcloudde.alerts` 告警事件落库 | 跳过发送 / 消费，核心流程仍可用 |
-| Elasticsearch | 否 | 日志检索 `kcloudde-logs` 与审计日志检索 `kcloudde-audit`（`ES_URL` 配置后优先走 ES） | 回退 MySQL 查询 |
+| Kafka | 否 | 安全服务发布 `kcloudde.audit` 审计事件；可观测性服务消费 `kcloudde.logs` 日志事件落库（Logging 组件 → Kafka → 日志中心） | 跳过发送 / 消费，核心流程仍可用 |
+| Elasticsearch | 否 | 日志检索 `kcloudde-logs` 与审计日志检索 `kcloudde-audit`（`ES_URL` 配置后优先走 ES） | 回退 MySQL 查询。`kubernetes` / `kubernetes_namespace` 字段按 `flattened` 映射，启动时会向已有索引追加该映射，追加失败会在启动日志中报 `es update mapping` 错误；老索引需要删除后重建 |
 | 登录限流 | 否 | 网关按 IP + 用户名统计失败次数（默认 1 分钟 10 次，拒绝返回 429） | 仅内存计数，多实例部署需改共享存储 |
 
 ## 目录结构
@@ -176,11 +176,14 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 - 容器 / systemd / 启动脚本已注入的环境变量**优先**，`.env` 只补缺，不会覆盖。
 - 启动日志会输出从哪个文件加载了哪些变量（只打印变量名，不打印取值）；无法解析的行会连同行号一起提示并忽略。
 - `go test` 的测试进程不加载 `.env`，避免本地配置影响测试结果。
-| `KAFKA_BROKERS` | 空 | 逗号分隔，设置后发布审计事件并消费告警事件 |
-| `KCLOUDE_ALERT_TOPIC` | `kcloudde.alerts` | 告警事件 Kafka topic（JSON：rule/target/cluster/severity/value/status/time） |
+| `KAFKA_BROKERS` | 空 | 逗号分隔，设置后发布审计事件并消费日志事件 |
 | `KCLOUDE_LOG_TOPIC` | `kcloudde.logs` | 日志 Kafka topic（JSON：pod/level/msg/time/cluster/id），消费者写入 MySQL + ES |
-| `PROMETHEUS_URL` | 空 | 配置后启用告警规则自动评估与表达式测试（Prometheus `/api/v1/query`） |
-| `ALERT_EVAL_INTERVAL` | `30s` | 告警规则评估周期 |
+| `LOGGING_KAFKA_BROKERS` | 空 | 安装 Logging 时自动创建到 Kafka 的 ClusterFlow / ClusterOutput；为空只安装组件、不创建流水线。必须是集群内 Pod 可达的地址 |
+| `OBSERVABILITY_CHART_BASE_URL` | `https://charts.rancher.io/assets` | Monitoring / Logging / Alerting Drivers chart 下载根地址，离线环境指向镜像 |
+| `OBSERVABILITY_KUBECTL_REPOSITORY` / `OBSERVABILITY_KUBECTL_TAG` | 空 | 覆盖 chart 内 kubectl hook 镜像；默认 kuberlr 在 Kubernetes 1.37 等新版本上找不到匹配 kubectl，安装会卡在 `patch-sa` hook |
+| `ALERTMANAGER_POLL_INTERVAL` | `30s` | 从集群 Alertmanager 同步告警事件的轮询间隔，`0` 关闭后台轮询（仍可手动 `POST /api/observability/alertmanager/sync`） |
+| `PROMETHEUS_URL` | 空 | 未安装 Monitoring 组件的集群查询指标时回退使用的外部 Prometheus 地址 |
+| `SMS_WEBHOOK_URL` / `SMS_WEBHOOK_TOKEN` | 空 | 短信渠道依赖的 Webhook；未配置时短信测试返回 501「依赖未配置」 |
 | `PRICE_CPU_CORE_HOUR` / `PRICE_MEM_GIB_HOUR` / `PRICE_STORAGE_GIB_MONTH` | `0.50` / `0.05` / `0.20` | 成本计量单价（元），按租户命名空间资源 request 估算 |
 | `METERING_INTERVAL` | `5m` | 成本计量定时刷新周期 |
 | `GITOPS_ALLOW_LOCAL` | 空 | 仅本地联调设为 `1`，允许 GitOps 使用本地路径/`file://` 仓库 |
@@ -192,6 +195,18 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 | `ES_AUDIT_INDEX` | `kcloudde-audit` | 审计日志 ES 索引（写入幂等，启动时自动回填历史数据） |
 | `LOGIN_MAX_FAILURES` / `LOGIN_RATE_WINDOW` | `10` / `1m` | 网关登录失败限流阈值与时间窗口 |
 | `<MODULE>_LISTEN` | 见上表 | 覆盖单个模块监听地址，如 `CLUSTER_LISTEN` |
+
+## 可观测性组件（Monitoring / Logging / Alerting Drivers）
+
+三个组件都通过 `POST /api/observability/stacks/{install|configure|uninstall|remove-crds}` 管理，`GET /api/observability/stacks?cluster=<cluster>` 查看状态。版本固定为 Rancher v2.11 对齐版本（rancher-monitoring `106.0.0+up66.7.1-rancher.2`、rancher-logging `106.0.0+up4.10.0-rancher.1`、rancher-alerting-drivers `106.0.0`），只接受集群所有者及以上身份操作。
+
+- **System 项目标签**：安装或升级时，`cattle-monitoring-system`、`cattle-logging-system` 会被打上 `field.cattle.io/projectId=system`。项目命名空间默认带 `np-default` NetworkPolicy，只放行同项目与 System 项目的流量；不归入 System 项目时 Prometheus 抓不到项目内的 Pod、Alertmanager 投不到项目内的接收器。已归属其他项目的命名空间不会被改动。
+- **告警路由与 `namespace` 标签**：与 Rancher 一致，operator 给每条 AlertmanagerConfig 路由追加 `namespace="<配置所在命名空间>"` 匹配，而 PrometheusRule 产生的告警默认不带 `namespace` 标签（Rancher 默认 `enforcedNamespaceLabel` 为空，见 rancher/rancher#41585）。要让告警命中同命名空间的接收器，规则里需要显式写 `namespace: <命名空间>` 标签，或通过 `configure` 的 Helm 值覆盖 `prometheus.prometheusSpec.enforcedNamespaceLabel` / `alertmanager.alertmanagerSpec.alertmanagerConfigMatcherStrategy`（后者会让空匹配路由变成全集群兜底，需自行评估）。
+- **集群级规则的归属**：与 Rancher 一致，集群所有者可以在 `cattle-monitoring-system` 创建集群级 PrometheusRule / AlertmanagerConfig，在 `cattle-logging-system` 创建 ClusterFlow / ClusterOutput（operator 要求它们必须位于控制命名空间）；其他系统命名空间仍只允许管理员修改，网关 RBAC 与下游 Kubernetes RBAC 仍是最终边界。
+- **静默**：`POST /api/observability/alertmanager/silences` 与告警事件的 `silence` 动作都创建真实的 Alertmanager Silence；请求里的 `cluster` 只用于定位目标集群，不参与标签匹配。
+- **卸载语义**：`uninstall` 只卸载主 chart 的 release，保留系统命名空间、CRD chart、用户创建的规则 / 流水线等自定义资源，并清理 Kcloude 随组件创建的辅助对象；`remove-crds` 是显式的破坏性操作，只删除该组件 chart 自带的 CRD（以及其下的自定义资源）。
+- **Grafana**：通过 `POST /api/observability/grafana/ticket` 获取票据后经网关 `/v1/grafana/<cluster>/` 访问；项目成员（仅 Project 范围）没有 `services/proxy` 权限，会得到 403，与 Rancher 一致。
+- **metrics.k8s.io**：Rancher Monitoring 的 prometheus-adapter 只提供 `custom.metrics.k8s.io`；`kubectl top` / 原生 HPA 依赖的 `metrics.k8s.io` 来自集群自身的 metrics-server。
 
 ## 接口约定
 
@@ -252,7 +267,8 @@ docker compose -f deploy/docker-compose.yml up -d mysql redis
 
 已实现：
 - 审计日志支持 ES 检索与异步双写，启动时自动回填历史数据，ES 异常自动回退 MySQL。
-- 可观测性服务消费 Kafka 告警事件（`KCLOUDE_ALERT_TOPIC`）并幂等写入告警事件表。
+- 可观测性组件：按 Rancher v2.11 对齐版本安装 / 升级 / 配置 / 卸载 Monitoring、Logging、Alerting Drivers（Helm）；PrometheusRule、ServiceMonitor、PodMonitor、AlertmanagerConfig 与 Flow / Output / ClusterFlow / ClusterOutput 为真实集群资源；告警事件从集群 Alertmanager 同步，支持确认与 Alertmanager 静默；日志经 Logging 组件 → Kafka → ES / MySQL 进入日志中心。
+- 通知渠道：Webhook、短信、邮件在依赖配置后真实发送，未配置的渠道返回明确的「依赖未配置」；审计记录中的目标地址脱敏保存。
 - 网关登录失败限流（`LOGIN_MAX_FAILURES` / `LOGIN_RATE_WINDOW` 可配置，成功登录自动清零）。
 - 集群支持真实 kubeconfig 导入并通过 kubectl 同步节点、工作负载、网络、配置、存储等资源。
 - Rancher 风格 RBAC：RoleTemplate、GlobalRole、CRTB、PRTB 与内置角色；用户/组绑定会同步为下游 Kubernetes RoleBinding/ClusterRoleBinding。
@@ -262,5 +278,5 @@ docker compose -f deploy/docker-compose.yml up -d mysql redis
 
 后续演进（需要外部基础设施）：
 - 各业务模块逐步接入 Kubernetes informer / watch 实时同步，替代手动导入触发同步；当前已接入的资源动作会通过 client-go 写回真实 K8s 集群。
-- Helm 安装/升级/回滚、短信、漏洞扫描、OPA/Kyverno 准入、交互式 Pod 终端、Argo Rollouts/蓝绿金丝雀等能力需要对应外部组件或产品契约，当前页面与接口会明确拒绝而不伪造成功。
+- 漏洞扫描、OPA/Kyverno 准入、交互式 Pod 终端、Argo Rollouts/蓝绿金丝雀等能力需要对应外部组件或产品契约，当前页面与接口会明确拒绝而不伪造成功。
 - 生产部署需替换 JWT 密钥、启用 HTTPS、给每个服务配置独立数据库账号并限制网络访问；多实例网关的登录限流建议切换为 Redis 共享计数。

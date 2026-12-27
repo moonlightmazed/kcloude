@@ -197,13 +197,26 @@ func TestGrafanaEntranceAndPathSegment(t *testing.T) {
 		t.Fatalf("stackValuesFor: %v", err)
 	}
 	grafana, _ := values["grafana"].(map[string]any)
-	ini, _ := grafana["ini"].(map[string]any)
+	// 子 chart 模板读取的是名为 "grafana.ini" 的顶层键；写到 "ini" 下会被 chart 静默忽略。
+	if _, wrongKey := grafana["ini"]; wrongKey {
+		t.Fatalf("grafana.ini must be set under the %q key the bundled chart reads, got an %q key", grafanaINIKey, "ini")
+	}
+	ini, _ := grafana[grafanaINIKey].(map[string]any)
 	server, _ := ini["server"].(map[string]any)
 	if server["root_url"] != "%(protocol)s://%(domain)s:/v1/grafana/prod-1/" || server["serve_from_sub_url"] != true {
 		t.Fatalf("grafana.ini.server = %#v", server)
 	}
 	if _, unsafe := stackValuesFor("rancher-monitoring", "a/b", nil); unsafe != nil {
-		t.Fatal("unsafe cluster name must not fail the install")
+		t.Fatalf("unsafe cluster name must not fail the install: %v", unsafe)
+	}
+	// 集群名无法用于入口路径时不下发 root_url，Grafana 保持 chart 默认配置。
+	unsafeValues, err := stackValuesFor("rancher-monitoring", "a/b", nil)
+	if err != nil {
+		t.Fatalf("stackValuesFor unsafe cluster: %v", err)
+	}
+	unsafeGrafana, _ := unsafeValues["grafana"].(map[string]any)
+	if _, set := unsafeGrafana[grafanaINIKey]; set {
+		t.Fatalf("grafana.ini must not be set for a cluster name that cannot be used in a path: %#v", unsafeGrafana[grafanaINIKey])
 	}
 }
 

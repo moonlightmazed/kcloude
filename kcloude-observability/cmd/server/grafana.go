@@ -21,6 +21,9 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/adaptor"
 	"github.com/cloudwego/hertz/pkg/protocol"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"kcloude/kcloude-common/config"
 	kubeclient "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
@@ -109,6 +112,12 @@ func grafanaTicketHandler(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusUnauthorized, "无法识别当前用户")
 		return
 	}
+	if !middleware.HasAdminRole(identity.Roles) && !canProxyGrafana(requestCtx, clients) {
+		// 与 Rancher 一致：Grafana 入口是集群级服务的代理，集群成员及以上权限才可访问，
+		// Project 角色没有该权限；在签发票据前就给出明确原因，而不是打开后再被拒绝。
+		response.Fail(c, http.StatusForbidden, "当前账号无权访问 Grafana（需要集群成员或更高权限）")
+		return
+	}
 	ticket, err := newGrafanaTicket()
 	if err != nil {
 		failObservabilityRequest(c, err)
@@ -130,6 +139,30 @@ func grafanaTicketHandler(ctx context.Context, c *app.RequestContext) {
 		"ticket":    ticket,
 		"expiresIn": int(grafanaTicketTTL.Seconds()),
 	})
+}
+
+// canProxyGrafana 以调用者身份询问集群：是否有权代理 Grafana 服务。
+// 自查失败时按放行处理，后续代理请求仍会被 Kubernetes RBAC 拒绝。
+func canProxyGrafana(ctx context.Context, clients *kubeclient.Clients) bool {
+	if clients == nil || clients.Kube == nil {
+		return true
+	}
+	review, err := clients.Kube.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authorizationv1.SelfSubjectAccessReview{
+		Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: &authorizationv1.ResourceAttributes{
+				Namespace:   monitoringNamespace,
+				Verb:        "get",
+				Resource:    "services",
+				Subresource: "proxy",
+				Name:        "http:" + monitoringGrafanaService + ":80",
+			},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		logger.Printf("[observability] 检查 Grafana 访问权限失败，交由代理阶段判定: %v", err)
+		return true
+	}
+	return review.Status.Allowed
 }
 
 func newGrafanaTicket() (string, error) {

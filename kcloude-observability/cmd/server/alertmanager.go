@@ -100,7 +100,10 @@ func alertmanagerRequest(ctx context.Context, clients *kubeclient.Clients, metho
 	}
 	raw, err := request.DoRaw(ctx)
 	if err != nil {
-		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsUnauthorized(err) {
+		if apierrors.IsForbidden(err) {
+			return nil, fmt.Errorf("当前账号无权访问集群内 Alertmanager（需要集群成员或更高权限）: %w", err)
+		}
+		if apierrors.IsNotFound(err) || apierrors.IsUnauthorized(err) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("调用 Alertmanager 失败: %w", err)
@@ -485,15 +488,18 @@ func buildAlertmanagerSilenceRequest(body map[string]any, actor string, now time
 		return nil, fmt.Errorf("静默 duration 必须在 1 分钟到 7 天之间")
 	}
 	now = now.UTC()
+	// cluster 只用来定位目标集群的 Alertmanager，不是标签匹配条件：
+	// 告警默认不带 cluster 标签（Rancher Monitoring 的 externalLabels 为空），
+	// 把它当匹配条件会让静默在 Alertmanager 里永远命中不了。
 	matchers := []map[string]any{{
 		"name": "alertname", "value": alertname, "isRegex": false, "isEqual": true,
 	}}
-	for _, field := range []string{"cluster", "namespace", "pod", "instance"} {
+	for _, field := range []string{"namespace", "pod", "instance"} {
 		value := strings.TrimSpace(textOr(body[field], ""))
 		if value == "" {
 			continue
 		}
-		if field != "cluster" && strings.ContainsAny(value, "\r\n") {
+		if strings.ContainsAny(value, "\r\n") {
 			return nil, fmt.Errorf("%s 格式无效", field)
 		}
 		matchers = append(matchers, map[string]any{
@@ -586,11 +592,18 @@ func alertEventSilenceAction(ctx context.Context, a *crud.ActionContext) (map[st
 	if err != nil {
 		return nil, err
 	}
+	// crud 已按命名空间范围校验过该事件的可见性；Alertmanager 是集群级服务，
+	// Project 受限用户由平台身份代为创建静默（匹配器只含该事件自身的标签）。
+	allowed, restricted := middleware.NamespaceScopeFromRequest(a.Request)
+	queryClients, err := clusterServiceQueryClients(ctx, cluster, clients, allowed, restricted)
+	if err != nil {
+		return nil, err
+	}
 	actor := middleware.ActorFromContext(ctx)
 	if actor == "" {
 		actor = "system"
 	}
-	updated, err := silenceEventWithCreator(ctx, clients, a.Current, duration, actor, time.Now(), createAlertmanagerSilence)
+	updated, err := silenceEventWithCreator(ctx, queryClients, a.Current, duration, actor, time.Now(), createAlertmanagerSilence)
 	if err != nil {
 		return nil, err
 	}
@@ -715,7 +728,12 @@ func alertmanagerAlertsHandler(ctx context.Context, c *app.RequestContext) {
 		failObservabilityRequest(c, err)
 		return
 	}
-	body, err := alertmanagerRequest(requestCtx, clients, http.MethodGet, "/api/v2/alerts", nil)
+	queryClients, err := clusterServiceQueryClients(requestCtx, cluster, clients, allowed, restricted)
+	if err != nil {
+		failObservabilityRequest(c, err)
+		return
+	}
+	body, err := alertmanagerRequest(requestCtx, queryClients, http.MethodGet, "/api/v2/alerts", nil)
 	if err != nil {
 		failObservabilityRequest(c, err)
 		return
@@ -752,7 +770,13 @@ func alertmanagerListSilencesHandler(ctx context.Context, c *app.RequestContext)
 		failObservabilityRequest(c, err)
 		return
 	}
-	body, err := alertmanagerRequest(requestCtx, clients, http.MethodGet, "/api/v2/silences", nil)
+	allowed, restricted := middleware.NamespaceScopeFromRequest(c)
+	queryClients, err := clusterServiceQueryClients(requestCtx, cluster, clients, allowed, restricted)
+	if err != nil {
+		failObservabilityRequest(c, err)
+		return
+	}
+	body, err := alertmanagerRequest(requestCtx, queryClients, http.MethodGet, "/api/v2/silences", nil)
 	if err != nil {
 		failObservabilityRequest(c, err)
 		return
@@ -764,7 +788,6 @@ func alertmanagerListSilencesHandler(ctx context.Context, c *app.RequestContext)
 			return
 		}
 	}
-	allowed, restricted := middleware.NamespaceScopeFromRequest(c)
 	rows := make([]map[string]any, 0, len(silences))
 	for _, silence := range silences {
 		if restricted && !silenceWithinNamespaces(silence, allowed) {
@@ -773,6 +796,24 @@ func alertmanagerListSilencesHandler(ctx context.Context, c *app.RequestContext)
 		rows = append(rows, silence)
 	}
 	response.List(c, rows, int64(len(rows)), 1, len(rows))
+}
+
+// getAlertmanagerSilence 读取单个静默；不存在时返回 nil。
+func getAlertmanagerSilence(ctx context.Context, clients *kubeclient.Clients, id string) (map[string]any, error) {
+	body, err := alertmanagerRequest(ctx, clients, http.MethodGet, "/api/v2/silence/"+id, nil)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	silence := map[string]any{}
+	if len(strings.TrimSpace(string(body))) > 0 {
+		if err := json.Unmarshal(body, &silence); err != nil {
+			return nil, fmt.Errorf("解析 Alertmanager silence 失败: %w", err)
+		}
+	}
+	return silence, nil
 }
 
 func silenceWithinNamespaces(silence map[string]any, allowed map[string]bool) bool {
@@ -824,7 +865,13 @@ func alertmanagerCreateSilenceHandler(ctx context.Context, c *app.RequestContext
 		failObservabilityRequest(c, err)
 		return
 	}
-	silenceID, err := createAlertmanagerSilence(requestCtx, clients, payload)
+	// 命名空间范围已在上面校验；集群级服务对 Project 受限用户由平台身份代为创建。
+	queryClients, err := clusterServiceQueryClients(requestCtx, cluster, clients, allowed, restricted)
+	if err != nil {
+		failObservabilityRequest(c, err)
+		return
+	}
+	silenceID, err := createAlertmanagerSilence(requestCtx, queryClients, payload)
 	if err != nil {
 		failObservabilityRequest(c, err)
 		return
@@ -849,7 +896,30 @@ func alertmanagerDeleteSilenceHandler(ctx context.Context, c *app.RequestContext
 		failObservabilityRequest(c, err)
 		return
 	}
-	if _, err := alertmanagerRequest(requestCtx, clients, http.MethodDelete, "/api/v2/silences/"+id, nil); err != nil {
+	allowed, restricted := middleware.NamespaceScopeFromRequest(c)
+	queryClients, err := clusterServiceQueryClients(requestCtx, cluster, clients, allowed, restricted)
+	if err != nil {
+		failObservabilityRequest(c, err)
+		return
+	}
+	if restricted {
+		// Project 受限用户只能删除匹配范围落在自己可访问命名空间内的静默。
+		silence, err := getAlertmanagerSilence(requestCtx, queryClients, id)
+		if err != nil {
+			failObservabilityRequest(c, err)
+			return
+		}
+		if silence == nil {
+			response.Fail(c, http.StatusNotFound, "静默不存在或已过期")
+			return
+		}
+		if !silenceWithinNamespaces(silence, allowed) {
+			response.Fail(c, http.StatusForbidden, "当前账号无权删除该静默")
+			return
+		}
+	}
+	// Alertmanager 删除单个静默的接口是 /api/v2/silence/{id}（单数）。
+	if _, err := alertmanagerRequest(requestCtx, queryClients, http.MethodDelete, "/api/v2/silence/"+id, nil); err != nil {
 		failObservabilityRequest(c, err)
 		return
 	}

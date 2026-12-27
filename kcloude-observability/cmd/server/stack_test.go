@@ -74,7 +74,7 @@ func TestObservabilityChartSpecsPinRancherV211Versions(t *testing.T) {
 func TestObservabilityChartValuesUseKcloudeMinimalHAProfile(t *testing.T) {
 	monitoring := monitoringChartValues()
 	for key, want := range map[string]bool{
-		// 与 Rancher 默认一致：启用 prometheus-adapter 提供 metrics.k8s.io。
+		// 与 Rancher 默认一致：启用 prometheus-adapter 提供自定义指标 API（HPA 用）。
 		"prometheus-adapter": true,
 		"thanosRuler":        false,
 		"windowsMonitoring":  false,
@@ -86,6 +86,14 @@ func TestObservabilityChartValuesUseKcloudeMinimalHAProfile(t *testing.T) {
 		}
 		if enabled, _ := entry["enabled"].(bool); enabled != want {
 			t.Fatalf("monitoring %s.enabled = %v, want %v", key, enabled, want)
+		}
+	}
+	// Rancher 的 Monitoring 不提供资源指标：metrics.k8s.io 来自集群自身的 metrics-server。
+	// adapter 只有显式配置 rules.resource 才会注册 v1beta1.metrics.k8s.io，这里必须保持 chart 默认。
+	adapter, _ := monitoring["prometheus-adapter"].(map[string]any)
+	if rules, _ := adapter["rules"].(map[string]any); rules != nil {
+		if _, set := rules["resource"]; set {
+			t.Fatalf("prometheus-adapter.rules.resource must stay unset to match Rancher, got %#v", rules["resource"])
 		}
 	}
 	prometheus, _ := monitoring["prometheus"].(map[string]any)
@@ -121,6 +129,22 @@ func TestMonitoringChartValuesAllowKubectlHookImageOverride(t *testing.T) {
 	kubectl, _ := global["kubectl"].(map[string]any)
 	if kubectl["repository"] != "rancher/shell" || kubectl["tag"] != "v0.2.1" {
 		t.Fatalf("global.kubectl override = %#v", kubectl)
+	}
+	// 告警驱动 chart 带有同一个 patch-sa hook，必须拿到相同的覆盖，否则它的升级会卡在 hook 上。
+	drivers, err := stackValuesFor("rancher-alerting-drivers", "orbstack", nil)
+	if err != nil {
+		t.Fatalf("alerting-drivers values: %v", err)
+	}
+	driversGlobal, _ := drivers["global"].(map[string]any)
+	if driversKubectl, _ := driversGlobal["kubectl"].(map[string]any); driversKubectl["repository"] != "rancher/shell" || driversKubectl["tag"] != "v0.2.1" {
+		t.Fatalf("alerting-drivers global.kubectl override = %#v", driversKubectl)
+	}
+	if enabled, _ := drivers["prom2teams"].(map[string]any)["enabled"].(bool); !enabled {
+		t.Fatalf("alerting-drivers must keep both drivers enabled: %#v", drivers)
+	}
+	// Logging chart 没有该 hook，不写入无关的 global 值。
+	if logging := loggingChartValues(); logging["global"] != nil {
+		t.Fatalf("logging values must not carry the kubectl override: %#v", logging["global"])
 	}
 }
 
@@ -248,6 +272,42 @@ func TestQueryObservabilityStacksUsesRealCRDsAndWorkloads(t *testing.T) {
 	}
 }
 
+func TestComponentStatusReadsReleaseWithPlatformIdentity(t *testing.T) {
+	ctx := context.Background()
+	// 调用者身份（例如集群成员）读不到组件命名空间里的 Helm release Secret；
+	// 平台身份读得到 release 与工作负载。
+	caller := &kubeclient.Clients{
+		Kube:    k8sfake.NewSimpleClientset(),
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	platform := &kubeclient.Clients{
+		Kube: k8sfake.NewSimpleClientset(append([]runtime.Object{
+			helmReleaseSecret("rancher-monitoring", monitoringNamespace, "rancher-monitoring", monitoringChartVersion),
+		}, unreadyObjects()...)...),
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	original := platformStatusClients
+	platformStatusClients = func(*kubeclient.Clients) *kubeclient.Clients { return platform }
+	t.Cleanup(func() { platformStatusClients = original })
+
+	status, err := queryComponentStatus(ctx, caller, "monitoring")
+	if err != nil {
+		t.Fatalf("queryComponentStatus: %v", err)
+	}
+	if !status["installed"].(bool) || status["version"] != monitoringChartVersion {
+		t.Fatalf("member must see monitoring as installed via the platform identity: installed=%v version=%v",
+			status["installed"], status["version"])
+	}
+	if status["releaseStatus"] != "deployed" {
+		t.Fatalf("releaseStatus = %v", status["releaseStatus"])
+	}
+
+	// 构造不出平台身份时退回调用者身份，不得 panic。
+	if got := defaultPlatformStatusClients(caller); got != caller {
+		t.Fatal("falling back must return the caller clients unchanged")
+	}
+}
+
 func TestMonitoringUIAccessClusterRoleIsAggregatedAndResourceNameScoped(t *testing.T) {
 	role := monitoringUIAccessClusterRole()
 	if role.Name != monitoringUIAccessRoleName {
@@ -305,6 +365,14 @@ func TestConfigureLoggingPipelineCreatesRealKafkaFlowAndOutput(t *testing.T) {
 	formatType, _, _ := unstructured.NestedString(output.Object, "spec", "kafka", "format", "type")
 	if brokers != "p5-kafka:9092" || topic != "kcloudde.logs" || formatType != "json" {
 		t.Fatalf("output spec = %#v", output.Object["spec"])
+	}
+	// 日志中心要能近实时检索：默认输出不能沿用 operator 的 10 分钟一批。
+	timekey, _, _ := unstructured.NestedString(output.Object, "spec", "kafka", "buffer", "timekey")
+	timekeyWait, _, _ := unstructured.NestedString(output.Object, "spec", "kafka", "buffer", "timekey_wait")
+	flushAtShutdown, _, _ := unstructured.NestedBool(output.Object, "spec", "kafka", "buffer", "flush_at_shutdown")
+	chunkLimit, _, _ := unstructured.NestedString(output.Object, "spec", "kafka", "buffer", "chunk_limit_size")
+	if timekey != "1m" || timekeyWait != "5s" || !flushAtShutdown || chunkLimit != "512k" {
+		t.Fatalf("output buffer = %#v", output.Object["spec"].(map[string]any)["kafka"].(map[string]any)["buffer"])
 	}
 	flow, err := dyn.Resource(gvrLoggingClusterFlows).Namespace(loggingNamespace).Get(context.Background(), loggingDefaultFlowName, metav1.GetOptions{})
 	if err != nil {
@@ -448,5 +516,54 @@ func TestAlertingDriversComponentIsOptionalAndScopedToItsWorkloads(t *testing.T)
 	presets, _ := status["webhookPresets"].(map[string]any)
 	if presets["msTeams"] != alertingDriversMSTeamsURL || presets["alibabaSMS"] != alertingDriversAlibabaSMSURL {
 		t.Fatalf("webhook presets = %#v", presets)
+	}
+}
+
+func TestEnsureSystemProjectNamespaceCreatesAndLabelsMissingNamespace(t *testing.T) {
+	client := k8sfake.NewSimpleClientset()
+	if err := ensureSystemProjectNamespace(context.Background(), client.CoreV1().Namespaces(), "cattle-monitoring-system"); err != nil {
+		t.Fatalf("ensureSystemProjectNamespace: %v", err)
+	}
+	created, err := client.CoreV1().Namespaces().Get(context.Background(), "cattle-monitoring-system", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get namespace: %v", err)
+	}
+	// Prometheus 抓取与 Alertmanager 通知要从组件命名空间进入项目命名空间，
+	// 命名空间必须落在项目默认 NetworkPolicy 放行的 System 项目里。
+	if created.Labels[systemProjectIDLabel] != "system" {
+		t.Fatalf("namespace labels = %#v, want %s=system", created.Labels, systemProjectIDLabel)
+	}
+}
+
+func TestEnsureSystemProjectNamespaceLabelsExistingButKeepsOtherProject(t *testing.T) {
+	existing := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "cattle-logging-system", Labels: map[string]string{"name": "cattle-logging-system"},
+	}}
+	assigned := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "custom-monitoring", Labels: map[string]string{systemProjectIDLabel: "p-ops"},
+	}}
+	client := k8sfake.NewSimpleClientset(existing, assigned)
+	namespaces := client.CoreV1().Namespaces()
+	ctx := context.Background()
+	if err := ensureSystemProjectNamespace(ctx, namespaces, "cattle-logging-system"); err != nil {
+		t.Fatalf("ensureSystemProjectNamespace: %v", err)
+	}
+	patched, err := namespaces.Get(ctx, "cattle-logging-system", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get namespace: %v", err)
+	}
+	if patched.Labels[systemProjectIDLabel] != "system" || patched.Labels["name"] != "cattle-logging-system" {
+		t.Fatalf("patched labels = %#v, want system project label added and existing labels kept", patched.Labels)
+	}
+	// 用户已把命名空间归到别的项目时不改归属。
+	if err := ensureSystemProjectNamespace(ctx, namespaces, "custom-monitoring"); err != nil {
+		t.Fatalf("ensureSystemProjectNamespace: %v", err)
+	}
+	kept, err := namespaces.Get(ctx, "custom-monitoring", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get namespace: %v", err)
+	}
+	if kept.Labels[systemProjectIDLabel] != "p-ops" {
+		t.Fatalf("assigned namespace labels = %#v, want project unchanged", kept.Labels)
 	}
 }

@@ -46,42 +46,46 @@ var (
 
 func registerLoggingResourceRoutes(h *server.Hertz) {
 	flowConfig := kubeclient.LiveResourceConfig{
-		Module:              "observability",
-		Resource:            "log-flows",
-		NotInstalledMessage: "Logging 组件未安装，无法管理日志采集与输出资源",
-		GVR:                 gvrLoggingFlows,
-		Kind:                "Flow",
-		Namespaced:          true,
-		WriteGuard:          loggingResourceWriteGuard,
+		Module:                     "observability",
+		Resource:                   "log-flows",
+		NotInstalledMessage:        "Logging 组件未安装，无法管理日志采集与输出资源",
+		GVR:                        gvrLoggingFlows,
+		Kind:                       "Flow",
+		Namespaced:                 true,
+		ProtectedNamespaceWritable: true,
+		WriteGuard:                 loggingResourceWriteGuard,
 	}
 	outputConfig := kubeclient.LiveResourceConfig{
-		Module:              "observability",
-		Resource:            "log-outputs",
-		NotInstalledMessage: "Logging 组件未安装，无法管理日志采集与输出资源",
-		GVR:                 gvrLoggingOutputs,
-		Kind:                "Output",
-		Namespaced:          true,
-		WriteGuard:          loggingResourceWriteGuard,
-		Redact:              redactLoggingObject,
+		Module:                     "observability",
+		Resource:                   "log-outputs",
+		NotInstalledMessage:        "Logging 组件未安装，无法管理日志采集与输出资源",
+		GVR:                        gvrLoggingOutputs,
+		Kind:                       "Output",
+		Namespaced:                 true,
+		ProtectedNamespaceWritable: true,
+		WriteGuard:                 loggingResourceWriteGuard,
+		Redact:                     redactLoggingObject,
 	}
 	clusterFlowConfig := kubeclient.LiveResourceConfig{
-		Module:              "observability",
-		Resource:            "cluster-log-flows",
-		NotInstalledMessage: "Logging 组件未安装，无法管理日志采集与输出资源",
-		GVR:                 gvrLoggingClusterFlows,
-		Kind:                "ClusterFlow",
-		Namespaced:          true,
-		WriteGuard:          loggingResourceWriteGuard,
+		Module:                     "observability",
+		Resource:                   "cluster-log-flows",
+		NotInstalledMessage:        "Logging 组件未安装，无法管理日志采集与输出资源",
+		GVR:                        gvrLoggingClusterFlows,
+		Kind:                       "ClusterFlow",
+		Namespaced:                 true,
+		ProtectedNamespaceWritable: true,
+		WriteGuard:                 loggingResourceWriteGuard,
 	}
 	clusterOutputConfig := kubeclient.LiveResourceConfig{
-		Module:              "observability",
-		Resource:            "cluster-log-outputs",
-		NotInstalledMessage: "Logging 组件未安装，无法管理日志采集与输出资源",
-		GVR:                 gvrLoggingClusterOutputs,
-		Kind:                "ClusterOutput",
-		Namespaced:          true,
-		WriteGuard:          loggingResourceWriteGuard,
-		Redact:              redactLoggingObject,
+		Module:                     "observability",
+		Resource:                   "cluster-log-outputs",
+		NotInstalledMessage:        "Logging 组件未安装，无法管理日志采集与输出资源",
+		GVR:                        gvrLoggingClusterOutputs,
+		Kind:                       "ClusterOutput",
+		Namespaced:                 true,
+		ProtectedNamespaceWritable: true,
+		WriteGuard:                 loggingResourceWriteGuard,
+		Redact:                     redactLoggingObject,
 	}
 	for _, cfg := range []kubeclient.LiveResourceConfig{
 		flowConfig, outputConfig, clusterFlowConfig, clusterOutputConfig,
@@ -92,7 +96,11 @@ func registerLoggingResourceRoutes(h *server.Hertz) {
 	h.GET("/api/observability/logging-instances/:name", loggingInstanceGetHandler)
 }
 
-func loggingResourceWriteGuard(desired, existing *unstructured.Unstructured, _ string) error {
+// loggingResourceWriteGuard 只校验写入内容；删除没有期望对象，权限由网关 RBAC 与集群 API Server 判定。
+func loggingResourceWriteGuard(desired, existing *unstructured.Unstructured, verb string) error {
+	if verb == "delete" {
+		return nil
+	}
 	if err := validateLoggingResourceAgainst(desired, existing); err != nil {
 		return err
 	}
@@ -103,6 +111,16 @@ func loggingResourceWriteGuard(desired, existing *unstructured.Unstructured, _ s
 		}
 	}
 	return nil
+}
+
+// loggingOutputRefs 返回 Flow spec 中指定字段里的输出引用总数。
+func loggingOutputRefs(spec map[string]any, fields ...string) []any {
+	refs := make([]any, 0)
+	for _, field := range fields {
+		values, _ := spec[field].([]any)
+		refs = append(refs, values...)
+	}
+	return refs
 }
 
 func validateLoggingResource(object *unstructured.Unstructured) error {
@@ -123,9 +141,9 @@ func validateLoggingResourceAgainst(object, existing *unstructured.Unstructured)
 		if !loggingMatchConfigured(spec["match"]) {
 			return fmt.Errorf("Flow 必须配置非空 match")
 		}
-		refs, _ := spec["outputRefs"].([]any)
-		if len(refs) == 0 {
-			return fmt.Errorf("Flow 至少需要一个 outputRef")
+		// logging-operator 4.x 用 localOutputRefs / globalOutputRefs 引用输出，outputRefs 为兼容保留的废弃字段。
+		if len(loggingOutputRefs(spec, "localOutputRefs", "globalOutputRefs", "outputRefs")) == 0 {
+			return fmt.Errorf("Flow 至少需要一个 localOutputRef、globalOutputRef 或 outputRef")
 		}
 	case "ClusterFlow":
 		if err := validateManagedClusterLoggingName(object, existing, "ClusterFlow"); err != nil {
@@ -137,9 +155,7 @@ func validateLoggingResourceAgainst(object, existing *unstructured.Unstructured)
 		if object.GetNamespace() != loggingNamespace {
 			return fmt.Errorf("ClusterFlow 必须位于 Logging controlNamespace %s", loggingNamespace)
 		}
-		globalRefs, _ := spec["globalOutputRefs"].([]any)
-		refs, _ := spec["outputRefs"].([]any)
-		if len(globalRefs) == 0 && len(refs) == 0 {
+		if len(loggingOutputRefs(spec, "globalOutputRefs", "outputRefs")) == 0 {
 			return fmt.Errorf("ClusterFlow 至少需要一个 globalOutputRef 或 outputRef")
 		}
 	case "Output":

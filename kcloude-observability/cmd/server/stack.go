@@ -134,7 +134,9 @@ func observabilityChartSpecs(component string) ([]chartSpec, error) {
 
 func monitoringChartValues() map[string]any {
 	values := map[string]any{
-		// 与 Rancher 默认一致：通过 prometheus-adapter 提供 metrics.k8s.io（kubectl top 与 Pod 资源指标）。
+		// 与 Rancher 默认一致：prometheus-adapter 提供自定义指标 API（HPA 用）。
+		// 资源指标 metrics.k8s.io（kubectl top、Pod 资源指标）由集群自身的 metrics-server 提供，
+		// Rancher 的 Monitoring 不负责安装，这里同样不装；adapter 的 rules.resource 保持 chart 默认。
 		"prometheus-adapter": map[string]any{
 			"enabled": true,
 			"prometheus": map[string]any{
@@ -199,14 +201,23 @@ func monitoringChartValues() map[string]any {
 			},
 		},
 	}
-	if repository := strings.TrimSpace(config.Get("OBSERVABILITY_KUBECTL_REPOSITORY", "")); repository != "" {
-		kubectl := map[string]any{"repository": repository}
-		if tag := strings.TrimSpace(config.Get("OBSERVABILITY_KUBECTL_TAG", "")); tag != "" {
-			kubectl["tag"] = tag
-		}
-		values["global"] = map[string]any{"kubectl": kubectl}
-	}
+	applyKubectlHookImageOverride(values)
 	return values
+}
+
+// applyKubectlHookImageOverride 按环境变量改写 chart 内 kubectl hook 使用的镜像。
+// 监控与告警驱动 chart 都带有 patch-sa hook，默认镜像（kuberlr）在比它新的 Kubernetes 上
+// 找不到匹配的 kubectl，需要指向可用的 kubectl 镜像。
+func applyKubectlHookImageOverride(values map[string]any) {
+	repository := strings.TrimSpace(config.Get("OBSERVABILITY_KUBECTL_REPOSITORY", ""))
+	if repository == "" {
+		return
+	}
+	kubectl := map[string]any{"repository": repository}
+	if tag := strings.TrimSpace(config.Get("OBSERVABILITY_KUBECTL_TAG", "")); tag != "" {
+		kubectl["tag"] = tag
+	}
+	values["global"] = map[string]any{"kubectl": kubectl}
 }
 
 func loggingChartValues() map[string]any {
@@ -517,6 +528,17 @@ func queryObservabilityStacksWithClients(ctx context.Context, clients *kubeclien
 	return stacks, nil
 }
 
+// platformStatusClients 返回读取组件安装状态（Helm release）所用的平台身份客户端；
+// 构造失败时退回调用者身份，由下游 RBAC 给出拒绝原因。
+var platformStatusClients = defaultPlatformStatusClients
+
+func defaultPlatformStatusClients(clients *kubeclient.Clients) *kubeclient.Clients {
+	if platform, err := clients.AsPlatform(); err == nil && platform != nil {
+		return platform
+	}
+	return clients
+}
+
 func queryComponentStatus(ctx context.Context, clients *kubeclient.Clients, component string) (map[string]any, error) {
 	namespace := monitoringNamespace
 	releaseName := "rancher-monitoring"
@@ -579,7 +601,10 @@ func queryComponentStatus(ctx context.Context, clients *kubeclient.Clients, comp
 	sort.Strings(missing)
 	// 与 Rancher 一致：组件是否已安装以主 chart 的 Helm release 为准。
 	// 卸载组件后 CRD 会保留（crdsInstalled），但不再算作已安装。
-	version, releaseStatus, versionErr := helmReleaseVersion(ctx, clients.Kube, namespace, releaseName)
+	// release 记录保存在组件命名空间的 Secret 里，集群成员没有读取权限；
+	// 「是否已安装」是与用户无关的集群事实，因此用平台身份读取，用户身份只用于其可见的工作负载。
+	platform := platformStatusClients(clients)
+	version, releaseStatus, versionErr := helmReleaseVersion(ctx, platform.Kube, namespace, releaseName)
 	installed := versionErr == nil
 	// 没有 CRD 要求的组件（告警驱动）不适用该项。
 	crdsInstalled := len(requiredCRDs) == 0 || len(missing) == 0 && len(present) > 0
@@ -618,7 +643,7 @@ func queryComponentStatus(ctx context.Context, clients *kubeclient.Clients, comp
 
 	if versionErr == nil {
 		componentStatus["version"] = version
-		componentStatus["userOverrides"] = helmReleaseUserOverrides(ctx, clients.Kube, namespace, releaseName)
+		componentStatus["userOverrides"] = helmReleaseUserOverrides(ctx, platform.Kube, namespace, releaseName)
 	} else if !apierrors.IsNotFound(versionErr) && componentStatus["error"] == "" {
 		componentStatus["error"] = versionErr.Error()
 	}
@@ -883,6 +908,19 @@ func configureLoggingPipeline(ctx context.Context, clients *kubeclient.Clients, 
 				"brokers":       brokers,
 				"default_topic": topic,
 				"format":        map[string]any{"type": "json"},
+				// 日志中心按近实时检索设计：按 1 分钟分块、关块后尽快刷写，
+				// 不沿用 operator 默认的 10 分钟一批；fluentd 重启时把缓冲写盘。
+				"buffer": map[string]any{
+					"timekey":           "1m",
+					"timekey_wait":      "5s",
+					"flush_mode":        "interval",
+					"flush_interval":    "30s",
+					"flush_at_shutdown": true,
+					"retry_forever":     true,
+					// kafka2 输出把整个缓冲块作为一次请求发送，块必须小于 Kafka 单条请求上限
+					// （默认 1MB）。operator 默认的块上限远大于此，超限的块会投递失败并堵住后面的日志。
+					"chunk_limit_size": "512k",
+				},
 			},
 		},
 	}}

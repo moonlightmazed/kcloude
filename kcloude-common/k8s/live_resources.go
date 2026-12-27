@@ -35,6 +35,10 @@ type LiveResourceConfig struct {
 	Summary    func(object map[string]any, cluster string) map[string]any
 	WriteGuard LiveResourceWriteGuard
 	Redact     func(object map[string]any) map[string]any
+	// ProtectedNamespaceWritable 允许集群所有者在系统命名空间内写该资源，用于必须落在组件
+	// 控制命名空间的集群级自定义资源（如 cattle-logging-system 里的 ClusterFlow / ClusterOutput）。
+	// 网关 RBAC 仍要求集群级写权限，下游 Kubernetes RBAC 是最终边界；与 Rancher 一致。
+	ProtectedNamespaceWritable bool
 	// NotInstalledMessage 是目标集群缺少该资源类型对应的 CRD 时返回的提示；为空时使用通用提示。
 	NotInstalledMessage string
 }
@@ -303,7 +307,7 @@ func liveResourceCreateHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			response.Fail(c, http.StatusBadRequest, "缺少资源名称")
 			return
 		}
-		if cfg.Namespaced && IsProtectedNamespace(namespace) && !middleware.IsAdminRequest(c) {
+		if cfg.Namespaced && IsProtectedNamespace(namespace) && !cfg.ProtectedNamespaceWritable && !middleware.IsAdminRequest(c) {
 			response.Fail(c, http.StatusForbidden, "系统命名空间只允许管理员修改")
 			return
 		}
@@ -376,7 +380,7 @@ func liveResourceUpdateHandler(cfg LiveResourceConfig) app.HandlerFunc {
 		namespace = desired.GetNamespace()
 		var existing *unstructured.Unstructured
 		if cfg.Namespaced {
-			if IsProtectedNamespace(namespace) && !middleware.IsAdminRequest(c) {
+			if IsProtectedNamespace(namespace) && !cfg.ProtectedNamespaceWritable && !middleware.IsAdminRequest(c) {
 				response.Fail(c, http.StatusForbidden, "系统命名空间只允许管理员修改")
 				return
 			}
@@ -439,7 +443,7 @@ func liveResourceDeleteHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			if namespace == "" {
 				namespace = "default"
 			}
-			if IsProtectedNamespace(namespace) && !middleware.IsAdminRequest(c) {
+			if IsProtectedNamespace(namespace) && !cfg.ProtectedNamespaceWritable && !middleware.IsAdminRequest(c) {
 				response.Fail(c, http.StatusForbidden, "系统命名空间只允许管理员修改")
 				return
 			}

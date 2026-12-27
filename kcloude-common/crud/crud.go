@@ -281,7 +281,7 @@ func (rg *Registry) cleanupCluster(ctx context.Context, c *app.RequestContext) {
 // AutoMigrate 为每个资源建表（幂等）。
 func (rg *Registry) AutoMigrate(ctx context.Context) error {
 	for _, r := range rg.resources {
-		identityDDL, identityExpr := identitySchema(r)
+		identityDDL, identityIndexDDL := identitySchema(r)
 		ddl := fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` ("+
 			"id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,"+
 			"name VARCHAR(255) NOT NULL DEFAULT '',"+
@@ -291,11 +291,12 @@ func (rg *Registry) AutoMigrate(ctx context.Context) error {
 			"%s"+
 			"PRIMARY KEY (id),"+
 			"KEY idx_name (name)%s"+
-			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci", r.table(), identityDDL, identityExpr)
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci", r.table(), identityDDL, identityIndexDDL)
 		if _, err := rg.db.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("create table %s: %w", r.table(), err)
 		}
-		if err := ensureIdentityColumn(ctx, rg.db, r, identityExpr); err != nil {
+		// 旧表补列要用裸表达式；identitySchema 的第二个返回值是唯一索引的 DDL 片段。
+		if err := ensureIdentityColumn(ctx, rg.db, r, identityExpression(r)); err != nil {
 			return fmt.Errorf("migrate identity %s: %w", r.table(), err)
 		}
 	}

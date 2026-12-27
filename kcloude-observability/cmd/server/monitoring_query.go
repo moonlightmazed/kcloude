@@ -144,14 +144,23 @@ func monitoringOverviewHandler(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	allowed, restricted := middleware.NamespaceScopeFromRequest(c)
-	overview, err := monitoringOverviewWithClients(requestCtx, clients, rangeName, allowed, restricted)
+	// namespace / pod 参数把排名表收窄到某个命名空间或工作负载（例如工作负载详情页的 Pod 资源指标）。
+	namespace := strings.TrimSpace(string(c.Query("namespace")))
+	pod := strings.TrimSpace(string(c.Query("pod")))
+	if restricted && namespace != "" && !allowed[namespace] {
+		response.Fail(c, http.StatusForbidden, "当前账号无权访问命名空间 "+namespace)
+		return
+	}
+	queryClients, err := clusterServiceQueryClients(requestCtx, cluster, clients, allowed, restricted)
 	if err != nil {
 		failObservabilityRequest(c, err)
 		return
 	}
-	// namespace / pod 参数把排名表收窄到某个命名空间或工作负载（例如工作负载详情页的 Pod 资源指标）。
-	namespace := strings.TrimSpace(string(c.Query("namespace")))
-	pod := strings.TrimSpace(string(c.Query("pod")))
+	overview, err := monitoringOverviewWithClients(requestCtx, queryClients, rangeName, allowed, restricted)
+	if err != nil {
+		failObservabilityRequest(c, err)
+		return
+	}
 	if namespace != "" || pod != "" {
 		overview["namespaces"] = filterOverviewRows(overview["namespaces"], "name", namespace)
 		overview["workloads"] = filterOverviewWorkloads(overview["workloads"], namespace, pod)
@@ -203,9 +212,36 @@ func queryKubernetesPrometheus(ctx context.Context, clients *kubeclient.Clients,
 		"http", monitoringPrometheusService, monitoringPrometheusPort, path, params,
 	).DoRaw(ctx)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return nil, fmt.Errorf("当前账号无权访问集群内 Prometheus（需要集群成员或更高权限）: %w", err)
+		}
 		return nil, fmt.Errorf("查询集群内 Prometheus 失败: %w", err)
 	}
 	return body, nil
+}
+
+// clusterServiceQueryClients 返回访问 Prometheus、Alertmanager 这类集群级服务所用的身份。
+// 下游 Kubernetes RBAC 表达不了命名空间范围：集群成员经 view 聚合角色可以直接访问，继续以用户身份访问；
+// Project 受限用户没有该权限，改由平台身份访问，再按其可访问的命名空间过滤或校验，与告警事件、日志中心的口径一致。
+// 只允许用于平台预先定义、按命名空间收窄的查询；用户自定义的 PromQL 不能走这里。
+func clusterServiceQueryClients(ctx context.Context, cluster string, clients *kubeclient.Clients, allowed map[string]bool, restricted bool) (*kubeclient.Clients, error) {
+	if !restricted {
+		return clients, nil
+	}
+	if len(allowed) == 0 {
+		return nil, fmt.Errorf("当前账号尚未绑定任何命名空间")
+	}
+	return kubeclient.ClientsForCluster(ctx, cluster)
+}
+
+// hideComponentOverrides 对 Project 受限用户隐藏组件的用户覆盖值。覆盖值是集群级配置
+// （例如 Alertmanager 路由，可能包含接收器的凭据），不属于 Project 范围。
+func hideComponentOverrides(components map[string]any) {
+	for _, value := range components {
+		if component, ok := value.(map[string]any); ok {
+			delete(component, "userOverrides")
+		}
+	}
 }
 
 func prometheusQuery(ctx context.Context, clients *kubeclient.Clients, expr string, at time.Time) (promQLResult, error) {
@@ -608,10 +644,8 @@ func monitoringOverviewWithClients(ctx context.Context, clients *kubeclient.Clie
 		"workloads":            workloadRows,
 		"resourceMetricSource": resourceMetricSource,
 	}
-	if clients != nil {
-		if components, statusErr := queryObservabilityStacksWithClients(ctx, clients); statusErr == nil {
-			overview["components"] = components
-		}
+	if components := overviewComponents(ctx, clients); components != nil {
+		overview["components"] = components
 	}
 	return overview, nil
 }
@@ -702,12 +736,22 @@ func projectMonitoringOverview(ctx context.Context, clients *kubeclient.Clients,
 		"workloads":            workloadRows,
 		"resourceMetricSource": resourceMetricSource,
 	}
-	if clients != nil {
-		if components, statusErr := queryObservabilityStacksWithClients(ctx, clients); statusErr == nil {
-			overview["components"] = components
-		}
+	if components := overviewComponents(ctx, clients); components != nil {
+		hideComponentOverrides(components)
+		overview["components"] = components
 	}
 	return overview, nil
+}
+
+func overviewComponents(ctx context.Context, clients *kubeclient.Clients) map[string]any {
+	if clients == nil {
+		return nil
+	}
+	components, err := queryObservabilityStacksWithClients(ctx, clients)
+	if err != nil {
+		return nil
+	}
+	return components
 }
 
 var restrictedUnavailableMetrics = []string{"cpuPercent", "memoryPercent", "diskPercent", "networkReceiveBytes", "nodes"}

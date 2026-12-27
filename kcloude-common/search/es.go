@@ -60,6 +60,11 @@ func (c *Client) EnsureLogsIndex(ctx context.Context) error {
 		"container": map[string]any{"type": "keyword"},
 		"stream":    map[string]any{"type": "keyword"},
 		"msg":       map[string]any{"type": "text"},
+		// Kubernetes 元数据里的标签、注解键带点号（如 app 与 app.kubernetes.io/name），
+		// 交给动态映射会在不同 Pod 之间产生「同一字段既是值又是对象」的冲突，导致整条日志写入失败。
+		// 这些字段不参与检索，整体按 flattened 原样保存即可。
+		"kubernetes":           map[string]any{"type": "flattened"},
+		"kubernetes_namespace": map[string]any{"type": "flattened"},
 	})
 }
 
@@ -90,14 +95,23 @@ func (c *Client) ensureIndex(ctx context.Context, properties map[string]any) err
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
 			// 索引已存在时补充新增字段映射（ES 允许向已有 mapping 追加新字段）。
+			// 追加失败（例如既有字段类型与现在不一致）要反馈给调用方，否则部分文档会一直写入失败而无人察觉。
 			patchBody, _ := json.Marshal(map[string]any{"properties": properties})
 			patchReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/"+c.index+"/_mapping", bytes.NewReader(patchBody))
-			if reqErr == nil {
-				patchReq.Header.Set("Content-Type", "application/json")
-				if patchResp, patchErr := c.http.Do(patchReq); patchErr == nil {
-					_ = patchResp.Body.Close()
-				}
+			if reqErr != nil {
+				return reqErr
 			}
+			patchReq.Header.Set("Content-Type", "application/json")
+			patchResp, patchErr := c.http.Do(patchReq)
+			if patchErr != nil {
+				return patchErr
+			}
+			defer patchResp.Body.Close()
+			if patchResp.StatusCode >= 300 {
+				data, _ := io.ReadAll(io.LimitReader(patchResp.Body, 512))
+				return fmt.Errorf("es update mapping %s: status %d %s", c.index, patchResp.StatusCode, strings.TrimSpace(string(data)))
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(patchResp.Body, 4<<10))
 			return nil
 		}
 	} else {

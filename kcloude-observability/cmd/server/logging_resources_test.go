@@ -248,3 +248,20 @@ type fakeLogResult int64
 
 func (r fakeLogResult) LastInsertId() (int64, error) { return int64(r), nil }
 func (r fakeLogResult) RowsAffected() (int64, error) { return int64(r), nil }
+
+func TestLoggingResourceWriteGuardAcceptsOperator4OutputRefsAndSkipsDelete(t *testing.T) {
+	match := []any{map[string]any{"select": map[string]any{"labels": map[string]any{"app": "web"}}}}
+	// logging-operator 4.x 用 localOutputRefs / globalOutputRefs 引用输出，不能只认废弃的 outputRefs。
+	for _, field := range []string{"localOutputRefs", "globalOutputRefs", "outputRefs"} {
+		flow := loggingObject("Flow", "app", "team-a", map[string]any{
+			"match": match, field: []any{"app-output"},
+		})
+		if err := loggingResourceWriteGuard(flow, nil, "create"); err != nil {
+			t.Fatalf("Flow with %s rejected: %v", field, err)
+		}
+	}
+	// 删除没有期望对象；若仍走内容校验，所有身份都无法通过 API 删除 Flow / Output。
+	if err := loggingResourceWriteGuard(nil, nil, "delete"); err != nil {
+		t.Fatalf("delete must not run content validation: %v", err)
+	}
+}

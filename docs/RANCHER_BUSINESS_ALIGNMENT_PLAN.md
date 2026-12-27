@@ -619,6 +619,47 @@ P2 已按已确认的单活 Agent、平台代理 kubeconfig、一次性注册 To
 
 ## 8. P5：可观测性与通知
 
+### 8.0 当前实施进度（2026-12-27）
+
+已完成（代码）：
+
+- 三个组件按 Rancher v2.11 对齐版本通过 Helm SDK 安装 / 升级 / 配置 / 卸载：rancher-monitoring `106.0.0+up66.7.1-rancher.2`（含 prometheus-adapter，Grafana `root_url` 指向网关 `/v1/grafana/<cluster>/`）、rancher-logging `106.0.0+up4.10.0-rancher.1`、rancher-alerting-drivers `106.0.0`；chart 内 kubectl hook 镜像可用环境变量覆盖（默认 kuberlr 镜像在 Kubernetes 1.37 上找不到匹配 kubectl）。
+- 安装或升级时把 `cattle-monitoring-system`、`cattle-logging-system` 归入 System 项目（`field.cattle.io/projectId=system`）。项目命名空间默认带 `np-default` NetworkPolicy，只放行同项目与 System 项目的流量；不归入 System 项目时 Prometheus 抓不到项目内 Pod、Alertmanager 投不到项目内接收器（Rancher 对项目网络隔离的处理方式同样是把监控命名空间移入 System 项目）。
+- PrometheusRule、ServiceMonitor、PodMonitor、AlertmanagerConfig 与 Flow、Output、ClusterFlow、ClusterOutput 都是真实集群资源的 CRUD；写保护只校验写入内容，删除由网关 RBAC 与集群 API Server 判定。与 Rancher 一致，集群所有者可以在组件命名空间里写集群级规则（`cattle-monitoring-system` 的 PrometheusRule / AlertmanagerConfig、`cattle-logging-system` 的 ClusterFlow / ClusterOutput）。
+- 告警事件从集群 Alertmanager 同步（默认 30s 轮询 + 手动 sync），支持确认、关联日志与真实的 Alertmanager 静默；静默请求里的 `cluster` 只用于定位目标集群，不参与标签匹配。
+- 权限：组件安装状态用平台身份读取 Helm release；Project 受限用户的监控总览只含 Project 范围数据，集群级指标为 `null` 并给出原因；Alertmanager 读取与静默创建用平台身份加命名空间过滤；自定义 PromQL 保持 impersonation；Grafana 票据要求 SelfSubjectAccessReview 允许 `services/proxy`。
+- 日志链路：Logging 组件（Fluent Bit → fluentd，缓冲 1m / 5s、块上限 512k）→ Kafka → 观测服务 → ES / MySQL。ES 的 `kubernetes`、`kubernetes_namespace` 改为 `flattened` 映射，向已有索引追加映射失败时在启动日志报错。
+- 通知渠道：Webhook、短信、邮件在依赖配置后真实发送；未配置的渠道返回 501；审计中的目标地址脱敏保存。
+- 卸载语义与 Rancher 一致：只卸载主 chart，保留系统命名空间、CRD chart 与用户创建的自定义资源，清理 Kcloude 随组件创建的辅助对象；`remove-crds` 只删除该组件 chart 自带的 CRD。
+- 附带修复：crud 旧表补 `identity_key` 列时传错参数导致所有旧表都报 Error 1064 的启动告警。
+
+本地 OrbStack 真实验收（验证后清理，Monitoring 保留）：
+
+- 三组件的 install / configure / uninstall 以 admin 与非 admin 的 cluster-owner 身份通过；非 cluster-owner 一律 403。
+- `custom.metrics.k8s.io` APService Available；`metrics.k8s.io` 由集群自身 metrics-server 提供（本机未安装，不属于 Monitoring 范围）。
+- Grafana 入口经网关返回 200；仅有 Project 范围的成员取票据返回 403。
+- 告警链路：项目成员在 `p5-obs-test` 创建带 `namespace` 标签的 PrometheusRule → Alertmanager 路由到同命名空间 AlertmanagerConfig 的接收器 → 集群内 webhook 接收器收到 firing → 平台告警事件 Firing；先建静默再触发时 Alertmanager 为 `suppressed`、75 秒内 0 投递，删除静默后 10 秒内收到通知；删除规则后 Alertmanager 各发一条 resolved，三个事件各只有 1 行、`resolvedAt` 各记录一次。
+- 抓取路径对照：去掉 System 项目标签 10 秒后项目内 3 个抓取目标 2 个 down，通过 configure 恢复标签后 3/3 up。
+- 日志链路：Pod 日志约 40 秒可检索；ES 停机回退 MySQL；重装 Logging 后 1 分钟内恢复入库；Flow / Output 的增删改查以项目成员身份通过，ClusterFlow / ClusterOutput 与集群级 PrometheusRule 以 cluster-owner 身份通过，cluster-member 仍为 403。
+- 通知：Webhook（`/api/system/webhook/test` 与渠道测试）、短信、邮件真实投递到本地接收器；未配置时 501；审计 0 条明文 token。
+- 权限矩阵 admin / cluster-owner / cluster-member / 项目成员 / 无关用户全部符合预期（安装类 403、cluster-member 可读监控、项目成员只见自身命名空间、无关用户 403）。
+- 卸载：卸载 alerting-drivers 与 Logging 后系统命名空间、CRD、用户 CR 保留，Kcloude 自建流水线对象删除，没有卡在 Terminating 的对象；`remove-crds` 只删 logging 的 14 个 CRD，monitoring 的 10 个保留；重装 Logging 成功。
+
+未做 / 未验收：
+
+- 企业微信、Slack、PagerDuty 渠道没有真实接收端，未做端到端验证。
+- AlertmanagerConfig 的邮件接收器未端到端验证（平台通知渠道的 SMTP 发送已验证）。
+- 与 Rancher 一致保留的限制：告警默认不带 `namespace` 标签，规则需要显式声明才能命中同命名空间的 AlertmanagerConfig 路由（rancher/rancher#41585），或由用户通过 Helm 值覆盖 `enforcedNamespaceLabel` / `alertmanagerConfigMatcherStrategy`。
+- `cluster-member` 角色模板不含 `logs` / `logginginstances`，集群成员看不到日志中心；是否补齐留给 P4b / P7 决定。
+
+已知问题（记录，不在本阶段处理）：
+
+- 组件任务队列在内存中：任务执行中状态可能仍显示 Pending，服务重启丢失任务状态。
+- chart 下载没有重试；Kafka 日志消费是单消费者顺序写（积压时约 110 行/秒）；ES 停机期间的数据不会回填到 ES。
+- 用户 API 不默认 `status`，创建用户时必须显式传 `Active`；已删除用户在下游集群可能残留 ClusterRoleBinding（本机 `p4restricted`、`alice`）。
+- 事件记录中 `alertmanagerState` 保留告警消失前的最后状态（如 `active`），与 `status=Resolved` 不一致，仅影响展示。
+- 本机开发库里 `observability_logs` 历史数据有重复 `name`，唯一索引无法建立；旧数据按约定不迁移。
+
 ### 8.1 目标
 
 真实接入 Prometheus、Grafana、Alertmanager、Logging 组件；保留 Kcloude 现有页面风格和 ES/MySQL 降级能力。

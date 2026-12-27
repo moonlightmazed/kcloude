@@ -55,6 +55,8 @@ func stackValuesFor(releaseName, cluster string, overrides map[string]any) (map[
 			"prom2teams": map[string]any{"enabled": true},
 			"sachet":     map[string]any{"enabled": true},
 		}
+		// 该 chart 与 Monitoring 一样带有 patch-sa hook，沿用同一套 kubectl 镜像覆盖。
+		applyKubectlHookImageOverride(values)
 	default:
 		values = map[string]any{}
 	}
@@ -138,6 +140,10 @@ func stackOverridesForComponent(component string) []string {
 	return append([]string{}, stackValueOverrides[specs[len(specs)-1].Name]...)
 }
 
+// grafanaINIKey 是监控 chart 内置 Grafana 子 chart（7.3.11）读取 ini 配置的键名。
+// 该版本模板用 index .Values "grafana.ini" 取值，不是新版社区 chart 的 "ini" 键。
+const grafanaINIKey = "grafana.ini"
+
 // applyGrafanaEntrance 让 Grafana 的链接建立在平台入口路径 /v1/grafana/<集群> 之下；
 // 集群名无法用于路径时不设置，此时页面不提供 Grafana 入口。
 func applyGrafanaEntrance(values map[string]any, cluster string) {
@@ -150,10 +156,10 @@ func applyGrafanaEntrance(values map[string]any, cluster string) {
 		grafana = map[string]any{}
 		values["grafana"] = grafana
 	}
-	ini, _ := grafana["ini"].(map[string]any)
+	ini, _ := grafana[grafanaINIKey].(map[string]any)
 	if ini == nil {
 		ini = map[string]any{}
-		grafana["ini"] = ini
+		grafana[grafanaINIKey] = ini
 	}
 	server, _ := ini["server"].(map[string]any)
 	if server == nil {

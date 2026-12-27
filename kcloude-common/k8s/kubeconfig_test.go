@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 )
 
 func TestClientsAsUser(t *testing.T) {
@@ -75,6 +76,53 @@ users:
 	}
 	if got != c {
 		t.Fatal("empty username should return server identity unchanged")
+	}
+}
+
+func TestClientsAsPlatformDropsImpersonation(t *testing.T) {
+	var gotUser string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUser = r.Header.Get("Impersonate-User")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+	base, err := clientsForRestConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatalf("create clients: %v", err)
+	}
+	impersonated, err := base.AsUser("alice", []string{"system:authenticated"})
+	if err != nil {
+		t.Fatalf("AsUser failed: %v", err)
+	}
+	probe := func(clients *Clients) {
+		if _, err := clients.Kube.Discovery().RESTClient().Get().AbsPath("/probe").DoRaw(context.Background()); err != nil {
+			t.Fatalf("probe failed: %v", err)
+		}
+	}
+	probe(impersonated)
+	if gotUser != "alice" {
+		t.Fatalf("impersonated request user = %q, want alice", gotUser)
+	}
+	platform, err := impersonated.AsPlatform()
+	if err != nil {
+		t.Fatalf("AsPlatform failed: %v", err)
+	}
+	probe(platform)
+	if gotUser != "" {
+		t.Fatalf("platform request still impersonates %q", gotUser)
+	}
+	if platform == impersonated || platform.RestConfig == impersonated.RestConfig {
+		t.Fatal("AsPlatform must return independent clients")
+	}
+	if impersonated.RestConfig.Impersonate.UserName != "alice" {
+		t.Fatalf("source client impersonation changed: %+v", impersonated.RestConfig.Impersonate)
+	}
+	again, err := base.AsPlatform()
+	if err != nil {
+		t.Fatalf("AsPlatform on server identity failed: %v", err)
+	}
+	if again != base {
+		t.Fatal("server identity clients should be returned unchanged")
 	}
 }
 

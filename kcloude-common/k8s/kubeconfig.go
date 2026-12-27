@@ -311,6 +311,30 @@ func (c *Clients) AsUser(username string, groups []string) (*Clients, error) {
 	return &Clients{Kube: typed, Dynamic: dynamic, RestConfig: &impersonated}, nil
 }
 
+// AsPlatform returns a new Clients with the server identity, dropping any
+// impersonation carried by the receiver. It is only meant for cluster facts
+// that do not belong to a namespace-scoped user (for example whether a Helm
+// release is installed); user data must still go through the caller identity.
+func (c *Clients) AsPlatform() (*Clients, error) {
+	if c == nil || c.RestConfig == nil || c.Kube == nil || c.Dynamic == nil {
+		return nil, fmt.Errorf("Kubernetes 配置不可用")
+	}
+	if c.RestConfig.Impersonate.UserName == "" && len(c.RestConfig.Impersonate.Groups) == 0 {
+		return c, nil
+	}
+	platform := *c.RestConfig
+	platform.Impersonate = rest.ImpersonationConfig{}
+	typed, err := kubernetes.NewForConfig(&platform)
+	if err != nil {
+		return nil, fmt.Errorf("创建平台身份 Kubernetes 客户端失败: %w", err)
+	}
+	dynamic, err := dynamic.NewForConfig(&platform)
+	if err != nil {
+		return nil, fmt.Errorf("创建平台身份 dynamic 客户端失败: %w", err)
+	}
+	return &Clients{Kube: typed, Dynamic: dynamic, RestConfig: &platform}, nil
+}
+
 // ClientsForClusterFromContext returns a client using the caller identity when
 // the request carries one. Background controllers and admins keep the server
 // identity. Business modules should use this instead of ClientsForCluster so

@@ -73,6 +73,42 @@ func TestPrometheusQueryRangeParsesMatrixAndScalar(t *testing.T) {
 	}
 }
 
+func TestClusterServiceQueryClientsOnlyUsesPlatformIdentityForRestrictedCallers(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("SVC_CLUSTER", "http://127.0.0.1:1")
+	caller := &kubeclient.Clients{}
+	// 不受限的调用者（管理员、集群成员）保持用户身份，由下游 Kubernetes RBAC 判定。
+	got, err := clusterServiceQueryClients(ctx, "orbstack", caller, map[string]bool{"kube-system": true}, false)
+	if err != nil || got != caller {
+		t.Fatalf("unrestricted caller clients = %p, err = %v", got, err)
+	}
+	if _, err := clusterServiceQueryClients(ctx, "orbstack", caller, map[string]bool{}, true); err == nil {
+		t.Fatal("restricted caller without namespaces must be rejected")
+	}
+	platform, err := clusterServiceQueryClients(ctx, "orbstack", caller, map[string]bool{"p5-obs-test": true}, true)
+	if err != nil {
+		t.Fatalf("restricted caller: %v", err)
+	}
+	if platform == caller || platform == nil || platform.Kube == nil {
+		t.Fatalf("restricted caller must use platform clients, got %p", platform)
+	}
+}
+
+func TestHideComponentOverridesOnlyForProjectScopedComponents(t *testing.T) {
+	components := map[string]any{
+		"monitoring": map[string]any{"installed": true, "userOverrides": map[string]any{"alertmanager.config": "secret"}},
+		"logging":    map[string]any{"installed": false},
+	}
+	hideComponentOverrides(components)
+	monitoring := components["monitoring"].(map[string]any)
+	if _, kept := monitoring["userOverrides"]; kept {
+		t.Fatal("cluster-level override values must not be exposed to project-scoped callers")
+	}
+	if monitoring["installed"] != true {
+		t.Fatalf("other status fields must be kept: %#v", monitoring)
+	}
+}
+
 func TestFilterPrometheusResultForNamespacesDropsUnscopedAggregates(t *testing.T) {
 	result := promQLResult{
 		ResultType: "vector",

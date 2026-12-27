@@ -38,9 +38,9 @@ func registerMonitoringResourceRoutes(h *server.Hertz) {
 			GVR:                 gvrPrometheusRules,
 			Kind:                monitoringPrometheusRuleKind,
 			Namespaced:          true,
-			WriteGuard: func(desired, _ *unstructured.Unstructured, _ string) error {
-				return validateMonitoringRuleRequest(desired)
-			},
+			// 集群级规则与 ClusterFlow 一样要落在组件命名空间，Rancher 允许集群所有者在这些命名空间写。
+			ProtectedNamespaceWritable: true,
+			WriteGuard:                 monitoringRuleWriteGuard,
 		},
 		{
 			Module:              "observability",
@@ -49,9 +49,9 @@ func registerMonitoringResourceRoutes(h *server.Hertz) {
 			GVR:                 gvrServiceMonitors,
 			Kind:                monitoringServiceMonitorKind,
 			Namespaced:          true,
-			WriteGuard: func(desired, _ *unstructured.Unstructured, _ string) error {
-				return validateMonitoringRuleRequest(desired)
-			},
+			// 集群级规则与 ClusterFlow 一样要落在组件命名空间，Rancher 允许集群所有者在这些命名空间写。
+			ProtectedNamespaceWritable: true,
+			WriteGuard:                 monitoringRuleWriteGuard,
 		},
 		{
 			Module:              "observability",
@@ -60,9 +60,9 @@ func registerMonitoringResourceRoutes(h *server.Hertz) {
 			GVR:                 gvrPodMonitors,
 			Kind:                monitoringPodMonitorKind,
 			Namespaced:          true,
-			WriteGuard: func(desired, _ *unstructured.Unstructured, _ string) error {
-				return validateMonitoringRuleRequest(desired)
-			},
+			// 集群级规则与 ClusterFlow 一样要落在组件命名空间，Rancher 允许集群所有者在这些命名空间写。
+			ProtectedNamespaceWritable: true,
+			WriteGuard:                 monitoringRuleWriteGuard,
 		},
 		{
 			Module:              "observability",
@@ -71,14 +71,23 @@ func registerMonitoringResourceRoutes(h *server.Hertz) {
 			GVR:                 gvrAlertmanagerConfigs,
 			Kind:                monitoringAlertmanagerConfigKind,
 			Namespaced:          true,
-			WriteGuard: func(desired, _ *unstructured.Unstructured, _ string) error {
-				return validateMonitoringRuleRequest(desired)
-			},
+			// 集群级规则与 ClusterFlow 一样要落在组件命名空间，Rancher 允许集群所有者在这些命名空间写。
+			ProtectedNamespaceWritable: true,
+			WriteGuard:                 monitoringRuleWriteGuard,
 		},
 	}
 	for _, cfg := range configs {
 		kubeclient.RegisterLiveResource(h, cfg)
 	}
+}
+
+// monitoringRuleWriteGuard 只校验写入内容。删除时没有期望对象，不经过内容校验，
+// 权限由网关 RBAC 与集群 API Server 判定。
+func monitoringRuleWriteGuard(desired, _ *unstructured.Unstructured, verb string) error {
+	if verb == "delete" {
+		return nil
+	}
+	return validateMonitoringRuleRequest(desired)
 }
 
 func validateMonitoringRuleRequest(object *unstructured.Unstructured) error {

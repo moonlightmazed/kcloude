@@ -71,3 +71,23 @@ func monitoringObject(kind, name string, spec map[string]any) *unstructured.Unst
 		"spec":       spec,
 	}}
 }
+
+func TestMonitoringRuleWriteGuardSkipsContentValidationOnDelete(t *testing.T) {
+	// 删除没有期望对象；若仍走内容校验，所有身份都无法通过 API 删除监控制度资源。
+	if err := monitoringRuleWriteGuard(nil, nil, "delete"); err != nil {
+		t.Fatalf("delete must not run content validation: %v", err)
+	}
+	if err := monitoringRuleWriteGuard(nil, nil, "create"); err == nil {
+		t.Fatal("create without object must fail")
+	}
+	rule := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "monitoring.coreos.com/v1", "kind": "PrometheusRule",
+		"metadata": map[string]any{"name": "r"},
+		"spec": map[string]any{"groups": []any{map[string]any{"name": "g", "rules": []any{map[string]any{
+			"alert": "A", "expr": "up == 0",
+		}}}}},
+	}}
+	if err := monitoringRuleWriteGuard(rule, nil, "create"); err != nil {
+		t.Fatalf("valid rule rejected: %v", err)
+	}
+}

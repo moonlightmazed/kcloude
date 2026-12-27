@@ -35,7 +35,7 @@
 | 外部 `PROMETHEUS_URL`：降为可选回退 | 集群内 Monitoring 优先；未安装且配置了 `PROMETHEUS_URL` 才走外部；都没有返回 412 与明确原因 |
 | RBAC：按 Rancher 聚合角色规则核对读权限 | cluster-member 增加监控只读；新增 `monitoring-ui-view`；安装/卸载改为 RBAC 判定（cluster-owner 可操作，不再限全局管理员）；删除 CRD 需 `delete` |
 | （计划外，H12）Grafana 入口 | 网关新增 `/v1/grafana/*path` 公开代理（沿用 `/v1/pod-terminal` 的「票据换会话」模式）→ 观测服务校验 cookie 后以调用者身份代理到 Grafana；安装时写入 Grafana `root_url` |
-| （计划外，E14）Pod 资源指标 | 启用 `prometheus-adapter`（Rancher 默认带 metrics.k8s.io）；安装后现有 Pod 指标读取自然可用，验收确认 |
+| （计划外，E14）Pod 资源指标 | 启用 `prometheus-adapter`（Rancher 默认带 `custom.metrics.k8s.io`；`metrics.k8s.io` 来自集群自身 metrics-server，与 Rancher 一致）；安装后现有 Pod 指标读取自然可用，验收确认 |
 
 旧数据：`observability_alert_rules` 按已确认决策「不迁移，直接废弃」处理。
 
@@ -99,7 +99,7 @@
 
 - **F1 质量门禁**：`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd kcloude-web && npm run build`。在 A+B、C+D、E 三个检查点各跑一次。
 - **F2 OrbStack 真实验收**（逐条记录结果）：
-  1. 安装 Monitoring / Logging：状态、组件就绪、chart 聚合角色存在、`metrics.k8s.io` 可用。
+  1. 安装 Monitoring / Logging：状态、组件就绪、chart 聚合角色存在、`custom.metrics.k8s.io` 可用（`metrics.k8s.io` 取决于集群自身 metrics-server）。
   2. 升级一次（重新安装同版本）成功。
   3. 查询指标：管理员全量；Project 受限用户只看到 Project 内数据，集群级指标为「—」并带原因。
   4. Project 受限用户越权访问返回 403 或带原因的不可用。

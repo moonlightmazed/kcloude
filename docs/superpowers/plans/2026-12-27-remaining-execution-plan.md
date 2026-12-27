@@ -207,7 +207,7 @@ P5 执行计划 `docs/superpowers/plans/2026-12-26-p5-execution-plan.md` 的 A1�
 | --- | --- | --- | --- |
 | P5-R0 | 环境准备 | 启动 `backend/deploy/docker-compose.yml` 中的 MySQL / Redis / ES / Kafka；启动 13 个服务（`scripts/start-all.sh`）；管理员登录；用 Agent 方式导入 OrbStack 并等到 `Ready`。【已定 Q1】 | 集群列表出现 OrbStack，Agent `Connected`，`kubectl` 可见 `kcloude-system` |
 | P5-R1 | E2 文档 | `.env.example` 补 `OBSERVABILITY_CHART_BASE_URL`、`LOGGING_KAFKA_BROKERS`、`ALERTMANAGER_POLL_INTERVAL`、`SMS_WEBHOOK_URL`，删除 `KCLOUDE_ALERT_TOPIC` 与「告警规则自动评估」注释；更新 `backend/README.md`、`scripts/README.md`；`RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 增加「8.0 当前实施进度」；矩阵更新 B16、D26、E14、H01–H12（H04/H05/H07/H11 由 different 改为「代码对齐、待验收」） | 四个变量有说明与默认值；矩阵与代码一致 |
-| P5-R2 | Monitoring 升级到新 values | 现有 release 是旧一轮安装，不含 prometheus-adapter 与 Grafana `root_url`。调用 `stacks/install` 做一次升级 | `metrics.k8s.io` 可用（`kubectl top`）；Grafana `root_url` 指向网关 |
+| P5-R2 | Monitoring 升级到新 values | 现有 release 是旧一轮安装，不含 prometheus-adapter 与 Grafana `root_url`。调用 `stacks/install` 做一次升级 | `custom.metrics.k8s.io` 可用（APService Ready；`metrics.k8s.io` / `kubectl top` 由集群自身 metrics-server 提供，不属于 Rancher Monitoring）；Grafana `root_url` 指向网关 |
 | P5-R3 | F2 真实验收 | 逐条执行并记录（命令/接口、期望、实际）：①安装/升级/卸载 Monitoring、Logging、alerting-drivers，状态与集群一致；②管理员全量指标，Project 受限用户只见 Project 内数据、集群级指标为 `null` + 原因，越权 403；③告警链路：建规则 → 触发 → Alertmanager → 告警事件 → Receiver（集群内 webhook 接收器 / 邮件接收器）→ Silence 生效 → 恢复只记一次；④日志链路：测试 Pod 日志进日志中心，按集群/Pod/关键字/时间检索，停 ES 回退 MySQL；⑤非告警类平台通知真实发送，未配置渠道返回明确错误，审计无明文密钥；⑥卸载后命名空间保留、用户 CR 与 CRD 保留、Kcloude 自建对象已清；`remove-crds` 只删清单内 CRD；⑦Grafana 可打开；cluster-member 可读监控；非 cluster-owner 不能安装/卸载 | 9 条全部有记录；失败项必须修到通过或如实标注 |
 | P5-R4 | F3 清理 | 卸载行为复验后重新安装 Monitoring 并保留（已定 Q2：P6 的 CIS 失败告警与 P10 依赖它）；卸载 Logging、alerting-drivers；删除 `p5-obs-test` 及验收期间创建的辅助接收器 | 集群里只剩 Rancher 系统命名空间、Monitoring 组件与 `kcloude-system` |
 | P5-R5 | 门禁 → 提交 → 汇报 → 暂停 | 三项门禁；提交信息 `feat(observability): P5 告警/通知统一 Alertmanager、卸载安全、RBAC 与 Grafana 入口` | `计划.md` §13 节奏 |
@@ -262,7 +262,7 @@ P5 执行计划 `docs/superpowers/plans/2026-12-26-p5-execution-plan.md` 的 A1�
 | 校验 | 至少一个 metric → 否则 400；`Resource` 需 `resource` + `target.averageUtilization\|averageValue`；`Pods/Object/External` 需 `query`；只接受 `autoscaling/v2` |
 
 **标准**：平台不再写任何 Deployment 的 `spec.replicas`；`kubectl get hpa -o yaml` 与平台记录一致；HPA 的伸缩完全由 K8s 评估；无 metrics 的创建请求 400。
-**验收**：OrbStack 上创建带 CPU 利用率与自定义指标的 HPA（需 metrics.k8s.io，由 P5 的 prometheus-adapter 提供）。
+**验收**：OrbStack 上创建带 CPU 利用率与自定义指标的 HPA（CPU 利用率需 metrics.k8s.io，由集群自身 metrics-server 提供；自定义指标走 P5 安装的 prometheus-adapter 的 `custom.metrics.k8s.io`）。
 
 ### 4.4 Fleet 补齐（G03、G09）
 

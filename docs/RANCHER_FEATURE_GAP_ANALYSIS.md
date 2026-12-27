@@ -109,7 +109,7 @@
 | B13 | 默认管理员与保护 | `ensure_admin_user.go`、`no-default-admin` | 有内置 admin 保护 | partial | `no-default-admin` 语义 | 单测 | P7 |
 | B14 | 遗留绑定清理 | `legacy_grb_cleaner`、`legacy_rt_cleaner`、`legacy_prtb_cleaner` | 不适用 | not-applicable | — | — | — |
 | B15 | 校验规则：globalrole、globalrolebinding、roletemplate、crtb、prtb、project | rancher-webhook v0.7.0 对应包 | 业务层有部分校验 | partial | 按 webhook 规则补齐 | 单测 | P7 |
-| B16 | 未识别资源的默认授权 | Rancher 默认拒绝 | `resourceScope` 对未知模块返回全局作用域（`kcloude-auth/internal/rbac/permission.go:320-321`） | different | 改为默认拒绝；新增模块必须显式登记。建议在 P5 开头先修 | 单测 | P5 |
+| B16 | 未识别资源的默认授权 | Rancher 默认拒绝 | `knownAPIModules` 白名单 + `TestUnknownModuleDefaultsToDeny`（`kcloude-auth/internal/rbac/permission.go`），未登记模块默认拒绝 | implemented | — | 单测 | P5 |
 
 ### 5.3 C 租户、Project、Namespace 与配额
 
@@ -122,7 +122,7 @@
 | C05 | Project 成员 | PRTB | 已实现 | implemented | — | OrbStack | — |
 | C06 | Project ResourceQuota（limit/usedLimit） | `resource_quota_types.go`、`managementuser/resourcequota` | 总量校验 `project_resources.go:1068-1114` | implemented | — | OrbStack | — |
 | C07 | Namespace 默认配额、容器默认 LimitRange | `ProjectSpec`、`ContainerResourceLimit` | 已实现 | implemented | — | OrbStack | — |
-| C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default` | implemented | — | OrbStack | — |
+| C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default`（只放行同项目与 System 项目）；P5 起 Monitoring / Logging 命名空间归入 System 项目（`helm.go` `ensureStackNamespace`），否则 Prometheus 抓不到、Alertmanager 投不到项目内目标。Rancher 的集群级 `enableNetworkPolicy` 开关仍待 P9 | implemented | 开关随集群模型补 | OrbStack | — |
 | C09 | Namespace 删除保护 | webhook `core/v1/namespace/deleteNamespace` | 系统 Namespace 保护已有 | partial | 按规则补齐删除场景 | 单测 | P7 |
 | C10 | Namespace 资源请求限制校验 | webhook `core/v1/namespace/requestlimits` | 托管配额写入保护已有 | partial | request ≤ limit、项目配额内校验 | 单测 | P7 |
 | C11 | PSA 标签修改权限 | webhook `core/v1/namespace/psalabels` | 缺失 | missing | 随 I03 实现 | 单测 | P6 |
@@ -157,7 +157,7 @@
 | D23 | 集群认证 Token 与用户属性下发 | `managementuser/clusterauthtoken`、`cavalidator` | 网关逐请求校验（等价路径） | different | 保持 Kcloude 路径，核对等价性 | OrbStack | P7 |
 | D24 | 下游系统资源写保护 | `api/steve/disallow` | 已实现系统 Namespace 与托管策略保护 | implemented | — | OrbStack | — |
 | D25 | 隐藏本地集群 | `hide-local-cluster` | Kcloude 无本地集群概念 | not-applicable | — | — | — |
-| D26 | 删除集群时清理全部模块的数据 | `management/clustergc` | `cleanupServiceURLs()` 没有包含 fleet 与 system（`kcloude-cluster/cmd/server/cleanup_p2.go:91-94`），会留下 Fleet 侧 Secret/Cluster | partial | 补齐清理服务清单 | OrbStack | P4b |
+| D26 | 删除集群时清理全部模块的数据 | `management/clustergc` | `cleanupServiceURLs()` 已包含 fleet 与 system（`kcloude-cluster/cmd/server/cleanup_p2.go:92-94`） | implemented | — | OrbStack | — |
 
 ### 5.5 E 工作负载
 
@@ -176,7 +176,7 @@
 | E11 | Helm release 查看 | `catalog.cattle.io/v1` | 已实现（P4） | implemented | — | OrbStack | — |
 | E12 | Windows 工作负载支持 | `managementuser/windows`、`windows_types.go` | 可通过通用字段表达，无专属处理 | partial | 调度与污点处理 | 单测 | P7 |
 | E13 | 工作负载健康汇总 | `managementuser/healthsyncer` | 仅就绪副本数 | partial | 健康条件 | OrbStack | P7 |
-| E14 | Pod 资源使用与公共端点 | `managementagent/podresources`、`targetworkloadservice` | P5 有 Namespace/工作负载级指标查询（`monitoring_query.go:484-497`）；Pod 级资源使用与公共端点缺失 | missing | 随 P5 指标补 | OrbStack | P5 |
+| E14 | Pod 资源使用与公共端点 | `managementagent/podresources`、`targetworkloadservice` | Pod 级 CPU / 内存按 namespace,pod 聚合可查（`monitoring_query.go` `workloadCPU` / `workloadMemory`）；`kubectl top` 与原生 HPA 依赖的 `metrics.k8s.io` 来自集群自身 metrics-server（Rancher Monitoring 同样不提供，prometheus-adapter 只提供 `custom.metrics.k8s.io`）；Pod 端口代理（targetworkloadservice）缺失 | partial | Pod 端口代理入口 | OrbStack | P7 |
 
 ### 5.6 F 网络、存储、配置与策略
 
@@ -222,18 +222,18 @@
 
 | ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| H01 | Monitoring 部署与组件状态 | rancher-monitoring chart | `stack.go`、`helm.go`（代码完成，未验收） | partial | P5 验收；修正卸载行为 | OrbStack | P5 |
-| H02 | 指标查询 | Prometheus | `monitoring_query.go`（未验收；受限用户恒为 0） | partial | 修正后验收 | OrbStack | P5 |
-| H03 | 监控 Dashboard | cattle-dashboards | Kcloude 自有 Dashboard（未验收） | partial | P5 验收 | OrbStack | P5 |
-| H04 | 告警规则 | PrometheusRule | PrometheusRule 同步 + 本地评估引擎并存 | different | 本地评估下线（处置表第 4 行） | OrbStack | P5 |
-| H05 | Receiver/Route/Silence/恢复 | AlertmanagerConfig、rancher-alerting-drivers | Alertmanager 集成（代码完成）；「全局」静默仅改本地状态 | different | 统一 Alertmanager 模型（处置表第 5 行） | OrbStack | P5 |
-| H06 | 告警事件查询/确认/静默 | Monitoring UI | 已实现事件同步（代码完成） | partial | 平台事件与告警事件分开 | OrbStack | P5 |
-| H07 | 通知渠道 | rancher-alerting-drivers | `kcloude-system/notify.go` 六渠道 | different | 告警通知经 Alertmanager（处置表第 5 行） | OrbStack | P5 |
-| H08 | Logging：Flow/ClusterFlow/Output/ClusterOutput | rancher-logging chart | `logging_resources.go`（代码完成，未安装验收） | partial | P5 验收 | OrbStack | P5 |
-| H09 | 日志采集与检索 | rancher-logging | Kafka 消费 + ES/MySQL 回退 | partial | 采集链路验收 | OrbStack | P5 |
-| H10 | 事件中心 | K8s Events | `events_center.go`（代码完成） | partial | P5 验收 | OrbStack | P5 |
-| H11 | 组件卸载安全 | Helm 语义 | 删除整个系统命名空间并剥离所有 CRD finalizer（`helm.go`） | different | 只卸载 release 资源 | OrbStack | P5 |
-| H12 | Grafana 与内置仪表盘 | cattle-dashboards | chart 会安装 Grafana（`stack.go:154`），并有访问权限配置（`:699-707`）；是否有可用的代理入口待 P5 核对 | partial | 提供入口或明确边界 | OrbStack | P5 |
+| H01 | Monitoring 部署与组件状态 | rancher-monitoring chart | `stack.go`、`helm.go`：Rancher v2.11 对齐版本，install / configure / uninstall 以 admin 与 cluster-owner 实测通过；安装状态用平台身份读 Helm release | implemented | — | OrbStack | — |
+| H02 | 指标查询 | Prometheus | `monitoring_query.go`：query / range / 总览实测；Project 受限用户只见 Project 范围数据，集群级指标 `null` + 原因；自定义 PromQL 保持 impersonation | implemented | — | OrbStack | — |
+| H03 | 监控 Dashboard | cattle-dashboards | Kcloude 自有 Dashboard，后端总览 API 实测通过，前端页面沿用 | implemented | — | OrbStack | — |
+| H04 | 告警规则 | PrometheusRule | 本地评估引擎已下线；PrometheusRule / ServiceMonitor / PodMonitor 为真实资源 CRUD（项目成员在自身命名空间、cluster-owner 在组件命名空间均实测） | implemented | — | OrbStack | — |
+| H05 | Receiver/Route/Silence/恢复 | AlertmanagerConfig、rancher-alerting-drivers | 全链路实测：告警 → 命名空间级 AlertmanagerConfig 路由 → 集群内 webhook 接收器 → 事件 → 静默（Alertmanager `suppressed`）→ 解除 → resolved。与 Rancher 一致的限制：告警默认不带 `namespace` 标签，规则需显式声明才能命中同命名空间路由（rancher/rancher#41585） | implemented | 限制写入文档 | OrbStack | — |
+| H06 | 告警事件查询/确认/静默 | Monitoring UI | 事件从集群 Alertmanager 同步（30s 轮询 + 手动 sync），ack / related-logs / silence 动作；resolve 每个事件只记一次 | implemented | — | OrbStack | — |
+| H07 | 通知渠道 | rancher-alerting-drivers | 告警通知经 Alertmanager 接收器；平台通知 `kcloude-system/notify.go`：Webhook / 短信 / 邮件真实投递实测，未配置渠道 501，审计脱敏；企业微信 / Slack / PagerDuty 未端到端验证 | implemented | 企微 / Slack / PagerDuty 端到端 | OrbStack | — |
+| H08 | Logging：Flow/ClusterFlow/Output/ClusterOutput | rancher-logging chart | `logging_resources.go`：Flow / Output（项目成员）与 ClusterFlow / ClusterOutput（cluster-owner，控制命名空间）增删改查实测通过；Flow 校验接受 operator 4 的 localOutputRefs / globalOutputRefs | implemented | — | OrbStack | — |
+| H09 | 日志采集与检索 | rancher-logging | Pod → Fluent Bit → fluentd → Kafka → ES / MySQL，约 40 秒可检索；ES 停机回退 MySQL；ES `kubernetes*` 字段改 flattened 映射 | implemented | — | OrbStack | — |
+| H10 | 事件中心 | K8s Events | `events_center.go`：admin 全量、项目成员只见自身命名空间、越权 403 实测通过 | implemented | — | OrbStack | — |
+| H11 | 组件卸载安全 | Helm 语义 | 只卸载主 chart release，保留系统命名空间、CRD chart 与用户自定义资源，清理 Kcloude 自建对象；`remove-crds` 只删该 chart 的 CRD（实测：卸载 logging 后 14 个 logging CRD 仅在 remove-crds 后删除，10 个 monitoring CRD 保留） | implemented | — | OrbStack | — |
+| H12 | Grafana 与内置仪表盘 | cattle-dashboards | Grafana 由 chart 安装并带内置仪表盘；入口经网关 `/v1/grafana/<cluster>/` 返回 200；项目成员取票据 403（与 Rancher 一致） | implemented | — | OrbStack | — |
 | H13 | CIS 扫描失败告警 | rancher-cis-benchmark alertingrule | 缺失 | missing | 随 I02 | OrbStack | P6 |
 | H14 | 应用内用户通知 | `notification_types.go` RancherUserNotification | 缺失 | missing | 通知中心 | OrbStack | P7 |
 
@@ -528,7 +528,7 @@ Kcloude：
 | --- | --- | --- | --- | --- |
 | 认证 / RBAC / Project / 导入集群 | 19 | 13 | 5 | 1（过期 Token 清理任务不存在） |
 | 资源 / 应用 / Fleet | 15 | 9 | 6 | 0 |
-| 可观测性 | P5 子计划 Task 1–10 | Task 1–9 代码完成 | Task 10 未做 | 无真实验收记录 |
+| 可观测性 | P5 子计划 Task 1–10 | Task 1–9 代码完成 | Task 10 未做 | 无真实验收记录（2026-12-27 已补做，见 11.1） |
 
 资源 / 应用复核发现的风险（均已在对应行标注）：
 
@@ -554,6 +554,17 @@ Kcloude：
 5. P5 代码未经真实集群验收；卸载监控/日志组件会删除整个系统命名空间，有破坏性风险。
 6. 独有功能改造会整体下线自有 GitOps；发布管理与 HPA 只下线重叠部分。
 7. 集群删除漏清理 fleet 与 system（D26），仅 Agent 模式集群拿不到 kubeconfig，三份 Helm 封装重复。
+
+### 11.1 更新（2026-12-27，P5 收尾后）
+
+以上第 10、11 节是 P5 之前的静态复核结论；下列条目在 P5 收尾中已经有变化，矩阵行已同步更新：
+
+- B16 已修：`knownAPIModules` 白名单，未登记模块默认拒绝（单测 `TestUnknownModuleDefaultsToDeny`）。
+- D26 已修：删除集群时清理 fleet 与 system 的数据。
+- 告警本地评估已下线，告警统一为 PrometheusRule + Alertmanager 模型（H04、H05、H07）。
+- P5 已在 OrbStack 上完成真实验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 8.0）：H01–H12 均为 implemented；H07 的企业微信 / Slack / PagerDuty 渠道未端到端验证。
+- 组件卸载不再删除系统命名空间：只卸载主 chart，保留 CRD 与用户自定义资源（H11）。
+- 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关（P9）；`cluster-member` 不含 `logs` / `logginginstances`（P4b / P7 决定）。
 
 ## 12. 外部依赖与验收边界
 

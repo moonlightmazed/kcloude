@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,10 +13,15 @@ import (
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached/memory"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/clientcmd"
@@ -137,9 +143,51 @@ func downloadObservabilityChart(ctx context.Context, spec chartSpec) (*chart.Cha
 	return loaded, nil
 }
 
+// systemProjectIDLabel 与项目默认 NetworkPolicy（np-default）放行的 System 项目标签一致。
+const systemProjectIDLabel = "field.cattle.io/projectId"
+
+// ensureStackNamespace 保证组件命名空间存在且归属 System 项目。
+// kcloude 为每个项目命名空间生成默认 NetworkPolicy，只放行同项目与 System 项目的流量；
+// Prometheus 抓取、Alertmanager 通知都从组件命名空间进入业务命名空间，不归入 System 项目就会被隔离挡住
+// （Rancher 对项目网络隔离的处理方式同样是把监控命名空间移入 System 项目）。
+// 已归属其他项目的命名空间保持原样。
+func ensureStackNamespace(ctx context.Context, cluster, namespace string) error {
+	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	return ensureSystemProjectNamespace(ctx, clients.Kube.CoreV1().Namespaces(), namespace)
+}
+
+func ensureSystemProjectNamespace(ctx context.Context, namespaces typedcorev1.NamespaceInterface, namespace string) error {
+	existing, err := namespaces.Get(ctx, namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err := namespaces.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name:   namespace,
+			Labels: map[string]string{"name": namespace, systemProjectIDLabel: "system"},
+		}}, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if existing.Labels[systemProjectIDLabel] != "" {
+		return nil
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": map[string]string{systemProjectIDLabel: "system"}}})
+	if err != nil {
+		return err
+	}
+	_, err = namespaces.Patch(ctx, namespace, types.MergePatchType, patch, metav1.PatchOptions{})
+	return err
+}
+
 // ensureObservabilityChart 安装或升级单个 chart。overrides 是用户覆盖值（点路径键）；
 // 升级时先继承已有 release 里的覆盖值，再应用本次传入的值。
 func ensureObservabilityChart(ctx context.Context, cluster string, spec chartSpec, loaded *chart.Chart, overrides map[string]any) error {
+	if err := ensureStackNamespace(ctx, cluster, spec.Namespace); err != nil {
+		return fmt.Errorf("准备 chart %s 命名空间 %s 失败: %w", spec.Name, spec.Namespace, err)
+	}
 	cfg, err := newStackHelmConfiguration(ctx, cluster, spec.Namespace)
 	if err != nil {
 		return err

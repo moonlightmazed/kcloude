@@ -167,7 +167,8 @@ func TestAlertmanagerSilenceRequestBuildsSafeMatchers(t *testing.T) {
 		t.Fatalf("payload times = %#v / %#v", payload["startsAt"], payload["endsAt"])
 	}
 	matchers := payload["matchers"].([]map[string]any)
-	wantMatchers := map[string]string{"alertname": "HighCPU", "cluster": "local", "namespace": "team-a", "pod": "api-0"}
+	// cluster 只用于定位 Alertmanager；告警默认没有 cluster 标签，不能成为匹配条件。
+	wantMatchers := map[string]string{"alertname": "HighCPU", "namespace": "team-a", "pod": "api-0"}
 	if len(matchers) != len(wantMatchers) {
 		t.Fatalf("matchers = %#v", matchers)
 	}
@@ -226,6 +227,10 @@ func TestAlertmanagerServiceProxyRequests(t *testing.T) {
 				if status != 0 {
 					return testHTTPResponse(req, status, `{"status":"error","error":"denied"}`), nil
 				}
+				// 与 Alertmanager 的真实路由一致：删除单个静默走 /api/v2/silence/{id}（单数），其余路径 404。
+				if req.Method == http.MethodDelete && !strings.HasSuffix(req.URL.Path, "/proxy/api/v2/silence/sil-1") {
+					return testHTTPResponse(req, http.StatusNotFound, `{"status":"error"}`), nil
+				}
 				if req.Method == http.MethodGet {
 					return testHTTPResponse(req, http.StatusOK, `[]`), nil
 				}
@@ -250,8 +255,11 @@ func TestAlertmanagerServiceProxyRequests(t *testing.T) {
 	if !strings.Contains(string(body), "sil-1") {
 		t.Fatalf("POST response = %s", body)
 	}
+	if _, err := alertmanagerRequest(ctx, clients, http.MethodDelete, "/api/v2/silence/sil-1", nil); err != nil {
+		t.Fatalf("DELETE silence: %v", err)
+	}
 	mu.Lock()
-	if len(methods) != 2 || methods[0] != http.MethodGet || methods[1] != http.MethodPost {
+	if len(methods) != 3 || methods[0] != http.MethodGet || methods[1] != http.MethodPost || methods[2] != http.MethodDelete {
 		t.Fatalf("methods = %#v", methods)
 	}
 	for i, path := range paths {
@@ -261,6 +269,9 @@ func TestAlertmanagerServiceProxyRequests(t *testing.T) {
 		if impersonatedUsers[i] != "alice" {
 			t.Fatalf("Impersonate-User[%d] = %q", i, impersonatedUsers[i])
 		}
+	}
+	if !strings.HasSuffix(paths[2], "/proxy/api/v2/silence/sil-1") {
+		t.Fatalf("DELETE path = %q, want the singular Alertmanager route", paths[2])
 	}
 	if !strings.Contains(bodies[1], "matchers") {
 		t.Fatalf("POST body = %q", bodies[1])
@@ -276,7 +287,7 @@ func TestAlertmanagerServiceProxyRequests(t *testing.T) {
 	mu.Lock()
 	failStatus = http.StatusNotFound
 	mu.Unlock()
-	if _, err := alertmanagerRequest(ctx, clients, http.MethodDelete, "/api/v2/silences/missing", nil); !apierrors.IsNotFound(err) {
+	if _, err := alertmanagerRequest(ctx, clients, http.MethodDelete, "/api/v2/silence/missing", nil); !apierrors.IsNotFound(err) {
 		t.Fatalf("404 error = %v", err)
 	}
 }
@@ -309,10 +320,14 @@ func TestAlertEventSilenceActionUsesAlertmanagerNotLocalOnly(t *testing.T) {
 	for _, matcher := range matchers {
 		names[matcher["name"].(string)] = true
 	}
-	for _, required := range []string{"alertname", "cluster", "namespace", "pod"} {
+	for _, required := range []string{"alertname", "namespace", "pod"} {
 		if !names[required] {
 			t.Fatalf("matchers missing %s: %#v", required, matchers)
 		}
+	}
+	// 事件的 cluster 是目标集群而不是告警标签，不能出现在匹配条件里，否则静默永远命中不了。
+	if names["cluster"] {
+		t.Fatalf("cluster must not be a silence matcher: %#v", matchers)
 	}
 	// 静默统一为 Alertmanager Silence：没有集群的事件不再做本地静默。
 	global := map[string]any{"id": "local-1", "rule": "HighCPU", "cluster": "", "status": "Firing"}
