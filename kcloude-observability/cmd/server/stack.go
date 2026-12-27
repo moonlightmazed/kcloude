@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	"helm.sh/helm/v3/pkg/release"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -34,6 +36,11 @@ import (
 const (
 	monitoringChartVersion = "106.0.0+up66.7.1-rancher.2"
 	loggingChartVersion    = "106.0.0+up4.10.0-rancher.1"
+	// rancher-alerting-drivers 提供 MS Teams、阿里云短信等第三方 webhook 驱动，按需安装。
+	alertingDriversChartVersion = "106.0.0"
+	// prom2teams 与 sachet 的 Service 名称由 chart 固定，Receiver 的 webhook 地址直接指向它们。
+	alertingDriversMSTeamsURL    = "http://rancher-alerting-drivers-prom2teams." + monitoringNamespace + ".svc:8089/v2/connector"
+	alertingDriversAlibabaSMSURL = "http://rancher-alerting-drivers-sachet." + monitoringNamespace + ".svc:9876/alert"
 
 	monitoringChartBaseURL = "https://charts.rancher.io/assets"
 	monitoringNamespace    = "cattle-monitoring-system"
@@ -52,6 +59,9 @@ var (
 
 	stackJobMu sync.Mutex
 	stackJobs  = map[string]stackJob{}
+
+	// observabilityComponents 是可按需安装的全部组件。
+	observabilityComponents = []string{"monitoring", "logging", "alerting-drivers"}
 )
 
 type chartSpec struct {
@@ -113,6 +123,10 @@ func observabilityChartSpecs(component string) ([]chartSpec, error) {
 			spec("rancher-logging-crd", loggingChartVersion, loggingNamespace),
 			spec("rancher-logging", loggingChartVersion, loggingNamespace),
 		}, nil
+	case "alerting-drivers":
+		return []chartSpec{
+			spec("rancher-alerting-drivers", alertingDriversChartVersion, monitoringNamespace),
+		}, nil
 	default:
 		return nil, fmt.Errorf("不支持的可观测性组件 %q", component)
 	}
@@ -120,7 +134,14 @@ func observabilityChartSpecs(component string) ([]chartSpec, error) {
 
 func monitoringChartValues() map[string]any {
 	values := map[string]any{
-		"prometheus-adapter":    map[string]any{"enabled": false},
+		// 与 Rancher 默认一致：通过 prometheus-adapter 提供 metrics.k8s.io（kubectl top 与 Pod 资源指标）。
+		"prometheus-adapter": map[string]any{
+			"enabled": true,
+			"prometheus": map[string]any{
+				"url":  "http://rancher-monitoring-prometheus." + monitoringNamespace + ".svc",
+				"port": 9090,
+			},
+		},
 		"thanosRuler":           map[string]any{"enabled": false},
 		"windowsMonitoring":     map[string]any{"enabled": false},
 		"rancherMonitoring":     map[string]any{"enabled": false},
@@ -223,6 +244,10 @@ func registerObservabilityStackRoutes(h *server.Hertz) {
 	h.GET("/api/observability/stacks", observabilityStacksHandler)
 	h.POST("/api/observability/stacks/install", observabilityStackActionHandler("install"))
 	h.POST("/api/observability/stacks/uninstall", observabilityStackActionHandler("uninstall"))
+	// 卸载组件后 CRD 默认保留；删除 CRD 会连带删除告警规则、日志流水线等自定义资源。
+	h.POST("/api/observability/stacks/remove-crds", observabilityStackActionHandler("remove-crds"))
+	// 修改组件的 chart 配置（目前为集群级默认通知 alertmanager.config）。
+	h.POST("/api/observability/stacks/configure", observabilityStackActionHandler("configure"))
 }
 
 func observabilityStacksHandler(ctx context.Context, c *app.RequestContext) {
@@ -242,7 +267,7 @@ func observabilityStacksHandler(ctx context.Context, c *app.RequestContext) {
 		failObservabilityRequest(c, err)
 		return
 	}
-	for _, component := range []string{"monitoring", "logging"} {
+	for _, component := range observabilityComponents {
 		if status, ok := stacks[component].(map[string]any); ok {
 			if job, exists := stackJobSnapshot(cluster, component); exists {
 				status["job"] = job
@@ -254,10 +279,8 @@ func observabilityStacksHandler(ctx context.Context, c *app.RequestContext) {
 
 func observabilityStackActionHandler(action string) app.HandlerFunc {
 	return func(ctx context.Context, c *app.RequestContext) {
-		if !middleware.IsAdminRequest(c) {
-			response.Fail(c, http.StatusForbidden, "只有平台管理员可以安装或卸载可观测性组件")
-			return
-		}
+		// 安装、卸载与删除 CRD 的权限由网关 RBAC 判定（monitoringstacks 的 update/delete），
+		// 与 Rancher 一致：集群所有者即可操作，不限于平台管理员。
 		body, err := decodeStackBody(c)
 		if err != nil {
 			response.Fail(c, http.StatusBadRequest, err.Error())
@@ -272,7 +295,16 @@ func observabilityStackActionHandler(action string) app.HandlerFunc {
 			response.Fail(c, http.StatusBadRequest, "缺少 cluster 或 component")
 			return
 		}
+		if action == "configure" && component == "all" {
+			response.Fail(c, http.StatusBadRequest, "修改配置需要指定具体组件")
+			return
+		}
 		version := mapString(body, "version", "")
+		overrides, err := stackOverridesFromBody(body)
+		if err != nil {
+			response.Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
 		components := []string{component}
 		if component == "all" {
 			components = []string{"monitoring", "logging"}
@@ -280,9 +312,8 @@ func observabilityStackActionHandler(action string) app.HandlerFunc {
 				response.Fail(c, http.StatusBadRequest, "component=all 不支持统一 version，请分别指定组件版本")
 				return
 			}
-		}
-		if component != "all" && component != "monitoring" && component != "logging" {
-			response.Fail(c, http.StatusBadRequest, "component 必须为 monitoring、logging 或 all")
+		} else if !slices.Contains(observabilityComponents, component) {
+			response.Fail(c, http.StatusBadRequest, "component 必须为 monitoring、logging、alerting-drivers 或 all")
 			return
 		}
 		requestCtx := observabilityRequestContext(ctx, c)
@@ -316,13 +347,27 @@ func observabilityStackActionHandler(action string) app.HandlerFunc {
 				return
 			}
 			jobs = append(jobs, job)
-			go runObservabilityStackJob(cluster, item, action, version, identity)
+			go runObservabilityStackJob(cluster, item, action, version, identity, overrides)
 		}
 		response.OK(c, map[string]any{
 			"status": "Pending",
 			"jobs":   jobs,
 		})
 	}
+}
+
+// stackOverridesFromBody 读取请求体中的 values：以点路径为键的用户覆盖值。
+func stackOverridesFromBody(body map[string]any) (map[string]any, error) {
+	raw, _ := body["values"].(map[string]any)
+	overrides := map[string]any{}
+	for key, value := range raw {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			return nil, fmt.Errorf("values 的键不能为空")
+		}
+		overrides[key] = value
+	}
+	return overrides, nil
 }
 
 func decodeStackBody(c *app.RequestContext) (map[string]any, error) {
@@ -396,16 +441,21 @@ func finishStackJob(cluster, component, action string, err error) {
 		job.Message = err.Error()
 	} else {
 		job.Status = "Succeeded"
-		if action == "install" {
+		switch action {
+		case "install":
 			job.Message = "组件安装完成"
-		} else {
-			job.Message = "组件卸载完成"
+		case "remove-crds":
+			job.Message = "CRD 删除完成"
+		case "configure":
+			job.Message = "组件配置已更新"
+		default:
+			job.Message = "组件卸载完成，命名空间与自定义资源已保留"
 		}
 	}
 	stackJobs[key] = job
 }
 
-func runObservabilityStackJob(cluster, component, action, version string, identity *middleware.RequestIdentity) {
+func runObservabilityStackJob(cluster, component, action, version string, identity *middleware.RequestIdentity, overrides map[string]any) {
 	ctx, cancel := context.WithTimeout(context.Background(), monitoringStackTimeout+time.Minute)
 	defer cancel()
 	if identity != nil {
@@ -414,7 +464,7 @@ func runObservabilityStackJob(cluster, component, action, version string, identi
 	var err error
 	switch action {
 	case "install":
-		if installErr := installObservabilityComponent(ctx, cluster, component, version); installErr != nil {
+		if installErr := installObservabilityComponent(ctx, cluster, component, version, overrides); installErr != nil {
 			err = installErr
 			break
 		}
@@ -431,6 +481,10 @@ func runObservabilityStackJob(cluster, component, action, version string, identi
 		}
 	case "uninstall":
 		err = uninstallObservabilityComponent(ctx, cluster, component)
+	case "remove-crds":
+		err = removeObservabilityCRDs(ctx, cluster, component)
+	case "configure":
+		err = configureObservabilityComponent(ctx, cluster, component, overrides)
 	default:
 		err = fmt.Errorf("不支持的操作 %s", action)
 	}
@@ -452,15 +506,15 @@ func queryObservabilityStacksWithClients(ctx context.Context, clients *kubeclien
 	if clients == nil || clients.Kube == nil {
 		return nil, fmt.Errorf("Kubernetes 客户端不可用")
 	}
-	monitoring, err := queryComponentStatus(ctx, clients, "monitoring")
-	if err != nil {
-		return nil, err
+	stacks := map[string]any{}
+	for _, component := range observabilityComponents {
+		status, err := queryComponentStatus(ctx, clients, component)
+		if err != nil {
+			return nil, err
+		}
+		stacks[component] = status
 	}
-	logging, err := queryComponentStatus(ctx, clients, "logging")
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"monitoring": monitoring, "logging": logging}, nil
+	return stacks, nil
 }
 
 func queryComponentStatus(ctx context.Context, clients *kubeclient.Clients, component string) (map[string]any, error) {
@@ -480,13 +534,23 @@ func queryComponentStatus(ctx context.Context, clients *kubeclient.Clients, comp
 		"workloads":        []map[string]any{},
 		"ingestConfigured": false,
 		"error":            "",
+		"crdsInstalled":    false,
+		"releaseStatus":    "",
+		"userOverrides":    map[string]any{},
 	}
+	workloadSelector := ""
 	if component == "logging" {
 		namespace = loggingNamespace
 		releaseName = "rancher-logging"
 		requiredCRDs = map[string][]string{
 			"logging.banzaicloud.io/v1beta1": {"loggings", "flows", "clusterflows", "outputs", "clusteroutputs"},
 		}
+	} else if component == "alerting-drivers" {
+		// 驱动与 Monitoring 同在 cattle-monitoring-system，只统计属于驱动的两个工作负载。
+		namespace = monitoringNamespace
+		releaseName = "rancher-alerting-drivers"
+		requiredCRDs = nil
+		workloadSelector = "app.kubernetes.io/name in (prom2teams,sachet)"
 	}
 	present := map[string]bool{}
 	missing := make([]string, 0)
@@ -513,15 +577,22 @@ func queryComponentStatus(ctx context.Context, clients *kubeclient.Clients, comp
 		}
 	}
 	sort.Strings(missing)
-	installed := len(missing) == 0 && len(present) > 0
+	// 与 Rancher 一致：组件是否已安装以主 chart 的 Helm release 为准。
+	// 卸载组件后 CRD 会保留（crdsInstalled），但不再算作已安装。
+	version, releaseStatus, versionErr := helmReleaseVersion(ctx, clients.Kube, namespace, releaseName)
+	installed := versionErr == nil
+	// 没有 CRD 要求的组件（告警驱动）不适用该项。
+	crdsInstalled := len(requiredCRDs) == 0 || len(missing) == 0 && len(present) > 0
 	componentStatus["installed"] = installed
+	componentStatus["crdsInstalled"] = crdsInstalled
+	componentStatus["releaseStatus"] = releaseStatus
 	componentStatus["crds"] = map[string]any{
 		"present": present,
 		"missing": missing,
 	}
 
-	deploymentRows, deploymentErr := stackDeployments(ctx, clients.Kube, namespace)
-	workloadRows, statefulErr := stackWorkloads(ctx, clients.Kube, namespace, deploymentRows)
+	deploymentRows, deploymentErr := stackDeployments(ctx, clients.Kube, namespace, workloadSelector)
+	workloadRows, statefulErr := stackWorkloads(ctx, clients.Kube, namespace, workloadSelector, deploymentRows)
 	componentStatus["deployments"] = deploymentRows
 	componentStatus["workloads"] = workloadRows
 	allReady := installed && len(workloadRows) > 0
@@ -545,20 +616,26 @@ func queryComponentStatus(ctx context.Context, clients *kubeclient.Clients, comp
 		componentStatus["error"] = statusErr.Error()
 	}
 
-	version, _, versionErr := helmReleaseVersion(ctx, clients.Kube, namespace, releaseName)
 	if versionErr == nil {
 		componentStatus["version"] = version
+		componentStatus["userOverrides"] = helmReleaseUserOverrides(ctx, clients.Kube, namespace, releaseName)
 	} else if !apierrors.IsNotFound(versionErr) && componentStatus["error"] == "" {
 		componentStatus["error"] = versionErr.Error()
 	}
 	if component == "logging" {
 		componentStatus["ingestConfigured"] = loggingPipelineConfigured(ctx, clients)
 	}
+	if component == "alerting-drivers" {
+		// 与 Rancher Receiver 表单一致：驱动安装后 webhook 可直接使用这两个预设地址。
+		componentStatus["webhookPresets"] = map[string]any{
+			"msTeams": alertingDriversMSTeamsURL, "alibabaSMS": alertingDriversAlibabaSMSURL,
+		}
+	}
 	return componentStatus, nil
 }
 
-func stackDeployments(ctx context.Context, client kubernetes.Interface, namespace string) ([]map[string]any, error) {
-	list, err := client.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{})
+func stackDeployments(ctx context.Context, client kubernetes.Interface, namespace, selector string) ([]map[string]any, error) {
+	list, err := client.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return []map[string]any{}, nil
@@ -580,9 +657,10 @@ func stackDeployments(ctx context.Context, client kubernetes.Interface, namespac
 	return rows, nil
 }
 
-func stackWorkloads(ctx context.Context, client kubernetes.Interface, namespace string, deploymentRows []map[string]any) ([]map[string]any, error) {
+func stackWorkloads(ctx context.Context, client kubernetes.Interface, namespace, selector string, deploymentRows []map[string]any) ([]map[string]any, error) {
 	rows := append([]map[string]any{}, deploymentRows...)
-	statefulSets, err := client.AppsV1().StatefulSets(namespace).List(ctx, metav1.ListOptions{})
+	options := metav1.ListOptions{LabelSelector: selector}
+	statefulSets, err := client.AppsV1().StatefulSets(namespace).List(ctx, options)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return rows, err
 	}
@@ -598,7 +676,7 @@ func stackWorkloads(ctx context.Context, client kubernetes.Interface, namespace 
 			})
 		}
 	}
-	daemonSets, err := client.AppsV1().DaemonSets(namespace).List(ctx, metav1.ListOptions{})
+	daemonSets, err := client.AppsV1().DaemonSets(namespace).List(ctx, options)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return rows, err
 	}
@@ -614,14 +692,13 @@ func stackWorkloads(ctx context.Context, client kubernetes.Interface, namespace 
 	return rows, nil
 }
 
+// helmReleaseVersion 返回主 chart 当前 release 的 chart 版本与状态；release 不存在时返回 NotFound。
 func helmReleaseVersion(ctx context.Context, client kubernetes.Interface, namespace, releaseName string) (string, string, error) {
-	list, err := client.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "owner=helm,name=" + releaseName,
-	})
+	secret, found, err := latestHelmReleaseSecret(ctx, client, namespace, releaseName)
 	if err != nil {
 		return "", "", err
 	}
-	if len(list.Items) == 0 {
+	if !found {
 		return "", "", &apierrors.StatusError{ErrStatus: metav1.Status{
 			Status:  metav1.StatusFailure,
 			Code:    http.StatusNotFound,
@@ -629,37 +706,75 @@ func helmReleaseVersion(ctx context.Context, client kubernetes.Interface, namesp
 			Message: fmt.Sprintf("Helm release %s/%s 不存在", namespace, releaseName),
 		}}
 	}
+	version, status, _, decodeErr := decodeHelmRelease(secret)
+	if decodeErr != nil {
+		return "", "", decodeErr
+	}
+	return version, status, nil
+}
+
+// helmReleaseUserOverrides 返回主 chart release values 中记录的用户覆盖值。
+func helmReleaseUserOverrides(ctx context.Context, client kubernetes.Interface, namespace, releaseName string) map[string]any {
+	overrides := map[string]any{}
+	secret, found, err := latestHelmReleaseSecret(ctx, client, namespace, releaseName)
+	if err != nil || !found {
+		return overrides
+	}
+	_, _, config, err := decodeHelmRelease(secret)
+	if err != nil {
+		return overrides
+	}
+	return stackOverridesFromRelease(&release.Release{Config: config})
+}
+
+// latestHelmReleaseSecret 返回版本号最大的、可解析的 Helm release Secret。
+func latestHelmReleaseSecret(ctx context.Context, client kubernetes.Interface, namespace, releaseName string) (corev1.Secret, bool, error) {
+	list, err := client.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "owner=helm,name=" + releaseName,
+	})
+	if err != nil {
+		return corev1.Secret{}, false, err
+	}
+	if len(list.Items) == 0 {
+		return corev1.Secret{}, false, nil
+	}
 	sort.Slice(list.Items, func(i, j int) bool {
 		left, _ := strconv.Atoi(list.Items[i].Labels["version"])
 		right, _ := strconv.Atoi(list.Items[j].Labels["version"])
 		return left > right
 	})
+	var lastErr error
 	for _, secret := range list.Items {
-		version, status, decodeErr := decodeHelmReleaseSecret(secret)
-		if decodeErr == nil {
-			return version, status, nil
+		if _, _, _, decodeErr := decodeHelmRelease(secret); decodeErr == nil {
+			return secret, true, nil
+		} else {
+			lastErr = decodeErr
 		}
 	}
-	return "", "", fmt.Errorf("无法解析 Helm release %s/%s", namespace, releaseName)
+	if lastErr == nil {
+		lastErr = fmt.Errorf("无法解析 Helm release %s/%s", namespace, releaseName)
+	}
+	return corev1.Secret{}, false, lastErr
 }
 
-func decodeHelmReleaseSecret(secret corev1.Secret) (string, string, error) {
+func decodeHelmRelease(secret corev1.Secret) (string, string, map[string]any, error) {
 	encoded := strings.TrimSpace(string(secret.Data["release"]))
 	if encoded == "" {
-		return "", "", fmt.Errorf("Helm release Secret 缺少 release 数据")
+		return "", "", nil, fmt.Errorf("Helm release Secret 缺少 release 数据")
 	}
 	compressed, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return "", "", fmt.Errorf("解码 Helm release 失败: %w", err)
+		return "", "", nil, fmt.Errorf("解码 Helm release 失败: %w", err)
 	}
 	reader, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
-		return "", "", fmt.Errorf("解压 Helm release 失败: %w", err)
+		return "", "", nil, fmt.Errorf("解压 Helm release 失败: %w", err)
 	}
 	defer reader.Close()
 	var parsed struct {
-		Name string `json:"name"`
-		Info struct {
+		Name   string         `json:"name"`
+		Config map[string]any `json:"config"`
+		Info   struct {
 			Status string `json:"status"`
 		} `json:"info"`
 		Chart struct {
@@ -669,12 +784,12 @@ func decodeHelmReleaseSecret(secret corev1.Secret) (string, string, error) {
 		} `json:"chart"`
 	}
 	if err := json.NewDecoder(reader).Decode(&parsed); err != nil {
-		return "", "", fmt.Errorf("解析 Helm release 失败: %w", err)
+		return "", "", nil, fmt.Errorf("解析 Helm release 失败: %w", err)
 	}
 	if parsed.Name != "" && parsed.Name != secret.Labels["name"] {
-		return "", "", fmt.Errorf("Helm release Secret 名称不一致")
+		return "", "", nil, fmt.Errorf("Helm release Secret 名称不一致")
 	}
-	return parsed.Chart.Metadata.Version, parsed.Info.Status, nil
+	return parsed.Chart.Metadata.Version, parsed.Info.Status, parsed.Config, nil
 }
 
 func monitoringUIAccessClusterRole() *rbacv1.ClusterRole {

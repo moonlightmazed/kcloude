@@ -13,6 +13,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -34,6 +35,8 @@ type LiveResourceConfig struct {
 	Summary    func(object map[string]any, cluster string) map[string]any
 	WriteGuard LiveResourceWriteGuard
 	Redact     func(object map[string]any) map[string]any
+	// NotInstalledMessage 是目标集群缺少该资源类型对应的 CRD 时返回的提示；为空时使用通用提示。
+	NotInstalledMessage string
 }
 
 // RegisterLiveResource mounts list/get/create/update/delete routes for a
@@ -109,7 +112,7 @@ func liveResourceListHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			for _, itemNamespace := range namespaces {
 				part, listErr := clients.Dynamic.Resource(cfg.GVR).Namespace(itemNamespace).List(ctx, metav1.ListOptions{})
 				if listErr != nil {
-					failLiveKubeError(c, listErr)
+					failLiveKubeError(c, cfg.NotInstalledMessage, listErr)
 					return
 				}
 				combined = append(combined, part.Items...)
@@ -121,7 +124,7 @@ func liveResourceListHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			list, err = clients.Dynamic.Resource(cfg.GVR).List(ctx, metav1.ListOptions{})
 		}
 		if err != nil {
-			failLiveKubeError(c, err)
+			failLiveKubeError(c, cfg.NotInstalledMessage, err)
 			return
 		}
 		rows := make([]map[string]any, 0, len(list.Items))
@@ -316,7 +319,7 @@ func liveResourceCreateHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			object, err = clients.Dynamic.Resource(cfg.GVR).Create(ctx, object, metav1.CreateOptions{})
 		}
 		if err != nil {
-			failLiveKubeError(c, err)
+			failLiveKubeError(c, cfg.NotInstalledMessage, err)
 			return
 		}
 		auditLiveWrite(string(c.GetHeader(middleware.HeaderAuthUser)), cluster, "create", cfg.Resource, namespace, object.GetName(), cfg.Kind, "成功")
@@ -348,7 +351,7 @@ func liveResourceGetHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			object, err = clients.Dynamic.Resource(cfg.GVR).Get(ctx, name, metav1.GetOptions{})
 		}
 		if err != nil {
-			failLiveKubeError(c, err)
+			failLiveKubeError(c, cfg.NotInstalledMessage, err)
 			return
 		}
 		response.OK(c, liveResourceRow(cfg, object, cluster))
@@ -382,7 +385,7 @@ func liveResourceUpdateHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			existing, err = clients.Dynamic.Resource(cfg.GVR).Get(ctx, name, metav1.GetOptions{})
 		}
 		if err != nil {
-			failLiveKubeError(c, err)
+			failLiveKubeError(c, cfg.NotInstalledMessage, err)
 			return
 		}
 		preserveLiveResourceMetadata(desired, existing)
@@ -399,7 +402,7 @@ func liveResourceUpdateHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			desired, err = clients.Dynamic.Resource(cfg.GVR).Update(ctx, desired, metav1.UpdateOptions{})
 		}
 		if err != nil {
-			failLiveKubeError(c, err)
+			failLiveKubeError(c, cfg.NotInstalledMessage, err)
 			return
 		}
 		auditLiveWrite(string(c.GetHeader(middleware.HeaderAuthUser)), cluster, "update", cfg.Resource, namespace, name, cfg.Kind, "成功")
@@ -445,7 +448,7 @@ func liveResourceDeleteHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			existing, err = clients.Dynamic.Resource(cfg.GVR).Get(ctx, name, metav1.GetOptions{})
 		}
 		if err != nil {
-			failLiveKubeError(c, err)
+			failLiveKubeError(c, cfg.NotInstalledMessage, err)
 			return
 		}
 		if cfg.WriteGuard != nil {
@@ -460,7 +463,7 @@ func liveResourceDeleteHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			err = clients.Dynamic.Resource(cfg.GVR).Delete(ctx, name, metav1.DeleteOptions{})
 		}
 		if err != nil {
-			failLiveKubeError(c, err)
+			failLiveKubeError(c, cfg.NotInstalledMessage, err)
 			return
 		}
 		auditLiveWrite(string(c.GetHeader(middleware.HeaderAuthUser)), cluster, "delete", cfg.Resource, namespace, name, cfg.Kind, "成功")
@@ -468,7 +471,25 @@ func liveResourceDeleteHandler(cfg LiveResourceConfig) app.HandlerFunc {
 	}
 }
 
-func failLiveKubeError(c *app.RequestContext, err error) {
+// crdMissingError 判断错误是否因为目标集群没有安装该资源类型对应的 CRD。
+func crdMissingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if meta.IsNoMatchError(err) {
+		return true
+	}
+	return apierrors.IsNotFound(err) && strings.Contains(err.Error(), "could not find the requested resource")
+}
+
+func failLiveKubeError(c *app.RequestContext, notInstalled string, err error) {
+	if crdMissingError(err) {
+		if strings.TrimSpace(notInstalled) == "" {
+			notInstalled = "目标集群未安装该资源类型对应的 CRD，请先安装对应组件"
+		}
+		response.Fail(c, http.StatusPreconditionFailed, notInstalled)
+		return
+	}
 	if apierrors.IsNotFound(err) {
 		response.Fail(c, http.StatusNotFound, "资源不存在")
 		return

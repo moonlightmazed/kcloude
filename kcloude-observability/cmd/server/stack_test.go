@@ -74,7 +74,8 @@ func TestObservabilityChartSpecsPinRancherV211Versions(t *testing.T) {
 func TestObservabilityChartValuesUseKcloudeMinimalHAProfile(t *testing.T) {
 	monitoring := monitoringChartValues()
 	for key, want := range map[string]bool{
-		"prometheus-adapter": false,
+		// 与 Rancher 默认一致：启用 prometheus-adapter 提供 metrics.k8s.io。
+		"prometheus-adapter": true,
 		"thanosRuler":        false,
 		"windowsMonitoring":  false,
 		"rancherMonitoring":  false,
@@ -123,6 +124,16 @@ func TestMonitoringChartValuesAllowKubectlHookImageOverride(t *testing.T) {
 	}
 }
 
+func unreadyObjects() []runtime.Object {
+	return []runtime.Object{
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "rancher-monitoring-operator", Namespace: monitoringNamespace},
+			Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(1)},
+			Status:     appsv1.DeploymentStatus{ReadyReplicas: 0},
+		},
+	}
+}
+
 func TestQueryObservabilityStacksUsesRealCRDsAndWorkloads(t *testing.T) {
 	ctx := context.Background()
 
@@ -159,13 +170,7 @@ func TestQueryObservabilityStacksUsesRealCRDsAndWorkloads(t *testing.T) {
 		},
 	}
 
-	notReadyKube := k8sfake.NewSimpleClientset(
-		&appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: "rancher-monitoring-operator", Namespace: monitoringNamespace},
-			Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(1)},
-			Status:     appsv1.DeploymentStatus{ReadyReplicas: 0},
-		},
-	)
+	notReadyKube := k8sfake.NewSimpleClientset(unreadyObjects()...)
 	setDiscoveryResources(notReadyKube, discoveryResources)
 	notReady := &kubeclient.Clients{
 		Kube:    notReadyKube,
@@ -175,11 +180,36 @@ func TestQueryObservabilityStacksUsesRealCRDsAndWorkloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("not-ready query: %v", err)
 	}
-	if !status["monitoring"].(map[string]any)["installed"].(bool) {
-		t.Fatal("CRDs present should report installed=true")
+	// 与 Rancher 一致：只有 CRD 而没有主 chart 的 Helm release，不算已安装。
+	crdsOnly := status["monitoring"].(map[string]any)
+	if crdsOnly["installed"].(bool) {
+		t.Fatalf("CRDs present without Helm release must report installed=false: %#v", crdsOnly)
 	}
-	if status["monitoring"].(map[string]any)["ready"].(bool) {
+	if !crdsOnly["crdsInstalled"].(bool) {
+		t.Fatal("all CRDs present should report crdsInstalled=true")
+	}
+	if crdsOnly["ready"].(bool) {
 		t.Fatal("unready deployment must keep ready=false")
+	}
+
+	installedKube := k8sfake.NewSimpleClientset(append([]runtime.Object{
+		helmReleaseSecret("rancher-monitoring", monitoringNamespace, "rancher-monitoring", monitoringChartVersion),
+	}, unreadyObjects()...)...)
+	setDiscoveryResources(installedKube, discoveryResources)
+	installed := &kubeclient.Clients{
+		Kube:    installedKube,
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	status, err = queryObservabilityStacksWithClients(ctx, installed)
+	if err != nil {
+		t.Fatalf("installed query: %v", err)
+	}
+	installedStatus := status["monitoring"].(map[string]any)
+	if !installedStatus["installed"].(bool) || !installedStatus["crdsInstalled"].(bool) || installedStatus["ready"].(bool) {
+		t.Fatalf("release present but workload unready: %#v", installedStatus)
+	}
+	if installedStatus["releaseStatus"] != "deployed" {
+		t.Fatalf("releaseStatus = %v", installedStatus["releaseStatus"])
 	}
 
 	readyObjects := []runtime.Object{
@@ -373,5 +403,50 @@ func helmReleaseSecret(name, namespace, releaseName, version string) *corev1.Sec
 		Data: map[string][]byte{
 			"release": []byte(base64.StdEncoding.EncodeToString(compressed.Bytes())),
 		},
+	}
+}
+
+func TestAlertingDriversComponentIsOptionalAndScopedToItsWorkloads(t *testing.T) {
+	specs, err := observabilityChartSpecs("alerting-drivers")
+	if err != nil || len(specs) != 1 {
+		t.Fatalf("alerting-drivers specs = %#v err=%v", specs, err)
+	}
+	if specs[0].Name != "rancher-alerting-drivers" || specs[0].Version != alertingDriversChartVersion || specs[0].Namespace != monitoringNamespace {
+		t.Fatalf("alerting-drivers spec = %#v", specs[0])
+	}
+	values, err := stackValuesFor("rancher-alerting-drivers", "prod", nil)
+	if err != nil {
+		t.Fatalf("stackValuesFor: %v", err)
+	}
+	for _, driver := range []string{"prom2teams", "sachet"} {
+		entry, _ := values[driver].(map[string]any)
+		if enabled, _ := entry["enabled"].(bool); !enabled {
+			t.Fatalf("%s must be enabled by default", driver)
+		}
+	}
+	if err := removeObservabilityCRDs(context.Background(), "", "alerting-drivers"); err == nil {
+		t.Fatal("alerting-drivers has no CRD chart")
+	}
+
+	driver := readyDeployment("rancher-alerting-drivers-prom2teams", monitoringNamespace)
+	driver.Labels = map[string]string{"app.kubernetes.io/name": "prom2teams"}
+	driver.Spec.Template.Labels = map[string]string{"app.kubernetes.io/name": "prom2teams"}
+	unrelated := readyDeployment("rancher-monitoring-grafana", monitoringNamespace)
+	unrelated.Status.ReadyReplicas = 0
+	kube := k8sfake.NewSimpleClientset(
+		helmReleaseSecret("rancher-alerting-drivers", monitoringNamespace, "rancher-alerting-drivers", alertingDriversChartVersion),
+		driver, unrelated,
+	)
+	clients := &kubeclient.Clients{Kube: kube, Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())}
+	status, err := queryComponentStatus(context.Background(), clients, "alerting-drivers")
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if status["installed"] != true || status["ready"] != true || status["crdsInstalled"] != true {
+		t.Fatalf("alerting-drivers status = %#v", status)
+	}
+	presets, _ := status["webhookPresets"].(map[string]any)
+	if presets["msTeams"] != alertingDriversMSTeamsURL || presets["alibabaSMS"] != alertingDriversAlibabaSMSURL {
+		t.Fatalf("webhook presets = %#v", presets)
 	}
 }

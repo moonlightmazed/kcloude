@@ -24,8 +24,9 @@ func TestBindingSyncStatusDefersOfflineCluster(t *testing.T) {
 
 func TestKubernetesRoleForTemplateMapsNodeRoles(t *testing.T) {
 	cases := map[string]string{
-		"nodes-manage": "kcloude-nodes-manage",
-		"nodes-view":   "kcloude-nodes-view",
+		"nodes-manage":       "kcloude-nodes-manage",
+		"nodes-view":         "kcloude-nodes-view",
+		"monitoring-ui-view": "view",
 	}
 	for template, want := range cases {
 		got, err := kubernetesRoleForTemplate(template)

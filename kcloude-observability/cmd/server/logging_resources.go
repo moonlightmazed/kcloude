@@ -14,7 +14,6 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -47,38 +46,42 @@ var (
 
 func registerLoggingResourceRoutes(h *server.Hertz) {
 	flowConfig := kubeclient.LiveResourceConfig{
-		Module:     "observability",
-		Resource:   "log-flows",
-		GVR:        gvrLoggingFlows,
-		Kind:       "Flow",
-		Namespaced: true,
-		WriteGuard: loggingResourceWriteGuard,
+		Module:              "observability",
+		Resource:            "log-flows",
+		NotInstalledMessage: "Logging 组件未安装，无法管理日志采集与输出资源",
+		GVR:                 gvrLoggingFlows,
+		Kind:                "Flow",
+		Namespaced:          true,
+		WriteGuard:          loggingResourceWriteGuard,
 	}
 	outputConfig := kubeclient.LiveResourceConfig{
-		Module:     "observability",
-		Resource:   "log-outputs",
-		GVR:        gvrLoggingOutputs,
-		Kind:       "Output",
-		Namespaced: true,
-		WriteGuard: loggingResourceWriteGuard,
-		Redact:     redactLoggingObject,
+		Module:              "observability",
+		Resource:            "log-outputs",
+		NotInstalledMessage: "Logging 组件未安装，无法管理日志采集与输出资源",
+		GVR:                 gvrLoggingOutputs,
+		Kind:                "Output",
+		Namespaced:          true,
+		WriteGuard:          loggingResourceWriteGuard,
+		Redact:              redactLoggingObject,
 	}
 	clusterFlowConfig := kubeclient.LiveResourceConfig{
-		Module:     "observability",
-		Resource:   "cluster-log-flows",
-		GVR:        gvrLoggingClusterFlows,
-		Kind:       "ClusterFlow",
-		Namespaced: true,
-		WriteGuard: loggingResourceWriteGuard,
+		Module:              "observability",
+		Resource:            "cluster-log-flows",
+		NotInstalledMessage: "Logging 组件未安装，无法管理日志采集与输出资源",
+		GVR:                 gvrLoggingClusterFlows,
+		Kind:                "ClusterFlow",
+		Namespaced:          true,
+		WriteGuard:          loggingResourceWriteGuard,
 	}
 	clusterOutputConfig := kubeclient.LiveResourceConfig{
-		Module:     "observability",
-		Resource:   "cluster-log-outputs",
-		GVR:        gvrLoggingClusterOutputs,
-		Kind:       "ClusterOutput",
-		Namespaced: true,
-		WriteGuard: loggingResourceWriteGuard,
-		Redact:     redactLoggingObject,
+		Module:              "observability",
+		Resource:            "cluster-log-outputs",
+		NotInstalledMessage: "Logging 组件未安装，无法管理日志采集与输出资源",
+		GVR:                 gvrLoggingClusterOutputs,
+		Kind:                "ClusterOutput",
+		Namespaced:          true,
+		WriteGuard:          loggingResourceWriteGuard,
+		Redact:              redactLoggingObject,
 	}
 	for _, cfg := range []kubeclient.LiveResourceConfig{
 		flowConfig, outputConfig, clusterFlowConfig, clusterOutputConfig,
@@ -386,10 +389,7 @@ func loggingInstanceListHandler(ctx context.Context, c *app.RequestContext) {
 	}
 	list, err := clients.Dynamic.Resource(gvrLoggingInstances).List(requestCtx, metav1.ListOptions{})
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			response.List(c, []map[string]any{}, 0, 1, 0)
-			return
-		}
+		// 与其他实时资源一致：CRD 不存在说明 Logging 组件未安装，返回明确的前置条件错误。
 		failObservabilityRequest(c, err)
 		return
 	}

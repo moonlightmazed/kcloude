@@ -67,19 +67,13 @@ func TestAlertmanagerAlertToEventMapsLabelsStatusAndSilence(t *testing.T) {
 	}
 }
 
-func TestSyncAlertmanagerEventsCreatesUpdatesResolvesAndNotifiesOnce(t *testing.T) {
+func TestSyncAlertmanagerEventsCreatesUpdatesResolvesOnce(t *testing.T) {
 	ctx := context.Background()
 	store := newMemoryAlertEventStore()
 	now := time.Date(2026, 1, 2, 5, 0, 0, 0, time.UTC)
 	alert := sampleAlertmanagerAlert()
-	notifications := make([]string, 0)
-	notify := func(event map[string]any, title string) error {
-		notifications = append(notifications, title+":"+event["id"].(string))
-		return nil
-	}
-
 	created, updated, resolved, err := syncAlertmanagerEventsWithStore(
-		ctx, store, "local", []alertmanagerAlert{alert}, now, 5*time.Minute, notify,
+		ctx, store, "local", []alertmanagerAlert{alert}, now, 5*time.Minute,
 	)
 	if err != nil {
 		t.Fatalf("first sync: %v", err)
@@ -87,34 +81,31 @@ func TestSyncAlertmanagerEventsCreatesUpdatesResolvesAndNotifiesOnce(t *testing.
 	if created != 1 || updated != 0 || resolved != 0 {
 		t.Fatalf("first sync counts = %d/%d/%d", created, updated, resolved)
 	}
-	if len(notifications) != 1 || !strings.HasPrefix(notifications[0], "告警触发:") {
-		t.Fatalf("first notifications = %#v", notifications)
-	}
 	row := store.row("am-fp001-1767323045")
 	if row == nil || row["status"] != "Firing" || row["silenced"] != false {
 		t.Fatalf("stored firing event = %#v", row)
 	}
 
 	created, updated, resolved, err = syncAlertmanagerEventsWithStore(
-		ctx, store, "local", []alertmanagerAlert{alert}, now.Add(time.Minute), 5*time.Minute, notify,
+		ctx, store, "local", []alertmanagerAlert{alert}, now.Add(time.Minute), 5*time.Minute,
 	)
 	if err != nil {
 		t.Fatalf("repeat sync: %v", err)
 	}
-	if created != 0 || updated != 0 || resolved != 0 || len(notifications) != 1 {
-		t.Fatalf("repeat sync created=%d updated=%d resolved=%d notifications=%v", created, updated, resolved, notifications)
+	if created != 0 || updated != 0 || resolved != 0 {
+		t.Fatalf("repeat sync created=%d updated=%d resolved=%d", created, updated, resolved)
 	}
 
 	silenced := alert
 	silenced.Status.SilencedBy = []string{"silence-1"}
 	created, updated, resolved, err = syncAlertmanagerEventsWithStore(
-		ctx, store, "local", []alertmanagerAlert{silenced}, now.Add(2*time.Minute), 5*time.Minute, notify,
+		ctx, store, "local", []alertmanagerAlert{silenced}, now.Add(2*time.Minute), 5*time.Minute,
 	)
 	if err != nil {
 		t.Fatalf("silenced sync: %v", err)
 	}
-	if created != 0 || updated != 1 || resolved != 0 || len(notifications) != 1 {
-		t.Fatalf("silenced sync created=%d updated=%d resolved=%d notifications=%v", created, updated, resolved, notifications)
+	if created != 0 || updated != 1 || resolved != 0 {
+		t.Fatalf("silenced sync created=%d updated=%d resolved=%d", created, updated, resolved)
 	}
 	row = store.row("am-fp001-1767323045")
 	if row["status"] != "Silenced" || row["silenced"] != true {
@@ -122,7 +113,7 @@ func TestSyncAlertmanagerEventsCreatesUpdatesResolvesAndNotifiesOnce(t *testing.
 	}
 
 	_, _, resolved, err = syncAlertmanagerEventsWithStore(
-		ctx, store, "local", nil, now.Add(3*time.Minute), 5*time.Minute, notify,
+		ctx, store, "local", nil, now.Add(3*time.Minute), 5*time.Minute,
 	)
 	if err != nil {
 		t.Fatalf("short absence sync: %v", err)
@@ -132,26 +123,27 @@ func TestSyncAlertmanagerEventsCreatesUpdatesResolvesAndNotifiesOnce(t *testing.
 	}
 
 	_, _, resolved, err = syncAlertmanagerEventsWithStore(
-		ctx, store, "local", nil, now.Add(10*time.Minute), 5*time.Minute, notify,
+		ctx, store, "local", nil, now.Add(10*time.Minute), 5*time.Minute,
 	)
 	if err != nil {
 		t.Fatalf("resolve sync: %v", err)
 	}
-	if resolved != 1 || len(notifications) != 2 || !strings.HasPrefix(notifications[1], "告警恢复:") {
-		t.Fatalf("resolve result resolved=%d notifications=%v", resolved, notifications)
+	// 恢复只记录一次：平台不再发送通知，通知由 Alertmanager 负责。
+	if resolved != 1 {
+		t.Fatalf("resolve result resolved=%d", resolved)
 	}
 	row = store.row("am-fp001-1767323045")
 	if row["status"] != "Resolved" || row["firing"] != false || row["resolvedAt"] == "" {
 		t.Fatalf("resolved event = %#v", row)
 	}
 	_, _, resolved, err = syncAlertmanagerEventsWithStore(
-		ctx, store, "local", nil, now.Add(11*time.Minute), 5*time.Minute, notify,
+		ctx, store, "local", nil, now.Add(11*time.Minute), 5*time.Minute,
 	)
 	if err != nil {
 		t.Fatalf("repeat resolve sync: %v", err)
 	}
-	if resolved != 0 || len(notifications) != 2 {
-		t.Fatalf("repeat resolve resolved=%d notifications=%v", resolved, notifications)
+	if resolved != 0 {
+		t.Fatalf("repeat resolve resolved=%d", resolved)
 	}
 }
 
@@ -322,18 +314,15 @@ func TestAlertEventSilenceActionUsesAlertmanagerNotLocalOnly(t *testing.T) {
 			t.Fatalf("matchers missing %s: %#v", required, matchers)
 		}
 	}
-	global := map[string]any{"id": "local-1", "rule": "HighCPU", "cluster": "全局", "status": "Firing"}
-	localUpdated, err := silenceEventWithCreator(
+	// 静默统一为 Alertmanager Silence：没有集群的事件不再做本地静默。
+	global := map[string]any{"id": "local-1", "rule": "HighCPU", "cluster": "", "status": "Firing"}
+	if _, err := silenceEventWithCreator(
 		context.Background(), nil, global, time.Hour, "alice", now, creator,
-	)
-	if err != nil {
-		t.Fatalf("local silence: %v", err)
+	); err == nil {
+		t.Fatal("event without cluster must not be silenced locally")
 	}
 	if created != 1 {
-		t.Fatalf("global event must not call Alertmanager, created=%d", created)
-	}
-	if localUpdated["status"] != "Resolved" || localUpdated["silencedUntil"] == "" {
-		t.Fatalf("local compatibility silence = %#v", localUpdated)
+		t.Fatalf("event without cluster must not call Alertmanager, created=%d", created)
 	}
 }
 

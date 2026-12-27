@@ -12,10 +12,7 @@ import (
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
-	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached/memory"
@@ -140,7 +137,9 @@ func downloadObservabilityChart(ctx context.Context, spec chartSpec) (*chart.Cha
 	return loaded, nil
 }
 
-func ensureObservabilityChart(ctx context.Context, cluster string, spec chartSpec, loaded *chart.Chart, values map[string]any) error {
+// ensureObservabilityChart 安装或升级单个 chart。overrides 是用户覆盖值（点路径键）；
+// 升级时先继承已有 release 里的覆盖值，再应用本次传入的值。
+func ensureObservabilityChart(ctx context.Context, cluster string, spec chartSpec, loaded *chart.Chart, overrides map[string]any) error {
 	cfg, err := newStackHelmConfiguration(ctx, cluster, spec.Namespace)
 	if err != nil {
 		return err
@@ -150,6 +149,10 @@ func ensureObservabilityChart(ctx context.Context, cluster string, spec chartSpe
 		return fmt.Errorf("读取 chart %s 历史失败: %w", spec.Name, err)
 	}
 	if len(history) == 0 {
+		values, err := stackValuesFor(spec.Name, cluster, overrides)
+		if err != nil {
+			return err
+		}
 		install := action.NewInstall(cfg)
 		install.ReleaseName = spec.Name
 		install.Namespace = spec.Namespace
@@ -161,6 +164,10 @@ func ensureObservabilityChart(ctx context.Context, cluster string, spec chartSpe
 			return fmt.Errorf("安装 chart %s 失败: %w", spec.Name, err)
 		}
 		return nil
+	}
+	values, err := stackValuesFor(spec.Name, cluster, mergeStackOverrides(stackOverridesFromRelease(history[0]), overrides))
+	if err != nil {
+		return err
 	}
 	upgrade := action.NewUpgrade(cfg)
 	upgrade.Namespace = spec.Namespace
@@ -179,7 +186,8 @@ func isHelmReleaseNotFound(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "release: not found")
 }
 
-func installObservabilityComponent(ctx context.Context, cluster, component, version string) error {
+// installObservabilityComponent 安装或升级组件的全部 chart（CRD chart 在前，主 chart 在后）。
+func installObservabilityComponent(ctx context.Context, cluster, component, version string, overrides map[string]any) error {
 	specs, err := observabilityChartSpecs(component)
 	if err != nil {
 		return err
@@ -195,129 +203,38 @@ func installObservabilityComponent(ctx context.Context, cluster, component, vers
 		if err != nil {
 			return err
 		}
-		var values map[string]any
-		switch spec.Name {
-		case "rancher-monitoring":
-			values = monitoringChartValues()
-		case "rancher-logging":
-			values = loggingChartValues()
-		}
-		if err := ensureObservabilityChart(ctx, cluster, spec, loaded, values); err != nil {
+		if err := ensureObservabilityChart(ctx, cluster, spec, loaded, overrides); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func uninstallObservabilityComponent(ctx context.Context, cluster, component string) error {
+// configureObservabilityComponent 更新组件主 chart 的用户覆盖值（例如集群级默认通知），
+// 以 Helm upgrade 生效，组件必须已经安装。
+func configureObservabilityComponent(ctx context.Context, cluster, component string, overrides map[string]any) error {
 	specs, err := observabilityChartSpecs(component)
 	if err != nil {
 		return err
 	}
-	if len(specs) == 0 {
-		return fmt.Errorf("组件 %s 没有可卸载的 chart", component)
+	main := specs[len(specs)-1]
+	if err := sanitizeStackOverrides(main.Name, overrides); err != nil {
+		return err
 	}
-	namespace := specs[0].Namespace
-	cfg, err := newStackHelmConfiguration(ctx, cluster, namespace)
+	cfg, err := newStackHelmConfiguration(ctx, cluster, main.Namespace)
 	if err != nil {
 		return err
 	}
-	// specs 顺序为 CRD、主 chart；卸载必须先主 chart 后 CRD。
-	for i := len(specs) - 1; i >= 0; i-- {
-		spec := specs[i]
-		if strings.HasSuffix(spec.Name, "-crd") {
-			if err := prepareObservabilityCRDUninstall(ctx, cluster, component); err != nil {
-				return err
-			}
-		}
-		uninstall := action.NewUninstall(cfg)
-		uninstall.Wait = true
-		uninstall.Timeout = monitoringStackTimeout
-		uninstall.IgnoreNotFound = true
-		uninstall.Description = "Uninstalled by Kcloude Observability"
-		if _, err := uninstall.Run(spec.Name); err != nil {
-			return fmt.Errorf("卸载 chart %s 失败: %w", spec.Name, err)
-		}
+	history, err := action.NewHistory(cfg).Run(main.Name)
+	if err != nil && !isHelmReleaseNotFound(err) {
+		return fmt.Errorf("读取 chart %s 历史失败: %w", main.Name, err)
 	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
+	if len(history) == 0 {
+		return fmt.Errorf("%s 组件未安装，请先安装再修改配置", component)
+	}
+	loaded, err := downloadObservabilityChart(ctx, main)
 	if err != nil {
 		return err
 	}
-	if _, err := clients.Kube.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{}); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
-	if err := ensureObservabilityNamespaceEmpty(ctx, clients, namespace); err != nil {
-		return err
-	}
-	if err := clients.Kube.CoreV1().Namespaces().Delete(ctx, namespace, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("删除可观测性系统 Namespace %s 失败: %w", namespace, err)
-	}
-	return nil
-}
-
-func ensureObservabilityNamespaceEmpty(ctx context.Context, clients *kubeclient.Clients, namespace string) error {
-	pods, err := clients.Kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if pods != nil && len(pods.Items) > 0 {
-		return fmt.Errorf("组件已卸载，但 Namespace %s 仍有 %d 个 Pod，未自动删除命名空间", namespace, len(pods.Items))
-	}
-	claims, err := clients.Kube.CoreV1().PersistentVolumeClaims(namespace).List(ctx, metav1.ListOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if claims != nil && len(claims.Items) > 0 {
-		return fmt.Errorf("组件已卸载，但 Namespace %s 仍有 %d 个 PVC，未自动删除命名空间", namespace, len(claims.Items))
-	}
-	return nil
-}
-
-func prepareObservabilityCRDUninstall(ctx context.Context, cluster, component string) error {
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-	if err != nil {
-		return err
-	}
-	apiExtensions, err := apiextensionsclient.NewForConfig(clients.RestConfig)
-	if err != nil {
-		return fmt.Errorf("创建 CRD 客户端失败: %w", err)
-	}
-	groupSuffix := ".monitoring.coreos.com"
-	if component == "logging" {
-		groupSuffix = ".logging.banzaicloud.io"
-	}
-	list, err := apiExtensions.ApiextensionsV1().CustomResourceDefinitions().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("列出 CRD 失败: %w", err)
-	}
-	for i := range list.Items {
-		crd := &list.Items[i]
-		if !strings.HasSuffix(crd.Name, groupSuffix) {
-			continue
-		}
-		remaining := removeCRDCleanupFinalizer(crd.Finalizers)
-		if len(remaining) == len(crd.Finalizers) {
-			continue
-		}
-		copy := crd.DeepCopy()
-		copy.Finalizers = remaining
-		if _, err := apiExtensions.ApiextensionsV1().CustomResourceDefinitions().Update(ctx, copy, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("清理 CRD %s finalizer 失败: %w", crd.Name, err)
-		}
-	}
-	return nil
-}
-
-func removeCRDCleanupFinalizer(finalizers []string) []string {
-	out := make([]string, 0, len(finalizers))
-	for _, finalizer := range finalizers {
-		if finalizer == "customresourcecleanup.apiextensions.k8s.io" {
-			continue
-		}
-		out = append(out, finalizer)
-	}
-	return out
+	return ensureObservabilityChart(ctx, cluster, main, loaded, overrides)
 }

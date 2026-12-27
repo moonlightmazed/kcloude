@@ -117,6 +117,7 @@ func TestObservabilityPermissionMapping(t *testing.T) {
 		{http.MethodGet, "/api/observability/stacks", "monitoringstacks", "list", ScopeCluster},
 		{http.MethodPost, "/api/observability/stacks/install", "monitoringstacks", "update", ScopeCluster},
 		{http.MethodPost, "/api/observability/stacks/uninstall", "monitoringstacks", "delete", ScopeCluster},
+		{http.MethodPost, "/api/observability/stacks/remove-crds", "monitoringstacks", "delete", ScopeCluster},
 		{http.MethodGet, "/api/observability/monitoring/query", "monitoringqueries", "get", ScopeProject},
 		{http.MethodGet, "/api/observability/monitoring/query_range", "monitoringqueries", "get", ScopeProject},
 		{http.MethodGet, "/api/observability/monitoring/overview", "monitoringqueries", "get", ScopeProject},
@@ -133,6 +134,8 @@ func TestObservabilityPermissionMapping(t *testing.T) {
 		{http.MethodGet, "/api/observability/cluster-log-flows", "clusterloggingflows", "list", ScopeCluster},
 		{http.MethodPost, "/api/observability/cluster-log-outputs", "clusterloggingoutputs", "create", ScopeCluster},
 		{http.MethodGet, "/api/observability/events", "events", "list", ScopeProject},
+		{http.MethodPost, "/api/observability/stacks/configure", "monitoringstacks", "update", ScopeCluster},
+		{http.MethodPost, "/api/observability/grafana/ticket", "monitoringqueries", "get", ScopeProject},
 	}
 	for _, tc := range cases {
 		got := PermissionForRequest(tc.method, tc.path)
@@ -369,5 +372,66 @@ func TestLegacyVerbCompatibility(t *testing.T) {
 	}
 	if !verbAllowedForLegacy("read", "list") {
 		t.Fatal("viewer 应允许 list")
+	}
+}
+
+func TestUnknownModuleDefaultsToDeny(t *testing.T) {
+	if got := PermissionForRequest(http.MethodGet, "/api/unregistered-module/things"); got.Scope != ScopeUnknown {
+		t.Fatalf("未登记模块的作用域 = %q，应为 %q", got.Scope, ScopeUnknown)
+	}
+	// 已登记的模块都必须有明确的作用域，不能落到默认拒绝。
+	for module := range knownAPIModules {
+		got := PermissionForRequest(http.MethodGet, "/api/"+module+"/sample")
+		if got.Scope == ScopeUnknown || got.Scope == "" {
+			t.Errorf("已登记模块 %s 的作用域为 %q", module, got.Scope)
+		}
+	}
+	if got := PermissionForRequest(http.MethodGet, "/api/auth/providers"); got.Scope != ScopeGlobal {
+		t.Fatalf("auth 模块作用域 = %q", got.Scope)
+	}
+	// 实际存在的全部 API 模块都要登记，防止已有接口被误拒。
+	real := []string{
+		"observability", "auth", "fleet", "cluster", "security", "workload", "k8s",
+		"system", "config", "operation", "overview", "storage", "network", "ops", "delivery",
+	}
+	for _, module := range real {
+		if !knownAPIModules[module] {
+			t.Errorf("现有模块 %s 未登记", module)
+		}
+	}
+}
+
+func TestMonitoringReadAccessForClusterMemberAndMonitoringUIView(t *testing.T) {
+	templates := map[string]RoleTemplate{}
+	for _, role := range DefaultRoleTemplates() {
+		templates[role.Name] = role
+	}
+	member, ok := templates["cluster-member"]
+	if !ok {
+		t.Fatal("缺少内置角色 cluster-member")
+	}
+	view, ok := templates["monitoring-ui-view"]
+	if !ok {
+		t.Fatal("缺少内置角色 monitoring-ui-view")
+	}
+	if view.Context != ContextCluster || !view.Builtin {
+		t.Fatalf("monitoring-ui-view 应为内置的集群角色: %+v", view)
+	}
+	for _, resource := range monitoringReadResources {
+		if !matchesRule(member.Rules, resource, "get") {
+			t.Errorf("cluster-member 应可读取 %s", resource)
+		}
+		if !matchesRule(view.Rules, resource, "get") {
+			t.Errorf("monitoring-ui-view 应可读取 %s", resource)
+		}
+	}
+	// 只读：集群成员不能安装组件、写规则或创建静默。
+	for _, resource := range []string{"monitoringstacks", "prometheusrules", "alertmanagerconfigs"} {
+		if matchesRule(member.Rules, resource, "create") || matchesRule(member.Rules, resource, "update") || matchesRule(member.Rules, resource, "delete") {
+			t.Errorf("cluster-member 不应写 %s", resource)
+		}
+	}
+	if matchesRule(member.Rules, "alertmanagersilences", "create") {
+		t.Error("cluster-member 不应创建静默")
 	}
 }

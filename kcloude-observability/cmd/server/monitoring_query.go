@@ -14,6 +14,8 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"kcloude/kcloude-common/config"
 	kubeclient "kcloude/kcloude-common/k8s"
@@ -147,7 +149,47 @@ func monitoringOverviewHandler(ctx context.Context, c *app.RequestContext) {
 		failObservabilityRequest(c, err)
 		return
 	}
+	// namespace / pod 参数把排名表收窄到某个命名空间或工作负载（例如工作负载详情页的 Pod 资源指标）。
+	namespace := strings.TrimSpace(string(c.Query("namespace")))
+	pod := strings.TrimSpace(string(c.Query("pod")))
+	if namespace != "" || pod != "" {
+		overview["namespaces"] = filterOverviewRows(overview["namespaces"], "name", namespace)
+		overview["workloads"] = filterOverviewWorkloads(overview["workloads"], namespace, pod)
+		overview["namespaceFilter"] = namespace
+		overview["podFilter"] = pod
+	}
 	response.OK(c, overview)
+}
+
+func filterOverviewRows(raw any, key, value string) any {
+	rows, _ := raw.([]map[string]any)
+	if value == "" {
+		return rows
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		if text, _ := row[key].(string); text == value {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func filterOverviewWorkloads(raw any, namespace, pod string) any {
+	rows, _ := raw.([]map[string]any)
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		rowNamespace, _ := row["namespace"].(string)
+		rowPod, _ := row["pod"].(string)
+		if namespace != "" && rowNamespace != namespace {
+			continue
+		}
+		if pod != "" && rowPod != pod {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out
 }
 
 func queryKubernetesPrometheus(ctx context.Context, clients *kubeclient.Clients, path string, params map[string]string) ([]byte, error) {
@@ -213,48 +255,68 @@ func prometheusQueryRange(ctx context.Context, clients *kubeclient.Clients, expr
 }
 
 func prometheusAPIRequest(ctx context.Context, clients *kubeclient.Clients, path string, params url.Values) ([]byte, error) {
-	if external := strings.TrimSpace(config.Get("PROMETHEUS_URL", "")); external != "" {
-		base, err := url.Parse(strings.TrimRight(external, "/"))
-		if err != nil || base.Scheme == "" || base.Host == "" {
-			return nil, fmt.Errorf("PROMETHEUS_URL 无效")
-		}
-		if base.User != nil {
-			return nil, fmt.Errorf("PROMETHEUS_URL 不允许包含用户名或密码")
-		}
-		base.Path = strings.TrimRight(base.Path, "/") + path
-		base.RawQuery = params.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
-		if err != nil {
-			return nil, fmt.Errorf("构造 Prometheus 查询失败")
-		}
-		resp, err := prometheusHTTPClient.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("请求 Prometheus 失败: %w", err)
-		}
-		defer resp.Body.Close()
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-		if readErr != nil {
-			return nil, fmt.Errorf("读取 Prometheus 响应失败: %w", readErr)
-		}
-		if resp.StatusCode >= 300 {
-			var failure struct {
-				Status string `json:"status"`
-				Error  string `json:"error"`
+	// 集群内 Monitoring 自带的 Prometheus 优先；只有它不可用（组件未安装）且配置了
+	// PROMETHEUS_URL 时，才回退到外部 Prometheus。
+	if clients != nil && clients.Kube != nil {
+		proxyParams := map[string]string{}
+		for key, values := range params {
+			if len(values) > 0 {
+				proxyParams[key] = values[0]
 			}
-			if json.Unmarshal(body, &failure) == nil && failure.Status == "error" && strings.TrimSpace(failure.Error) != "" {
-				return nil, fmt.Errorf("Prometheus 查询失败: %s", strings.TrimSpace(failure.Error))
-			}
-			return nil, fmt.Errorf("Prometheus 返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		return body, nil
-	}
-	proxyParams := map[string]string{}
-	for key, values := range params {
-		if len(values) > 0 {
-			proxyParams[key] = values[0]
+		body, err := queryKubernetesPrometheus(ctx, clients, path, proxyParams)
+		if err == nil {
+			return body, nil
 		}
+		if external := externalPrometheusURL(); external != "" && apierrors.IsNotFound(err) {
+			return externalPrometheusRequest(ctx, external, path, params)
+		}
+		return nil, err
 	}
-	return queryKubernetesPrometheus(ctx, clients, path, proxyParams)
+	if external := externalPrometheusURL(); external != "" {
+		return externalPrometheusRequest(ctx, external, path, params)
+	}
+	return nil, fmt.Errorf("Monitoring 组件未安装，且未配置 PROMETHEUS_URL")
+}
+
+func externalPrometheusURL() string {
+	return strings.TrimRight(strings.TrimSpace(config.Get("PROMETHEUS_URL", "")), "/")
+}
+
+func externalPrometheusRequest(ctx context.Context, external, path string, params url.Values) ([]byte, error) {
+	base, err := url.Parse(external)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return nil, fmt.Errorf("PROMETHEUS_URL 无效")
+	}
+	if base.User != nil {
+		return nil, fmt.Errorf("PROMETHEUS_URL 不允许包含用户名或密码")
+	}
+	base.Path = strings.TrimRight(base.Path, "/") + path
+	base.RawQuery = params.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("构造 Prometheus 查询失败")
+	}
+	resp, err := prometheusHTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求 Prometheus 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if readErr != nil {
+		return nil, fmt.Errorf("读取 Prometheus 响应失败: %w", readErr)
+	}
+	if resp.StatusCode >= 300 {
+		var failure struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		}
+		if json.Unmarshal(body, &failure) == nil && failure.Status == "error" && strings.TrimSpace(failure.Error) != "" {
+			return nil, fmt.Errorf("Prometheus 查询失败: %s", strings.TrimSpace(failure.Error))
+		}
+		return nil, fmt.Errorf("Prometheus 返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return body, nil
 }
 
 func parsePromQLResponse(body []byte) (promQLResult, error) {
@@ -462,17 +524,26 @@ func monitoringOverviewWithClients(ctx context.Context, clients *kubeclient.Clie
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(config.Get("PROMETHEUS_URL", "")) == "" {
-		if clients == nil || clients.Kube == nil {
-			return nil, fmt.Errorf("Kubernetes 客户端不可用")
-		}
+	source := "in-cluster"
+	switch {
+	case clients != nil && clients.Kube != nil:
 		status, statusErr := queryComponentStatus(ctx, clients, "monitoring")
 		if statusErr != nil {
 			return nil, fmt.Errorf("读取 Monitoring 组件状态失败: %w", statusErr)
 		}
 		if installed, _ := status["installed"].(bool); !installed {
-			return nil, fmt.Errorf("Monitoring 组件未安装，请先通过可观测性堆栈安装")
+			if externalPrometheusURL() == "" {
+				return nil, fmt.Errorf("Monitoring 组件未安装，请先通过可观测性堆栈安装；或配置 PROMETHEUS_URL 接入外部 Prometheus")
+			}
+			source = "external"
 		}
+	case externalPrometheusURL() != "":
+		source = "external"
+	default:
+		return nil, fmt.Errorf("Monitoring 组件未安装，且未配置 PROMETHEUS_URL")
+	}
+	if restricted {
+		return projectMonitoringOverview(ctx, clients, rangeRaw, duration, namespaces, source)
 	}
 	queries := map[string]string{
 		"cpuPercent":          `100 * (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m])))`,
@@ -494,31 +565,14 @@ func monitoringOverviewWithClients(ctx context.Context, clients *kubeclient.Clie
 		}
 		results[key] = filterPrometheusResultForNamespaces(result, namespaces, restricted)
 	}
-	resourceMetricSource := "usage"
-	fallbackQueries := map[string]string{
-		"namespaceCPU":    `sum by (namespace) (kube_pod_container_resource_requests{resource="cpu"})`,
-		"namespaceMemory": `sum by (namespace) (kube_pod_container_resource_requests{resource="memory"})`,
-		"workloadCPU":     `sum by (namespace, pod) (kube_pod_container_resource_requests{resource="cpu"})`,
-		"workloadMemory":  `sum by (namespace, pod) (kube_pod_container_resource_requests{resource="memory"})`,
-	}
-	for key, expr := range fallbackQueries {
-		if len(results[key].Series) > 0 {
-			continue
-		}
-		result, queryErr := prometheusQuery(ctx, clients, expr, time.Time{})
-		if queryErr != nil {
-			return nil, fmt.Errorf("查询监控资源请求指标 %s 失败: %w", key, queryErr)
-		}
-		results[key] = filterPrometheusResultForNamespaces(result, namespaces, restricted)
-		resourceMetricSource = "requests"
-	}
+	resourceMetricSource, results := withResourceRequestFallback(ctx, clients, results, namespaces, restricted)
 	kpis := map[string]any{
-		"cpuPercent":          promQLScalarValue(results["cpuPercent"]),
-		"memoryPercent":       promQLScalarValue(results["memoryPercent"]),
-		"diskPercent":         promQLScalarValue(results["diskPercent"]),
-		"networkReceiveBytes": promQLScalarValue(results["networkReceiveBytes"]),
-		"nodes":               promQLScalarValue(results["nodes"]),
-		"pods":                promQLScalarValue(results["pods"]),
+		"cpuPercent":          promQLKPIValue(results["cpuPercent"]),
+		"memoryPercent":       promQLKPIValue(results["memoryPercent"]),
+		"diskPercent":         promQLKPIValue(results["diskPercent"]),
+		"networkReceiveBytes": promQLKPIValue(results["networkReceiveBytes"]),
+		"nodes":               promQLKPIValue(results["nodes"]),
+		"pods":                promQLKPIValue(results["pods"]),
 	}
 	step := duration / 60
 	if step < time.Minute {
@@ -542,6 +596,136 @@ func monitoringOverviewWithClients(ctx context.Context, clients *kubeclient.Clie
 		series = filterPrometheusResultForNamespaces(series, namespaces, restricted)
 		sparklines[item.key] = firstRangeValues(series)
 	}
+	namespaceRows, workloadRows := buildOverviewTables(results)
+	overview := map[string]any{
+		"available":            true,
+		"source":               source,
+		"restricted":           false,
+		"range":                rangeRaw,
+		"kpis":                 kpis,
+		"sparklines":           sparklines,
+		"namespaces":           namespaceRows,
+		"workloads":            workloadRows,
+		"resourceMetricSource": resourceMetricSource,
+	}
+	if clients != nil {
+		if components, statusErr := queryObservabilityStacksWithClients(ctx, clients); statusErr == nil {
+			overview["components"] = components
+		}
+	}
+	return overview, nil
+}
+
+// withResourceRequestFallback 在使用量指标缺失时，改用资源请求量并返回实际使用的来源。
+func withResourceRequestFallback(ctx context.Context, clients *kubeclient.Clients, results map[string]promQLResult, namespaces map[string]bool, restricted bool) (string, map[string]promQLResult) {
+	resourceMetricSource := "usage"
+	fallbackQueries := map[string]string{
+		"namespaceCPU":    `sum by (namespace) (kube_pod_container_resource_requests{resource="cpu"})`,
+		"namespaceMemory": `sum by (namespace) (kube_pod_container_resource_requests{resource="memory"})`,
+		"workloadCPU":     `sum by (namespace, pod) (kube_pod_container_resource_requests{resource="cpu"})`,
+		"workloadMemory":  `sum by (namespace, pod) (kube_pod_container_resource_requests{resource="memory"})`,
+	}
+	merged := map[string]promQLResult{}
+	for key, result := range results {
+		merged[key] = result
+	}
+	for key, expr := range fallbackQueries {
+		if len(results[key].Series) > 0 {
+			continue
+		}
+		result, queryErr := prometheusQuery(ctx, clients, expr, time.Time{})
+		if queryErr != nil {
+			continue
+		}
+		merged[key] = filterPrometheusResultForNamespaces(result, namespaces, restricted)
+		resourceMetricSource = "requests"
+	}
+	return resourceMetricSource, merged
+}
+
+// projectMonitoringOverview 为 Project 受限用户返回 Project 范围内的指标。
+// 节点、磁盘、网络等集群级指标没有命名空间标签，无法证明落在 Project 范围内，
+// 因此返回 null 并通过 unavailable 说明，而不是伪装成 0。
+func projectMonitoringOverview(ctx context.Context, clients *kubeclient.Clients, rangeRaw string, duration time.Duration, namespaces map[string]bool, source string) (map[string]any, error) {
+	selector := prometheusNamespaceSelector(namespaces)
+	if selector == "" {
+		return nil, fmt.Errorf("当前账号尚未绑定任何命名空间")
+	}
+	queries := map[string]string{
+		"projectCPU":           fmt.Sprintf(`sum(rate(container_cpu_usage_seconds_total{namespace=~"%s", container!=""}[5m]))`, selector),
+		"projectMemory":        fmt.Sprintf(`sum(container_memory_working_set_bytes{namespace=~"%s", container!=""})`, selector),
+		"projectCPURequest":    fmt.Sprintf(`sum(kube_pod_container_resource_requests{namespace=~"%s", resource="cpu"})`, selector),
+		"projectMemoryRequest": fmt.Sprintf(`sum(kube_pod_container_resource_requests{namespace=~"%s", resource="memory"})`, selector),
+		"projectPods":          fmt.Sprintf(`count(kube_pod_info{namespace=~"%s"})`, selector),
+		"namespaceCPU":         fmt.Sprintf(`sum by (namespace) (rate(container_cpu_usage_seconds_total{namespace=~"%s", namespace!=""}[5m]))`, selector),
+		"namespaceMemory":      fmt.Sprintf(`sum by (namespace) (container_memory_working_set_bytes{namespace=~"%s", namespace!=""})`, selector),
+		"workloadCPU":          fmt.Sprintf(`sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{namespace=~"%s", namespace!="", pod!=""}[5m]))`, selector),
+		"workloadMemory":       fmt.Sprintf(`sum by (namespace, pod) (container_memory_working_set_bytes{namespace=~"%s", namespace!="", pod!=""})`, selector),
+	}
+	results := make(map[string]promQLResult, len(queries))
+	for key, expr := range queries {
+		result, queryErr := prometheusQuery(ctx, clients, expr, time.Time{})
+		if queryErr != nil {
+			return nil, fmt.Errorf("查询监控指标 %s 失败: %w", key, queryErr)
+		}
+		// 查询本身已经限定在 Project 命名空间内，Project 级 KPI 直接使用结果。
+		results[key] = result
+	}
+	// 排名表仍按命名空间标签过滤，丢弃 Project 之外的序列。
+	tableResults := map[string]promQLResult{}
+	for _, key := range []string{"namespaceCPU", "namespaceMemory", "workloadCPU", "workloadMemory"} {
+		tableResults[key] = filterPrometheusResultForNamespaces(results[key], namespaces, true)
+	}
+	resourceMetricSource, tableResults := withResourceRequestFallback(ctx, clients, tableResults, namespaces, true)
+	cpu := promQLKPIValue(results["projectCPU"])
+	memory := promQLKPIValue(results["projectMemory"])
+	namespaceRows, workloadRows := buildOverviewTables(tableResults)
+	overview := map[string]any{
+		"available":   true,
+		"source":      source,
+		"restricted":  true,
+		"scope":       "project",
+		"range":       rangeRaw,
+		"unavailable": restrictedUnavailableMetrics,
+		"reason":      "节点、磁盘、网络等集群级指标不属于 Project 范围",
+		"kpis": map[string]any{
+			"cpuPercent": nil, "memoryPercent": nil, "diskPercent": nil,
+			"networkReceiveBytes": nil, "nodes": nil,
+			"pods":                 promQLKPIValue(results["projectPods"]),
+			"projectCPU":           cpu,
+			"projectMemory":        memory,
+			"projectCPUPercent":    percentOf(cpu, promQLKPIValue(results["projectCPURequest"])),
+			"projectMemoryPercent": percentOf(memory, promQLKPIValue(results["projectMemoryRequest"])),
+		},
+		"sparklines":           map[string]any{},
+		"namespaces":           namespaceRows,
+		"workloads":            workloadRows,
+		"resourceMetricSource": resourceMetricSource,
+	}
+	if clients != nil {
+		if components, statusErr := queryObservabilityStacksWithClients(ctx, clients); statusErr == nil {
+			overview["components"] = components
+		}
+	}
+	return overview, nil
+}
+
+var restrictedUnavailableMetrics = []string{"cpuPercent", "memoryPercent", "diskPercent", "networkReceiveBytes", "nodes"}
+
+func prometheusNamespaceSelector(namespaces map[string]bool) string {
+	// 只接受合法的 DNS-1123 命名空间名，避免名字里的正则元字符扩大匹配范围。
+	names := make([]string, 0, len(namespaces))
+	for name := range namespaces {
+		if name = strings.TrimSpace(name); name == "" || len(validation.IsDNS1123Label(name)) != 0 {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, "|")
+}
+
+func buildOverviewTables(results map[string]promQLResult) ([]map[string]any, []map[string]any) {
 	namespaceMap := map[string]map[string]any{}
 	for _, series := range results["namespaceCPU"].Series {
 		name := strings.TrimSpace(series.Labels["namespace"])
@@ -627,34 +811,30 @@ func monitoringOverviewWithClients(ctx context.Context, clients *kubeclient.Clie
 	if len(workloadRows) > 20 {
 		workloadRows = workloadRows[:20]
 	}
-	overview := map[string]any{
-		"available":            true,
-		"range":                rangeRaw,
-		"kpis":                 kpis,
-		"sparklines":           sparklines,
-		"namespaces":           namespaceRows,
-		"workloads":            workloadRows,
-		"resourceMetricSource": resourceMetricSource,
-	}
-	if clients != nil {
-		if components, statusErr := queryObservabilityStacksWithClients(ctx, clients); statusErr == nil {
-			overview["components"] = components
-		}
-	}
-	return overview, nil
+	return namespaceRows, workloadRows
 }
 
-func promQLScalarValue(result promQLResult) float64 {
+// promQLKPIValue 返回 KPI 用的数值：没有数据时返回 nil（JSON 为 null），与真实的 0 区分。
+func promQLKPIValue(result promQLResult) any {
 	if result.Scalar != nil {
 		return *result.Scalar
 	}
 	if len(result.Series) == 0 {
-		return 0
+		return nil
 	}
 	if len(result.Series) == 1 {
 		return result.Series[0].Value
 	}
 	return maxSeries(result.Series)
+}
+
+func percentOf(usage, request any) any {
+	usageValue, usageOK := usage.(float64)
+	requestValue, requestOK := request.(float64)
+	if !usageOK || !requestOK || requestValue <= 0 {
+		return nil
+	}
+	return usageValue / requestValue * 100
 }
 
 func firstRangeValues(result promQLResult) []float64 {

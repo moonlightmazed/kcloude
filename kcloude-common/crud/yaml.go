@@ -191,7 +191,6 @@ func resourceKind(module, resource string) (string, string) {
 		"security/tenants":           {"kcloudde.io/v1alpha1", "Tenant"},
 		"security/audit-logs":        {"kcloudde.io/v1alpha1", "AuditLog"},
 		"security/checks":            {"kcloudde.io/v1alpha1", "SecurityCheck"},
-		"observability/alert-rules":  {"kcloudde.io/v1alpha1", "AlertRule"},
 		"observability/alert-events": {"kcloudde.io/v1alpha1", "AlertEvent"},
 		"observability/logs":         {"kcloudde.io/v1alpha1", "LogEntry"},
 		"ops/backups":                {"kcloudde.io/v1alpha1", "BackupPolicy"},

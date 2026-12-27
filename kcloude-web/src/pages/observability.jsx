@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Form, Input, Modal, Select, Segmented, Spin, Table, Tabs, Tag, message } from 'antd'
+import { Alert, Button, Checkbox, Form, Input, Modal, Popconfirm, Select, Segmented, Spin, Table, Tabs, Tag, message } from 'antd'
 import {
+  BellOutlined,
   CloudUploadOutlined,
   DeleteOutlined,
   DownloadOutlined,
   EditOutlined,
+  LineChartOutlined,
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -24,7 +26,9 @@ import {
   updateLiveResource,
 } from '../api/client'
 import {
+  configureObservabilityStack,
   createAlertmanagerSilence,
+  createGrafanaTicket,
   deleteAlertmanagerSilence,
   fetchAlertmanagerAlerts,
   fetchAlertmanagerSilences,
@@ -32,28 +36,19 @@ import {
   fetchMonitoringOverview,
   fetchObservabilityStacks,
   installObservabilityStack,
+  removeObservabilityCrds,
   syncAlertmanager,
   uninstallObservabilityStack,
 } from '../api/observability.js'
 import { useAppStore } from '../store/useAppStore'
 
-const fetchAlertRules = resourceFetcher('observability', 'alert-rules')
 const fetchAlertEvents = resourceFetcher('observability', 'alert-events')
-
-const ALERT_RULE_EDIT_FIELDS = [
-  { name: 'cluster', label: '适用集群' },
-  { name: 'namespace', label: '命名空间（可选）' },
-  { name: 'expr', label: '告警表达式' },
-  { name: 'for', label: '持续时间' },
-  { name: 'severity', label: '级别' },
-  { name: 'channel', label: '通知渠道' },
-]
 
 const CRD_DEFAULT_SPECS = {
   'prometheus-rules': {
     groups: [{
       name: 'kcloude-example',
-      rules: [{ alert: 'ExampleAlert', expr: 'vector(1)', for: '5m', labels: { severity: 'warning' } }],
+      rules: [{ alert: 'ExampleAlert', expr: 'vector(1)', for: '5m', labels: { severity: 'warning' }, annotations: { summary: '示例告警' } }],
     }],
   },
   'service-monitors': {
@@ -65,9 +60,9 @@ const CRD_DEFAULT_SPECS = {
     podMetricsEndpoints: [{ port: 'metrics', interval: '30s' }],
   },
   'alertmanager-configs': {
-    route: { receiver: 'kcloude-webhook', groupBy: ['alertname', 'namespace'] },
+    route: { receiver: 'ops', groupBy: ['namespace'], groupWait: '30s', groupInterval: '5m', repeatInterval: '12h', matchers: [] },
     receivers: [{
-      name: 'kcloude-webhook',
+      name: 'ops',
       webhookConfigs: [{ url: 'https://example.com/webhook', sendResolved: true }],
     }],
   },
@@ -175,31 +170,57 @@ function Sparkline({ points, color = '#1f8a5b', height = 54 }) {
   )
 }
 
-function StackStatusCard({ component, label, item, busy, onInstall, onUninstall }) {
+const STACK_LABELS = {
+  monitoring: 'Monitoring（Prometheus + Grafana + Alertmanager）',
+  logging: 'Logging（Fluent Bit + Logging Operator）',
+  'alerting-drivers': '告警驱动（MS Teams / 阿里云短信）',
+}
+
+// 集群级默认通知的初始模板：Alertmanager 根配置，接收没有命名空间标签的告警。
+const DEFAULT_ALERTMANAGER_CONFIG = `global:
+  resolve_timeout: 5m
+route:
+  receiver: ops
+  group_by: ['namespace']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 12h
+receivers:
+  - name: ops
+    email_configs:
+      - to: ops@example.com
+`
+
+function StackStatusCard({ component, item, busy, onInstall, onUninstall, onRemoveCrds, extra = [] }) {
   const installed = Boolean(item?.installed)
   const ready = Boolean(item?.ready)
   const workloads = Array.isArray(item?.workloads) ? item.workloads : []
   const readyWorkloads = workloads.filter((workload) => workload.ready).length
   const missingCRDs = Array.isArray(item?.crds?.missing) ? item.crds.missing : []
+  const crdsInstalled = Boolean(item?.crdsInstalled)
+  const hasCRDs = component !== 'alerting-drivers'
   const job = item?.job
   const pending = job?.status === 'Pending' || busy
   const state = ready ? 'Ready' : installed ? 'Pending' : item?.error ? 'Error' : 'NotInstalled'
   return (
     <section className="panel mini-card">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-        <div className="label"><CloudUploadOutlined /> {label}</div>
+        <div className="label"><CloudUploadOutlined /> {STACK_LABELS[component] || component}</div>
         <StatusTag value={state} />
       </div>
-      <div className="value" style={{ fontSize: 20 }}>{installed ? (item?.version || '版本未知') : '未安装'}</div>
+      <div className="value" style={{ fontSize: 20 }}>
+        {installed ? (item?.version || '版本未知') : hasCRDs && crdsInstalled ? '未安装（CRD 保留）' : '未安装'}
+      </div>
       <div className="foot">
-        CRD {installed && missingCRDs.length === 0 ? '完整' : `缺失 ${missingCRDs.length}`} · 工作负载 {readyWorkloads}/{workloads.length}
+        {hasCRDs ? `CRD ${crdsInstalled ? '已安装' : '未安装'}${installed && missingCRDs.length ? `（缺少 ${missingCRDs.length} 个）` : ''}` : '无 CRD'}
+        {' · '}工作负载 {readyWorkloads}/{workloads.length}
       </div>
       {component === 'logging' && (
         <div className="foot">默认 Kafka 采集链路：{item?.ingestConfigured ? '已配置' : '未配置'}</div>
       )}
       {item?.error && <div style={{ color: '#c0392b', fontSize: 12, marginTop: 6 }}>{item.error}</div>}
       {job && <div className="foot">任务 {job.status}：{job.message || '-'}</div>}
-      <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+      <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
         {!installed && (
           <Button type="primary" size="small" loading={pending} onClick={onInstall}>安装</Button>
         )}
@@ -207,7 +228,20 @@ function StackStatusCard({ component, label, item, busy, onInstall, onUninstall 
           <>
             <Button size="small" loading={pending} onClick={onInstall}>升级/修复</Button>
             <Button danger size="small" loading={pending} onClick={onUninstall}>卸载</Button>
+            {extra}
           </>
+        )}
+        {!installed && hasCRDs && crdsInstalled && (
+          <Popconfirm
+            title="删除 CRD"
+            description="将卸载 CRD chart 并删除其清单内的 CRD，集群中全部告警规则、日志流水线等自定义资源会一并删除。"
+            okText="删除 CRD"
+            okButtonProps={{ danger: true }}
+            cancelText="取消"
+            onConfirm={onRemoveCrds}
+          >
+            <Button danger size="small" loading={pending}>删除 CRD</Button>
+          </Popconfirm>
         )}
       </div>
     </section>
@@ -226,6 +260,8 @@ export function Monitoring() {
   const [gatewayMetrics, setGatewayMetrics] = useState(null)
   const [stackBusy, setStackBusy] = useState('')
   const [refreshTick, setRefreshTick] = useState(0)
+  const [notifyOpen, setNotifyOpen] = useState(false)
+  const [notifyForm] = Form.useForm()
 
   const load = async (selectedRange) => {
     let clusterRows = clusters
@@ -295,12 +331,15 @@ export function Monitoring() {
     }
   }
 
-  const runStackAction = async (component, action) => {
+  const runStackAction = async (component, action, values) => {
     setStackBusy(`${component}:${action}`)
     try {
-      if (action === 'install') await installObservabilityStack(clusterId, component)
+      if (action === 'install') await installObservabilityStack(clusterId, component, undefined, values)
+      else if (action === 'remove-crds') await removeObservabilityCrds(clusterId, component)
+      else if (action === 'configure') await configureObservabilityStack(clusterId, component, values)
       else await uninstallObservabilityStack(clusterId, component)
-      message.success(`${component === 'monitoring' ? 'Monitoring' : 'Logging'} ${action === 'install' ? '安装任务已提交' : '卸载任务已提交'}`)
+      const labels = { install: '安装任务已提交', uninstall: '卸载任务已提交', 'remove-crds': '删除 CRD 任务已提交', configure: '配置更新任务已提交' }
+      message.success(labels[action] || '任务已提交')
       setRefreshTick((tick) => tick + 1)
     } catch (err) {
       message.error(err.message || '组件操作失败')
@@ -309,10 +348,11 @@ export function Monitoring() {
     }
   }
 
-  const confirmUninstall = (component, label) => {
+  // 卸载只移除 Helm release：命名空间、CRD 以及用户创建的告警规则、日志流水线都会保留。
+  const confirmUninstall = (component) => {
     Modal.confirm({
-      title: `卸载 ${label}`,
-      content: `将卸载集群 ${clusterId} 中的 ${label} Helm release 与 CRD，并清理其系统资源。请输入确认操作。`,
+      title: `卸载 ${STACK_LABELS[component] || component}`,
+      content: `将卸载集群 ${clusterId} 中该组件的 Helm release。系统命名空间、CRD，以及已创建的告警规则、日志流水线等自定义资源都会保留；需要彻底清理时再使用「删除 CRD」。`,
       okText: '确认卸载',
       okButtonProps: { danger: true },
       cancelText: '取消',
@@ -320,16 +360,47 @@ export function Monitoring() {
     })
   }
 
+  const openDefaultNotify = () => {
+    const current = stacks?.monitoring?.userOverrides?.['alertmanager.config']
+    notifyForm.setFieldsValue({ config: typeof current === 'string' && current.trim() ? current : DEFAULT_ALERTMANAGER_CONFIG })
+    setNotifyOpen(true)
+  }
+
+  const saveDefaultNotify = async () => {
+    const values = await notifyForm.validateFields().catch(() => null)
+    if (!values) return
+    setNotifyOpen(false)
+    await runStackAction('monitoring', 'configure', { 'alertmanager.config': values.config })
+  }
+
+  const openGrafana = async () => {
+    try {
+      const ticket = await createGrafanaTicket(clusterId)
+      window.open(`${ticket.path}?ticket=${encodeURIComponent(ticket.ticket)}`, '_blank', 'noopener')
+    } catch (err) {
+      message.error(err.message || '无法打开 Grafana')
+    }
+  }
+
   const kpis = overview?.kpis || {}
   const sparklines = overview?.sparklines || {}
-  const prometheusCards = overview ? [
-    { label: 'CPU 使用率', value: `${numberValue(kpis.cpuPercent).toFixed(1)}%`, points: sparklines.cpuPercent, sub: 'Prometheus 节点指标', color: '#1f8a5b' },
-    { label: '内存使用率', value: `${numberValue(kpis.memoryPercent).toFixed(1)}%`, points: sparklines.memoryPercent, sub: 'Prometheus 节点指标', color: '#3b82c4' },
-    { label: '磁盘使用率', value: `${numberValue(kpis.diskPercent).toFixed(1)}%`, points: [], sub: '根分区容量', color: '#e8a23a' },
-    { label: '网络接收速率', value: `${formatBytes(kpis.networkReceiveBytes)}/s`, points: sparklines.networkReceiveBytes, sub: '节点网络接收', color: '#7c5cbf' },
-    { label: '节点数', value: numberValue(kpis.nodes).toFixed(0), points: [], sub: 'kube_node_info', color: '#1f8a5b' },
-    { label: 'Pod 数', value: numberValue(kpis.pods).toFixed(0), points: [], sub: 'kube_pod_info', color: '#1f8a5b' },
-  ] : []
+  const restricted = Boolean(overview?.restricted)
+  // 后端对没有数据的指标返回 null：显示为「—」，与真实的 0 区分。
+  const kpiText = (value, format) => (value === null || value === undefined ? '—' : format(value))
+  const percentText = (value) => `${numberValue(value).toFixed(1)}%`
+  const countText = (value) => numberValue(value).toFixed(0)
+  const prometheusCards = overview ? (restricted ? [
+    { label: 'Project CPU 使用', value: kpiText(kpis.projectCPU, formatCores), points: [], sub: kpis.projectCPUPercent == null ? 'Project 内容器 CPU' : `占 Project 请求量 ${percentText(kpis.projectCPUPercent)}`, color: '#1f8a5b' },
+    { label: 'Project 内存使用', value: kpiText(kpis.projectMemory, formatBytes), points: [], sub: kpis.projectMemoryPercent == null ? 'Project 内容器内存' : `占 Project 请求量 ${percentText(kpis.projectMemoryPercent)}`, color: '#3b82c4' },
+    { label: 'Project Pod 数', value: kpiText(kpis.pods, countText), points: [], sub: 'kube_pod_info（Project 内）', color: '#1f8a5b' },
+  ] : [
+    { label: 'CPU 使用率', value: kpiText(kpis.cpuPercent, percentText), points: sparklines.cpuPercent, sub: 'Prometheus 节点指标', color: '#1f8a5b' },
+    { label: '内存使用率', value: kpiText(kpis.memoryPercent, percentText), points: sparklines.memoryPercent, sub: 'Prometheus 节点指标', color: '#3b82c4' },
+    { label: '磁盘使用率', value: kpiText(kpis.diskPercent, percentText), points: [], sub: '根分区容量', color: '#e8a23a' },
+    { label: '网络接收速率', value: kpiText(kpis.networkReceiveBytes, (value) => `${formatBytes(value)}/s`), points: sparklines.networkReceiveBytes, sub: '节点网络接收', color: '#7c5cbf' },
+    { label: '节点数', value: kpiText(kpis.nodes, countText), points: [], sub: 'kube_node_info', color: '#1f8a5b' },
+    { label: 'Pod 数', value: kpiText(kpis.pods, countText), points: [], sub: 'kube_pod_info', color: '#1f8a5b' },
+  ]) : []
   const gatewayCards = gatewayMetrics ? [
     {
       label: '网关请求 QPS',
@@ -356,7 +427,7 @@ export function Monitoring() {
     <>
       <PageHead
         title="监控中心"
-        desc="Monitoring、Grafana、Alertmanager、Prometheus 与 Logging 均为真实组件状态；集群资源指标来自 Prometheus，网关 QPS/P99 属于 Kcloude 自有功能并继续保留。"
+        desc="Monitoring、Grafana、Alertmanager、Prometheus 与 Logging 均为真实组件状态；资源指标优先取集群内 Prometheus，未安装组件时回退到 PROMETHEUS_URL，网关 QPS/P99 属于 Kcloude 自有功能并继续保留。"
         extra={
           <>
             <Segmented
@@ -375,21 +446,36 @@ export function Monitoring() {
       {!clusterId && <Alert type="warning" showIcon message="请先在顶部选择已导入集群" style={{ marginBottom: 14 }} />}
       <Panel title="可观测性组件与采集链路" icon={<CloudUploadOutlined />} style={{ marginBottom: 14 }}>
         {stackError && <Alert type="warning" showIcon message={stackError} style={{ marginBottom: 12 }} />}
-        <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr' }}>
-          {['monitoring', 'logging'].map((component) => (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: 12 }}>
+          {['monitoring', 'logging', 'alerting-drivers'].map((component) => (
             <StackStatusCard
               key={component}
               component={component}
-              label={component === 'monitoring' ? 'Monitoring（Prometheus + Grafana + Alertmanager）' : 'Logging（Fluent Bit + Fluentd Operator）'}
               item={stacks?.[component]}
               busy={stackBusy.startsWith(`${component}:`)}
               onInstall={() => runStackAction(component, 'install')}
-              onUninstall={() => confirmUninstall(component, component === 'monitoring' ? 'Monitoring' : 'Logging')}
+              onUninstall={() => confirmUninstall(component)}
+              onRemoveCrds={() => runStackAction(component, 'remove-crds')}
+              extra={component === 'monitoring' ? [
+                <Button key="grafana" size="small" icon={<LineChartOutlined />} onClick={openGrafana}>打开 Grafana</Button>,
+                <Button key="notify" size="small" icon={<BellOutlined />} onClick={openDefaultNotify}>默认通知</Button>,
+              ] : []}
             />
           ))}
         </div>
       </Panel>
       {overviewError && clusterId && <Alert type="warning" showIcon message={overviewError} style={{ marginBottom: 14 }} />}
+      {overview?.restricted && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 14 }}
+          message="当前账号只统计所属 Project 内的指标；节点、磁盘、网络等集群级指标不在可访问范围内，显示为「—」。"
+        />
+      )}
+      {overview?.source === 'external' && (
+        <Alert type="info" showIcon style={{ marginBottom: 14 }} message="当前指标来自外部 Prometheus（PROMETHEUS_URL），集群内未安装 Monitoring 组件。" />
+      )}
       {cards.length > 0 && (
         <div className="grid stat-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', marginBottom: 14 }}>
           {cards.map((card) => (
@@ -438,81 +524,49 @@ export function Monitoring() {
           />
         </Panel>
       </div>
+      <Modal
+        title="集群级默认通知（Alertmanager）"
+        open={notifyOpen}
+        onCancel={() => setNotifyOpen(false)}
+        onOk={saveDefaultNotify}
+        okText="保存并生效"
+        cancelText="取消"
+        width={720}
+        destroyOnClose
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 10 }}
+          message="这是 Alertmanager 的根配置：接收没有命名空间标签的告警（例如节点级告警），以及未被各命名空间 AlertmanagerConfig 接管的告警。保存后通过 Helm 升级生效，并随组件升级保留。"
+        />
+        <Form form={notifyForm} layout="vertical">
+          <Form.Item name="config" rules={[{ required: true, message: '请输入 Alertmanager 配置' }]} extra="YAML 格式，与 chart 的 alertmanager.config 相同。">
+            <Input.TextArea rows={16} className="mono" style={{ fontSize: 12 }} />
+          </Form.Item>
+        </Form>
+      </Modal>
     </>
   )
 }
 
 export function AlertRules() {
-  const showChannels = async () => {
-    try {
-      const res = await listResource('observability', 'alert-rules', { page: 1, pageSize: 100 })
-      const channels = [...new Set(res.data.map((rule) => rule.channel).filter(Boolean))]
-      Modal.info({
-        title: '告警规则使用的通知渠道',
-        okText: '关闭',
-        content: (
-          <div style={{ marginTop: 8 }}>
-            {channels.length === 0 && <span className="muted">暂无通知渠道</span>}
-            {channels.map((channel) => (
-              <div key={channel} className="status-row"><span className="dot green" /><span>{channel}</span></div>
-            ))}
-          </div>
-        ),
-      })
-    } catch (err) {
-      message.error(err.message || '加载通知渠道失败')
-    }
-  }
-  const columns = [
-    { title: '规则名称', dataIndex: 'name', render: (value) => <b>{value}</b> },
-    { title: '适用集群', dataIndex: 'cluster' },
-    { title: '命名空间', dataIndex: 'namespace', render: (value) => value || '-' },
-    { title: '告警表达式', dataIndex: 'expr', render: (value) => <span className="mono" style={{ fontSize: 12 }}>{value}</span> },
-    { title: '持续时间', dataIndex: 'for' },
-    { title: '级别', dataIndex: 'severity', render: (value) => <span style={{ color: value === '严重' ? '#d9534f' : value === '警告' ? '#c5821e' : '#5b6875', fontWeight: 600 }}>{value}</span> },
-    { title: '通知渠道', dataIndex: 'channel' },
-    { title: '引擎', dataIndex: 'engine', render: (value) => <Tag color={value === 'prometheus' ? 'green' : 'default'} bordered={false}>{value === 'prometheus' ? 'PrometheusRule' : 'Kcloude 本地'}</Tag> },
-    { title: '同步状态', dataIndex: 'prometheusStatus', render: (value, row) => value === 'Synced' ? <StatusTag value="Ready" /> : <span className="muted">{row.prometheusRuleName ? value || '已同步' : '未同步'}</span> },
-    { title: '最近触发', dataIndex: 'lastTriggered', render: (value) => <span className="muted">{value || '-'}</span> },
-    {
-      title: '操作',
-      key: 'op',
-      fixed: 'right',
-      render: (_, row) => (
-        <RowActions
-          items={['查看表达式测试', '规则静默 1 小时', '同步到 Prometheus', '取消 Prometheus 同步', '编辑规则', '删除']}
-          actionMap={{
-            '规则静默 1 小时': 'silence',
-            '同步到 Prometheus': 'sync',
-            '取消 Prometheus 同步': 'unsync',
-          }}
-          resource={{ module: 'observability', resource: 'alert-rules', row, editFields: ALERT_RULE_EDIT_FIELDS }}
-        />
-      ),
-    },
-  ]
+  const clusterId = useAppStore((state) => state.clusterId)
   return (
-    <DataTablePage
-      title="告警规则"
-      desc="Kcloude 自定义规则继续保留本地评估；指定具体集群并把表达式按集群标签限定后，可同步为真实 PrometheusRule，由 Prometheus 评估并由 Alertmanager 处理生命周期。"
-      fetchData={fetchAlertRules}
-      module="observability"
-      resource="alert-rules"
-      columns={columns}
-      searchPlaceholder="搜索规则 / 表达式 / 命名空间"
-      filters={[{ key: 'severity', label: '级别' }, { key: 'status', label: '状态' }, { key: 'engine', label: '引擎' }]}
-      extra={<Button onClick={showChannels}>通知渠道</Button>}
-      createText="创建告警规则"
-      createFields={[
-        { name: 'name', label: '规则名称', required: true },
-        { name: 'cluster', label: '适用集群', initialValue: '全局', placeholder: '集群名称，或“全局”' },
-        { name: 'namespace', label: '命名空间（可选）', placeholder: 'Project 规则建议填写绑定命名空间' },
-        { name: 'expr', label: '告警表达式', required: true, placeholder: 'up{cluster="local"} == 0' },
-        { name: 'for', label: '持续时间', initialValue: '5 分钟' },
-        { name: 'severity', label: '级别', type: 'select', options: ['严重', '警告', '提示'], initialValue: '警告' },
-        { name: 'channel', label: '通知渠道', initialValue: '企业微信' },
-      ]}
-    />
+    <>
+      <PageHead
+        title="告警规则"
+        desc="告警规则就是集群中的 PrometheusRule，由 Prometheus 统一评估；触发后的通知与静默由 Alertmanager 决定（通知配置见「Alertmanager」页）。"
+      />
+      {!clusterId && <Alert type="warning" showIcon message="请先在顶部选择集群" style={{ marginBottom: 14 }} />}
+      <CrdResourceManager
+        resource="prometheus-rules"
+        label="PrometheusRule"
+        description="列表、状态与写入均来自集群中的真实 PrometheusRule；表达式留空的规则不会保存，更复杂的写法请切换到 JSON 编辑。"
+        specTemplate={CRD_DEFAULT_SPECS['prometheus-rules']}
+        editor={prometheusRuleEditor}
+      />
+    </>
   )
 }
 
@@ -542,7 +596,7 @@ export function AlertEvents() {
     { title: '级别', dataIndex: 'severity', render: (value) => <span style={{ color: value === '严重' ? '#d9534f' : '#c5821e', fontWeight: 600 }}>{value}</span> },
     { title: '当前值', dataIndex: 'value' },
     { title: '状态', dataIndex: 'status', render: (value, row) => <div style={{ display: 'flex', gap: 4 }}><StatusTag value={value} />{row.silenced && <Tag color="orange" bordered={false}>已静默</Tag>}</div> },
-    { title: '来源', dataIndex: 'source', render: (value) => value === 'alertmanager' ? 'Alertmanager' : value === 'evaluator' ? 'Kcloude 评估器' : value || '-' },
+    { title: '来源', dataIndex: 'source', render: (value) => value === 'alertmanager' ? 'Alertmanager' : value || '-' },
     {
       title: '操作',
       key: 'op',
@@ -565,7 +619,7 @@ export function AlertEvents() {
   return (
     <DataTablePage
       title="告警事件"
-      desc="Alertmanager 事件以 fingerprint + startsAt 幂等写入并在恢复时自动关闭；支持确认、真实 Alertmanager silence 和按集群/命名空间关联日志。"
+      desc="记录 Alertmanager 中告警的生命周期（触发、静默、恢复），恢复只记录一次；支持确认、创建真实的 Alertmanager Silence 与按集群/命名空间关联日志。Kubernetes 平台事件请在「事件中心」查看。"
       fetchData={fetchAlertEvents}
       module="observability"
       resource="alert-events"
@@ -805,6 +859,18 @@ export function Alertmanager() {
   const [silenceOpen, setSilenceOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [silenceForm] = Form.useForm()
+  const [driverPresets, setDriverPresets] = useState(null)
+
+  // MS Teams / 阿里云短信的 webhook 预设地址依赖「告警驱动」组件，未安装时不展示。
+  useEffect(() => {
+    if (!clusterId) {
+      setDriverPresets(null)
+      return
+    }
+    fetchObservabilityStacks(clusterId)
+      .then((stacks) => setDriverPresets(stacks?.['alerting-drivers']?.installed ? stacks['alerting-drivers'].webhookPresets || null : null))
+      .catch(() => setDriverPresets(null))
+  }, [clusterId])
 
   const load = async () => {
     if (!clusterId) return
@@ -955,9 +1021,11 @@ export function Alertmanager() {
       <CrdResourceManager
         resource="alertmanager-configs"
         label="AlertmanagerConfig"
-        description="维护真实 monitoring.coreos.com/v1alpha1 AlertmanagerConfig，包含 receiver 与 route；保存前由后端校验 receiver，密钥字段在响应中脱敏。"
+        description="通知配置：维护集群中的 AlertmanagerConfig（接收器 + 根路由）。只处理所在命名空间的告警；MS Teams、阿里云短信需要先在「监控中心」安装告警驱动。更复杂的写法请切换到 JSON 编辑。"
         defaultNamespace="default"
         specTemplate={CRD_DEFAULT_SPECS['alertmanager-configs']}
+        editor={alertmanagerConfigEditor}
+        editorContext={{ presets: driverPresets }}
       />
       <Modal title="创建 Alertmanager silence" open={silenceOpen} onCancel={() => setSilenceOpen(false)} onOk={submitSilence} confirmLoading={creating} okText="创建" cancelText="取消" destroyOnClose>
         <Form form={silenceForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ duration: '1h', comment: 'Kcloude 手动静默' }}>
@@ -981,7 +1049,10 @@ function alertDisabledMessage(error, fallbackText) {
   return error ? 'Alertmanager 暂不可用' : fallbackText
 }
 
-function CrdResourceManager({ resource, label, description, defaultNamespace = 'default', fixedNamespace, specTemplate }) {
+// CrdResourceManager 直接管理集群中的实时 CRD 资源。
+// 传入 editor 时提供「表单 / JSON」双模式编辑：表单只覆盖常见写法，
+// 解析不了的对象自动回退到 JSON，保存时不会丢字段。
+function CrdResourceManager({ resource, label, description, defaultNamespace = 'default', fixedNamespace, specTemplate, editor, editorContext }) {
   const clusterId = useAppStore((state) => state.clusterId)
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(false)
@@ -989,6 +1060,7 @@ function CrdResourceManager({ resource, label, description, defaultNamespace = '
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState(null)
   const [saving, setSaving] = useState(false)
+  const [mode, setMode] = useState('json')
   const [form] = Form.useForm()
 
   const load = async () => {
@@ -1015,25 +1087,51 @@ function CrdResourceManager({ resource, label, description, defaultNamespace = '
     load().catch(() => setLoading(false))
   }, [clusterId, resource])
 
+  const fillForm = (name, namespace, spec) => {
+    form.resetFields()
+    const values = editor?.fromSpec?.(spec)
+    form.setFieldsValue({
+      name,
+      namespace,
+      spec: JSON.stringify(spec || {}, null, 2),
+      ...(values || {}),
+    })
+    setMode(editor && values ? 'form' : 'json')
+  }
+
   const openCreate = () => {
     setEditing(null)
-    form.resetFields()
-    form.setFieldsValue({
-      name: '',
-      namespace: fixedNamespace || defaultNamespace,
-      spec: JSON.stringify(specTemplate || {}, null, 2),
-    })
+    fillForm('', fixedNamespace || defaultNamespace, specTemplate || {})
     setOpen(true)
   }
 
   const openEdit = (row) => {
     setEditing(row)
-    form.setFieldsValue({
-      name: row.name,
-      namespace: row.namespace || fixedNamespace || defaultNamespace,
-      spec: JSON.stringify(row.object?.spec || {}, null, 2),
-    })
+    fillForm(row.name, row.namespace || fixedNamespace || defaultNamespace, row.object?.spec || {})
     setOpen(true)
+  }
+
+  const switchMode = async (next) => {
+    if (next === mode) return
+    if (next === 'json') {
+      const values = await form.validateFields().catch(() => null)
+      if (!values) return
+      form.setFieldValue('spec', JSON.stringify(editor.toSpec(values), null, 2))
+      setMode('json')
+      return
+    }
+    try {
+      const spec = JSON.parse(form.getFieldValue('spec') || '{}')
+      const values = editor.fromSpec(spec)
+      if (!values) {
+        message.warning('该对象的写法超出了表单支持的范围，请继续使用 JSON 编辑')
+        return
+      }
+      form.setFieldsValue(values)
+      setMode('form')
+    } catch {
+      message.error('spec 不是合法的 JSON')
+    }
   }
 
   const submit = async () => {
@@ -1044,12 +1142,16 @@ function CrdResourceManager({ resource, label, description, defaultNamespace = '
       return
     }
     let spec
-    try {
-      spec = JSON.parse(values.spec || '{}')
-      if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw new Error('spec must be object')
-    } catch {
-      message.error('spec 必须是合法 JSON 对象')
-      return
+    if (editor && mode === 'form') {
+      spec = editor.toSpec(values)
+    } else {
+      try {
+        spec = JSON.parse(values.spec || '{}')
+        if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw new Error('spec must be object')
+      } catch {
+        message.error('spec 必须是合法 JSON 对象')
+        return
+      }
     }
     const namespace = (fixedNamespace || values.namespace || defaultNamespace).trim()
     const payload = {
@@ -1102,6 +1204,12 @@ function CrdResourceManager({ resource, label, description, defaultNamespace = '
     return rows.filter((row) => [row.name, row.namespace, row.kind].some((value) => String(value || '').toLowerCase().includes(needle)))
   }, [rows, keyword])
 
+  const specField = (
+    <Form.Item label="Spec JSON" name="spec" rules={[{ required: true, message: '请输入 spec JSON' }]}>
+      <Input.TextArea rows={15} className="mono" style={{ fontSize: 12 }} />
+    </Form.Item>
+  )
+
   return (
     <>
       <Panel
@@ -1134,6 +1242,7 @@ function CrdResourceManager({ resource, label, description, defaultNamespace = '
             { title: '名称', dataIndex: 'name', render: (value) => <b className="mono">{value}</b> },
             { title: '命名空间', dataIndex: 'namespace', render: (value) => value || '-' },
             { title: 'Kind', dataIndex: 'kind' },
+            ...(editor?.columns || []),
             { title: '状态', key: 'status', render: (_, row) => conditionTags(row.object) },
             {
               title: '操作',
@@ -1157,7 +1266,7 @@ function CrdResourceManager({ resource, label, description, defaultNamespace = '
         confirmLoading={saving}
         okText="保存"
         cancelText="取消"
-        width={760}
+        width={820}
         destroyOnClose
       >
         <Form form={form} layout="vertical" style={{ marginTop: 12 }}>
@@ -1169,9 +1278,18 @@ function CrdResourceManager({ resource, label, description, defaultNamespace = '
               <Input disabled={Boolean(editing) || Boolean(fixedNamespace)} />
             </Form.Item>
           </div>
-          <Form.Item label="Spec JSON" name="spec" rules={[{ required: true, message: '请输入 spec JSON' }]}>
-            <Input.TextArea rows={15} className="mono" style={{ fontSize: 12 }} />
-          </Form.Item>
+          {editor ? (
+            <>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+                <Segmented
+                  options={[{ label: '表单', value: 'form' }, { label: 'JSON', value: 'json' }]}
+                  value={mode}
+                  onChange={switchMode}
+                />
+              </div>
+              {mode === 'form' ? editor.render(form, editorContext) : specField}
+            </>
+          ) : specField}
         </Form>
       </Modal>
     </>
@@ -1184,16 +1302,11 @@ export function MonitoringResources() {
     <>
       <PageHead
         title="监控资源"
-        desc="直接管理 Kubernetes 中的 PrometheusRule、ServiceMonitor、PodMonitor 与 AlertmanagerConfig；列表、状态与写入均来自真实 CRD，并通过 impersonation 执行下游 RBAC。"
+        desc="直接管理 Kubernetes 中的 ServiceMonitor 与 PodMonitor；列表、状态与写入均来自真实 CRD，并通过 impersonation 执行下游 RBAC。告警规则与通知配置分别在各自的页面维护。"
       />
       {!clusterId && <Alert type="warning" showIcon message="请先在顶部选择集群" style={{ marginBottom: 14 }} />}
       <Tabs
         items={[
-          {
-            key: 'prometheus-rules',
-            label: 'PrometheusRule',
-            children: <CrdResourceManager resource="prometheus-rules" label="PrometheusRule" description="Prometheus 原生告警/记录规则，适用于所有符合标签选择器的规则组。" specTemplate={CRD_DEFAULT_SPECS['prometheus-rules']} />,
-          },
           {
             key: 'service-monitors',
             label: 'ServiceMonitor',
@@ -1203,11 +1316,6 @@ export function MonitoringResources() {
             key: 'pod-monitors',
             label: 'PodMonitor',
             children: <CrdResourceManager resource="pod-monitors" label="PodMonitor" description="声明 Pod 端点抓取配置，适用于没有 Service 的 Pod 指标采集。" specTemplate={CRD_DEFAULT_SPECS['pod-monitors']} />,
-          },
-          {
-            key: 'alertmanager-configs',
-            label: 'AlertmanagerConfig',
-            children: <CrdResourceManager resource="alertmanager-configs" label="AlertmanagerConfig" description="声明 Alertmanager receiver 与 route，Prometheus Operator 会合并为 Alertmanager 配置。" specTemplate={CRD_DEFAULT_SPECS['alertmanager-configs']} />,
           },
         ]}
       />
@@ -1521,6 +1629,348 @@ export function EventsCenter() {
           scroll={{ x: 'max-content' }}
         />
       </Panel>
+    </>
+  )
+}
+
+const emptyAlertRule = () => ({ kind: 'alert', name: '', expr: '', for: '5m', severity: 'warning', summary: '' })
+
+// PrometheusRule 表单只覆盖「单规则组 + alert/record + severity/summary」这一常见写法；
+// 多规则组或带高级字段的对象回退到 JSON 编辑。
+const prometheusRuleEditor = {
+  fromSpec: (spec) => {
+    const groups = Array.isArray(spec?.groups) ? spec.groups : []
+    if (groups.length > 1) return null
+    const group = groups[0] || {}
+    if (Object.keys(group).some((key) => !['name', 'interval', 'rules'].includes(key))) return null
+    const rules = (group.rules || []).map((rule) => {
+      const supported = ['alert', 'record', 'expr', 'for', 'labels', 'annotations']
+      if (Object.keys(rule).some((key) => !supported.includes(key))) return null
+      const labels = rule.labels || {}
+      const annotations = rule.annotations || {}
+      if (Object.keys(labels).some((key) => key !== 'severity')) return null
+      if (Object.keys(annotations).some((key) => key !== 'summary')) return null
+      return {
+        kind: rule.alert ? 'alert' : 'record',
+        name: rule.alert || rule.record || '',
+        expr: rule.expr || '',
+        for: rule.for || '',
+        severity: labels.severity || 'warning',
+        summary: annotations.summary || '',
+      }
+    })
+    if (rules.some((rule) => rule === null)) return null
+    return {
+      groupName: group.name || '',
+      interval: group.interval || '',
+      rules: rules.length ? rules : [emptyAlertRule()],
+    }
+  },
+  toSpec: (values) => {
+    const rules = (values.rules || [])
+      .filter((rule) => rule?.expr?.trim())
+      .map((rule) => {
+        const name = (rule.name || '').trim()
+        const isRecord = rule.kind === 'record'
+        const result = { [isRecord ? 'record' : 'alert']: name, expr: rule.expr.trim() }
+        if (rule.for) result.for = rule.for
+        if (!isRecord) {
+          if (rule.severity) result.labels = { severity: rule.severity }
+          if (rule.summary) result.annotations = { summary: rule.summary }
+        }
+        return result
+      })
+    const group = { name: (values.groupName || '').trim() || 'kcloude-rules', rules }
+    if (values.interval?.trim()) group.interval = values.interval.trim()
+    return { groups: [group] }
+  },
+  columns: [
+    {
+      title: '规则数',
+      key: 'ruleCount',
+      render: (_, row) => (row.object?.spec?.groups || []).reduce((total, group) => total + (group.rules?.length || 0), 0),
+    },
+    {
+      title: '规则组',
+      key: 'groups',
+      render: (_, row) => (
+        <span className="mono" style={{ fontSize: 12 }}>
+          {(row.object?.spec?.groups || []).map((group) => group.name).filter(Boolean).join(', ') || '-'}
+        </span>
+      ),
+    },
+  ],
+  render: () => <PrometheusRuleFields />,
+}
+
+function PrometheusRuleFields() {
+  return (
+    <>
+      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 12 }}>
+        <Form.Item label="规则组名称" name="groupName" rules={[{ required: true, message: '请输入规则组名称' }]} extra="同一个 PrometheusRule 内的规则组名称不能重复。">
+          <Input placeholder="例如 kcloude-node-rules" />
+        </Form.Item>
+        <Form.Item label="评估间隔（可选）" name="interval"><Input placeholder="30s" /></Form.Item>
+      </div>
+      <Form.List name="rules">
+        {(fields, { add, remove }) => (
+          <>
+            {fields.map((field) => (
+              <div key={field.key} style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: 12, marginBottom: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '130px 1fr 110px', gap: 8 }}>
+                  <Form.Item name={[field.name, 'kind']} label="类型">
+                    <Select options={[{ value: 'alert', label: '告警 alert' }, { value: 'record', label: '记录 record' }]} />
+                  </Form.Item>
+                  <Form.Item name={[field.name, 'name']} label="名称" rules={[{ required: true, message: '请输入规则名称' }]}>
+                    <Input placeholder="例如 NodeNotReady" />
+                  </Form.Item>
+                  <Form.Item name={[field.name, 'for']} label="for"><Input placeholder="5m" /></Form.Item>
+                </div>
+                <Form.Item name={[field.name, 'expr']} label="PromQL 表达式" rules={[{ required: true, message: '请输入 PromQL 表达式' }]}>
+                  <Input.TextArea rows={2} className="mono" style={{ fontSize: 12 }} placeholder="up == 0" />
+                </Form.Item>
+                <div style={{ display: 'grid', gridTemplateColumns: '170px 1fr', gap: 8 }}>
+                  <Form.Item name={[field.name, 'severity']} label="labels.severity">
+                    <Select options={[{ value: 'warning', label: 'warning' }, { value: 'critical', label: 'critical' }, { value: 'info', label: 'info' }, { value: '', label: '不设置' }]} />
+                  </Form.Item>
+                  <Form.Item name={[field.name, 'summary']} label="annotations.summary">
+                    <Input placeholder="告警摘要，支持 {{ $labels.xxx }} 模板" />
+                  </Form.Item>
+                </div>
+                <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(field.name)}>删除规则</Button>
+              </div>
+            ))}
+            <Button icon={<PlusOutlined />} onClick={() => add(emptyAlertRule())}>添加规则</Button>
+          </>
+        )}
+      </Form.List>
+    </>
+  )
+}
+
+const RECEIVER_TYPES = [
+  { value: 'email', label: '邮件 Email' },
+  { value: 'slack', label: 'Slack' },
+  { value: 'webhook', label: 'Webhook' },
+  { value: 'pagerduty', label: 'PagerDuty' },
+  { value: 'opsgenie', label: 'OpsGenie' },
+  { value: 'null', label: '不发送（null）' },
+]
+
+const WEBHOOK_DRIVER_PRESETS = { msTeams: 'MS Teams', alibabaSMS: '阿里云短信' }
+
+const emptyReceiver = () => ({ name: '', type: 'webhook', url: '', sendResolved: true })
+
+const RECEIVER_CONFIG_KEYS = {
+  email: { key: 'emailConfigs', fields: ['to', 'from', 'smarthost'] },
+  slack: { key: 'slackConfigs', fields: ['channel', 'apiURL'] },
+  webhook: { key: 'webhookConfigs', fields: ['url', 'sendResolved'] },
+  pagerduty: { key: 'pagerdutyConfigs', fields: ['routingKey'] },
+  opsgenie: { key: 'opsgenieConfigs', fields: ['apiKey'] },
+}
+
+function secretRef(text) {
+  const [name, ...rest] = String(text || '').split('/')
+  return { name: (name || '').trim(), key: (rest.join('/') || 'value').trim() }
+}
+
+function receiverToForm(receiver) {
+  const keys = Object.keys(receiver || {}).filter((key) => key !== 'name')
+  const base = { name: receiver?.name || '' }
+  if (keys.length === 0) return { ...base, type: 'null' }
+  if (keys.length !== 1) return null
+  const known = Object.values(RECEIVER_CONFIG_KEYS).find((item) => item.key === keys[0])
+  if (!known) return null
+  const entries = receiver[keys[0]]
+  if (!Array.isArray(entries) || entries.length !== 1) return null
+  const entry = entries[0] || {}
+  if (Object.keys(entry).some((field) => !known.fields.includes(field))) return null
+  switch (known.key) {
+    case 'emailConfigs':
+      return { ...base, type: 'email', to: entry.to || '', from: entry.from || '', smarthost: entry.smarthost || '' }
+    case 'slackConfigs':
+      return { ...base, type: 'slack', channel: entry.channel || '', apiURL: entry.apiURL ? `${entry.apiURL.name}/${entry.apiURL.key}` : '' }
+    case 'webhookConfigs':
+      return { ...base, type: 'webhook', url: entry.url || '', sendResolved: entry.sendResolved !== false }
+    case 'pagerdutyConfigs':
+      return { ...base, type: 'pagerduty', routingKey: entry.routingKey || '' }
+    default:
+      return { ...base, type: 'opsgenie', apiKey: entry.apiKey || '' }
+  }
+}
+
+// AlertmanagerConfig 表单：接收器列表 + 根路由，与 Rancher 的 Route/Receiver 表单对应。
+// 更复杂的写法（嵌套路由、抑制规则、多端点）回退到 JSON 编辑。
+const alertmanagerConfigEditor = {
+  fromSpec: (spec) => {
+    const route = spec?.route || {}
+    const routeKeys = ['receiver', 'groupBy', 'groupWait', 'groupInterval', 'repeatInterval', 'matchers']
+    if (Object.keys(route).some((key) => !routeKeys.includes(key))) return null
+    if ((spec?.inhibitRules || []).length) return null
+    const rawReceivers = spec?.receivers || []
+    const receivers = rawReceivers.map(receiverToForm)
+    if (receivers.some((receiver) => receiver === null)) return null
+    return {
+      routeReceiver: route.receiver || receivers[0]?.name || 'null',
+      groupBy: route.groupBy || ['namespace'],
+      groupWait: route.groupWait || '30s',
+      groupInterval: route.groupInterval || '5m',
+      repeatInterval: route.repeatInterval || '12h',
+      matchers: (route.matchers || []).map((matcher) => `${matcher.name || ''}${matcher.matchType === '=~' ? '=~' : '='}${matcher.value ?? ''}`),
+      receivers: receivers.length ? receivers : [emptyReceiver()],
+    }
+  },
+  toSpec: (values) => {
+    const receivers = (values.receivers || [])
+      .filter((item) => item?.name?.trim())
+      .map((item) => {
+        const receiver = { name: item.name.trim() }
+        switch (item.type) {
+          case 'email':
+            receiver.emailConfigs = [{ to: item.to || '', from: item.from || '', smarthost: item.smarthost || '' }]
+            break
+          case 'slack':
+            receiver.slackConfigs = [{ channel: item.channel || '', ...(item.apiURL ? { apiURL: secretRef(item.apiURL) } : {}) }]
+            break
+          case 'webhook':
+            receiver.webhookConfigs = [{ url: item.url || '', sendResolved: item.sendResolved !== false }]
+            break
+          case 'pagerduty':
+            receiver.pagerdutyConfigs = [{ routingKey: item.routingKey || '' }]
+            break
+          case 'opsgenie':
+            receiver.opsgenieConfigs = [{ apiKey: item.apiKey || '' }]
+            break
+          default:
+            break
+        }
+        return receiver
+      })
+    const matchers = (values.matchers || []).map((text) => String(text).trim()).filter(Boolean).map((text) => {
+      const index = text.indexOf('=')
+      if (index < 0) return { name: text, value: '', matchType: '=' }
+      const name = text.slice(0, index).trim()
+      const raw = text.slice(index + 1)
+      return raw.startsWith('~') ? { name, value: raw.slice(1), matchType: '=~' } : { name, value: raw, matchType: '=' }
+    })
+    return {
+      route: {
+        receiver: (values.routeReceiver || 'null').trim(),
+        groupBy: values.groupBy || [],
+        groupWait: values.groupWait || '30s',
+        groupInterval: values.groupInterval || '5m',
+        repeatInterval: values.repeatInterval || '12h',
+        matchers,
+      },
+      receivers,
+    }
+  },
+  columns: [
+    {
+      title: '接收器',
+      key: 'receivers',
+      render: (_, row) => (row.object?.spec?.receivers || []).map((receiver) => receiver.name).filter(Boolean).join(', ') || '-',
+    },
+    { title: '根路由 →', key: 'route', render: (_, row) => row.object?.spec?.route?.receiver || '-' },
+  ],
+  render: (form, context) => <AlertmanagerConfigFields form={form} presets={context?.presets} />,
+}
+
+function AlertmanagerConfigFields({ form, presets }) {
+  const receivers = Form.useWatch('receivers', form) || []
+  const receiverOptions = receivers
+    .map((receiver, index) => ({ value: (receiver?.name || '').trim(), label: receiver?.name?.trim() || `接收器 ${index + 1}` }))
+    .filter((option) => option.value)
+  return (
+    <>
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 10 }}
+        message="AlertmanagerConfig 只处理所在命名空间的告警（与 Rancher 一致）；没有命名空间标签的告警请在「监控中心」配置默认通知。"
+      />
+      <Form.List name="receivers">
+        {(fields, { add, remove }) => (
+          <>
+            {fields.map((field) => {
+              const type = receivers[field.name]?.type || 'webhook'
+              return (
+                <div key={field.key} style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: 12, marginBottom: 10 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 170px', gap: 8 }}>
+                    <Form.Item name={[field.name, 'name']} label="接收器名称" rules={[{ required: true, message: '请输入接收器名称' }]}>
+                      <Input placeholder="例如 ops-team" />
+                    </Form.Item>
+                    <Form.Item name={[field.name, 'type']} label="类型">
+                      <Select options={RECEIVER_TYPES} />
+                    </Form.Item>
+                  </div>
+                  {type === 'email' && (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                      <Form.Item name={[field.name, 'to']} label="收件人" rules={[{ required: true, message: '请输入收件人' }]}><Input placeholder="ops@example.com" /></Form.Item>
+                      <Form.Item name={[field.name, 'from']} label="发件人"><Input placeholder="alertmanager@example.com" /></Form.Item>
+                      <Form.Item name={[field.name, 'smarthost']} label="SMTP 地址"><Input placeholder="smtp.example.com:587" /></Form.Item>
+                    </div>
+                  )}
+                  {type === 'slack' && (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                      <Form.Item name={[field.name, 'channel']} label="Channel" rules={[{ required: true, message: '请输入 Channel' }]}><Input placeholder="#alerts 或 CHANNEL_ID" /></Form.Item>
+                      <Form.Item name={[field.name, 'apiURL']} label="API 地址（Secret 名/键）" extra="与 AlertmanagerConfig 同命名空间的 Secret，例如 slack-token/api-url"><Input placeholder="slack-token/api-url" /></Form.Item>
+                    </div>
+                  )}
+                  {type === 'webhook' && (
+                    <>
+                      <Form.Item name={[field.name, 'url']} label="Webhook 地址" rules={[{ required: true, message: '请输入 Webhook 地址' }]}>
+                        <Input placeholder="https://example.com/hook" />
+                      </Form.Item>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
+                        <Form.Item name={[field.name, 'sendResolved']} valuePropName="checked" noStyle><Checkbox>同时发送恢复通知</Checkbox></Form.Item>
+                        {presets && (
+                          <>
+                            <span className="muted" style={{ fontSize: 12 }}>驱动预设：</span>
+                            {Object.entries(presets).map(([key, url]) => (
+                              <Button key={key} size="small" onClick={() => form.setFieldValue(['receivers', field.name, 'url'], url)}>
+                                {WEBHOOK_DRIVER_PRESETS[key] || key}
+                              </Button>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                  {type === 'pagerduty' && (
+                    <Form.Item name={[field.name, 'routingKey']} label="Integration Routing Key" rules={[{ required: true, message: '请输入 Routing Key' }]}><Input /></Form.Item>
+                  )}
+                  {type === 'opsgenie' && (
+                    <Form.Item name={[field.name, 'apiKey']} label="OpsGenie API Key" rules={[{ required: true, message: '请输入 API Key' }]}><Input /></Form.Item>
+                  )}
+                  {type === 'null' && <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>不发送任何通知，仅作为占位接收器。</div>}
+                  <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(field.name)}>删除接收器</Button>
+                </div>
+              )
+            })}
+            <Button icon={<PlusOutlined />} onClick={() => add(emptyReceiver())}>添加接收器</Button>
+          </>
+        )}
+      </Form.List>
+      <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid #e5e7eb' }}>
+        <div className="label" style={{ marginBottom: 8 }}>根路由</div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          <Form.Item name="routeReceiver" label="接收器" rules={[{ required: true, message: '请选择接收器' }]} extra="从上方的接收器中选择。">
+            <Select options={receiverOptions} />
+          </Form.Item>
+          <Form.Item name="groupBy" label="group_by" extra="按这些标签分组后合并发送。">
+            <Select mode="tags" placeholder="namespace" options={['namespace', 'alertname', 'severity', 'pod', 'instance'].map((value) => ({ value, label: value }))} />
+          </Form.Item>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+          <Form.Item name="groupWait" label="group_wait"><Input placeholder="30s" /></Form.Item>
+          <Form.Item name="groupInterval" label="group_interval"><Input placeholder="5m" /></Form.Item>
+          <Form.Item name="repeatInterval" label="repeat_interval"><Input placeholder="12h" /></Form.Item>
+        </div>
+        <Form.Item name="matchers" label="匹配条件 matchers" extra="格式 name=value 或 name=~正则；留空表示该命名空间的全部告警。">
+          <Select mode="tags" placeholder="severity=critical" />
+        </Form.Item>
+      </div>
     </>
   )
 }

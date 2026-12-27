@@ -1942,7 +1942,7 @@ func invalidateResourceCache(c *cache.Client) {
 		"network_services", "network_ingresses", "network_policies",
 		"config_configmaps", "config_secrets", "config_hpas",
 		"storage_volumes", "storage_classes", "storage_snapshots",
-		"observability_alert_rules", "observability_alert_events", "observability_logs",
+		"observability_alert_events", "observability_logs",
 		"ops_backups", "ops_inspections",
 		"delivery_gitops_apps", "delivery_releases",
 		"operation_cost_rows", "operation_invoices", "operation_tickets",

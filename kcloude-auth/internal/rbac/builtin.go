@@ -18,6 +18,13 @@ var projectResources = []string{
 	"namespaces", "resourcequotas", "projects", "workloadyaml", "ingresscontrollers",
 }
 
+// monitoringReadResources 是监控相关的只读资源：组件状态、指标查询、告警与静默、监控 CR。
+// cluster-member 与 monitoring-ui-view 都按此范围授予读权限，对应 chart 自带的 monitoring-view 聚合角色。
+var monitoringReadResources = []string{
+	"monitoringstacks", "monitoringqueries", "alerts", "alertmanagersilences", "events",
+	"prometheusrules", "servicemonitors", "podmonitors", "alertmanagerconfigs",
+}
+
 var clusterResources = []string{
 	"clusters", "nodes", "clusterops", "projects", "namespaces", "resourcequotas",
 	"clusterroletemplatebindings", "projectroletemplatebindings", "persistentvolumes",
@@ -218,10 +225,13 @@ func DefaultRoleTemplates() []RoleTemplate {
 			Name:        "cluster-member",
 			DisplayName: "Cluster Member",
 			Context:     ContextCluster,
-			Description: "集群成员，可查看集群信息并创建项目",
+			Description: "集群成员，可查看集群信息与监控告警，并创建项目",
 			Rules: []Rule{
 				ruleFor([]string{"clusters", "nodes", "clusterops", "projects", "namespaces", "resourcequotas", "clusterroletemplatebindings", "storageclasses", "ingressclasses", "persistentvolumes"}, readVerbs),
 				ruleFor([]string{"projects"}, []string{"create"}),
+				// 下游已映射为 Kubernetes view（含 chart 的 monitoring-view 聚合角色），
+				// 平台层对监控资源同样给只读，写操作仍只有集群所有者可以执行。
+				ruleFor(monitoringReadResources, readVerbs),
 			},
 			Builtin: true,
 			Locked:  true,
@@ -234,6 +244,14 @@ func DefaultRoleTemplates() []RoleTemplate {
 			Rules:       []Rule{ruleFor([]string{"*"}, allVerbs)},
 			Builtin:     true,
 			Locked:      true,
+		},
+		{
+			Name:        "monitoring-ui-view",
+			DisplayName: "View Monitoring",
+			Context:     ContextCluster,
+			Description: "查看监控组件状态、指标、告警与 Grafana（对应 Rancher 的 View Monitoring 角色）",
+			Rules:       []Rule{ruleFor(monitoringReadResources, readVerbs)},
+			Builtin:     true,
 		},
 		{
 			Name:        "nodes-manage",

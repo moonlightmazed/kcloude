@@ -71,7 +71,7 @@ func kubernetesRoleForTemplate(name string) (string, error) {
 		return "admin", nil
 	case "project-member", "workloads-manage":
 		return "edit", nil
-	case "read-only", "cluster-member":
+	case "read-only", "cluster-member", "monitoring-ui-view":
 		return "view", nil
 	case "nodes-manage":
 		return nodesManageClusterRole, nil

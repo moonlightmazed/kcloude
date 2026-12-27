@@ -2,20 +2,14 @@ package main
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/cloudwego/hertz/pkg/app/server"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
 )
 
@@ -38,41 +32,45 @@ var (
 func registerMonitoringResourceRoutes(h *server.Hertz) {
 	configs := []kubeclient.LiveResourceConfig{
 		{
-			Module:     "observability",
-			Resource:   "prometheus-rules",
-			GVR:        gvrPrometheusRules,
-			Kind:       monitoringPrometheusRuleKind,
-			Namespaced: true,
+			Module:              "observability",
+			Resource:            "prometheus-rules",
+			NotInstalledMessage: "Monitoring 组件未安装，无法管理该类资源",
+			GVR:                 gvrPrometheusRules,
+			Kind:                monitoringPrometheusRuleKind,
+			Namespaced:          true,
 			WriteGuard: func(desired, _ *unstructured.Unstructured, _ string) error {
 				return validateMonitoringRuleRequest(desired)
 			},
 		},
 		{
-			Module:     "observability",
-			Resource:   "service-monitors",
-			GVR:        gvrServiceMonitors,
-			Kind:       monitoringServiceMonitorKind,
-			Namespaced: true,
+			Module:              "observability",
+			Resource:            "service-monitors",
+			NotInstalledMessage: "Monitoring 组件未安装，无法管理该类资源",
+			GVR:                 gvrServiceMonitors,
+			Kind:                monitoringServiceMonitorKind,
+			Namespaced:          true,
 			WriteGuard: func(desired, _ *unstructured.Unstructured, _ string) error {
 				return validateMonitoringRuleRequest(desired)
 			},
 		},
 		{
-			Module:     "observability",
-			Resource:   "pod-monitors",
-			GVR:        gvrPodMonitors,
-			Kind:       monitoringPodMonitorKind,
-			Namespaced: true,
+			Module:              "observability",
+			Resource:            "pod-monitors",
+			NotInstalledMessage: "Monitoring 组件未安装，无法管理该类资源",
+			GVR:                 gvrPodMonitors,
+			Kind:                monitoringPodMonitorKind,
+			Namespaced:          true,
 			WriteGuard: func(desired, _ *unstructured.Unstructured, _ string) error {
 				return validateMonitoringRuleRequest(desired)
 			},
 		},
 		{
-			Module:     "observability",
-			Resource:   "alertmanager-configs",
-			GVR:        gvrAlertmanagerConfigs,
-			Kind:       monitoringAlertmanagerConfigKind,
-			Namespaced: true,
+			Module:              "observability",
+			Resource:            "alertmanager-configs",
+			NotInstalledMessage: "Monitoring 组件未安装，无法管理该类资源",
+			GVR:                 gvrAlertmanagerConfigs,
+			Kind:                monitoringAlertmanagerConfigKind,
+			Namespaced:          true,
 			WriteGuard: func(desired, _ *unstructured.Unstructured, _ string) error {
 				return validateMonitoringRuleRequest(desired)
 			},
@@ -190,174 +188,6 @@ func monitoringSelectorNonEmpty(value any) bool {
 	return false
 }
 
-func alertRuleToPrometheusRule(rule map[string]any) (*unstructured.Unstructured, error) {
-	name := strings.TrimSpace(textOr(rule["name"], ""))
-	cluster := strings.TrimSpace(textOr(rule["cluster"], ""))
-	expr := strings.TrimSpace(textOr(rule["expr"], ""))
-	if name == "" {
-		return nil, fmt.Errorf("告警规则缺少 name")
-	}
-	if expr == "" {
-		return nil, fmt.Errorf("告警规则缺少 PromQL 表达式")
-	}
-	clusterLabel := prometheusClusterLabel()
-	if cluster != "" && cluster != "全局" && !expressionHasClusterMatcher(expr, clusterLabel, cluster) {
-		return nil, fmt.Errorf("集群规则表达式必须显式包含 %s=%q 标签匹配，才能安全同步到 PrometheusRule", clusterLabel, cluster)
-	}
-	hash := sha1.Sum([]byte(cluster + "/" + name))
-	digest := hex.EncodeToString(hash[:])
-	resourceName := "kcloude-" + digest
-	ruleLabels := map[string]any{
-		"severity":     textOr(rule["severity"], "警告"),
-		"kcloude_rule": name,
-	}
-	if namespace := strings.TrimSpace(textOr(rule["namespace"], "")); namespace != "" {
-		ruleLabels["namespace"] = namespace
-	}
-	if cluster != "" && cluster != "全局" {
-		ruleLabels["cluster"] = cluster
-	}
-	generatedRule := map[string]any{
-		"alert":  name,
-		"expr":   expr,
-		"labels": ruleLabels,
-		"annotations": map[string]any{
-			"summary": "Kcloude 告警: " + name,
-		},
-	}
-	if channel := strings.TrimSpace(textOr(rule["channel"], "")); channel != "" {
-		generatedRule["annotations"].(map[string]any)["channel"] = channel
-	}
-	if duration := parseAlertFor(textOr(rule["for"], "")); duration > 0 {
-		generatedRule["for"] = formatPrometheusDuration(duration)
-	} else {
-		generatedRule["for"] = "0s"
-	}
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": monitoringCoreGroup + "/v1",
-		"kind":       monitoringPrometheusRuleKind,
-		"metadata": map[string]any{
-			"name":      resourceName,
-			"namespace": monitoringNamespace,
-			"labels": map[string]any{
-				monitoringManagedLabel:  "true",
-				"kcloude.io/alert-rule": digest,
-			},
-		},
-		"spec": map[string]any{
-			"groups": []any{
-				map[string]any{
-					"name":  "kcloude-" + digest[:12],
-					"rules": []any{generatedRule},
-				},
-			},
-		},
-	}}, nil
-}
-
-func expressionHasClusterMatcher(expr, label, cluster string) bool {
-	compact := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").Replace(expr)
-	quotedCluster := strconv.Quote(cluster)
-	return strings.Contains(compact, label+"="+quotedCluster) ||
-		strings.Contains(compact, label+"=~"+quotedCluster)
-}
-
-func formatPrometheusDuration(duration time.Duration) string {
-	if duration <= 0 {
-		return "0s"
-	}
-	parts := make([]string, 0, 3)
-	if hours := duration / time.Hour; hours > 0 {
-		parts = append(parts, strconv.FormatInt(int64(hours), 10)+"h")
-		duration -= hours * time.Hour
-	}
-	if minutes := duration / time.Minute; minutes > 0 {
-		parts = append(parts, strconv.FormatInt(int64(minutes), 10)+"m")
-		duration -= minutes * time.Minute
-	}
-	if seconds := duration / time.Second; seconds > 0 {
-		parts = append(parts, strconv.FormatInt(int64(seconds), 10)+"s")
-		duration -= seconds * time.Second
-	}
-	if len(parts) == 0 {
-		return duration.String()
-	}
-	if duration > 0 {
-		parts = append(parts, duration.String())
-	}
-	return strings.Join(parts, "")
-}
-
-func syncAlertRuleToKubernetes(ctx context.Context, clients *kubeclient.Clients, rule map[string]any) (map[string]any, error) {
-	if clients == nil || clients.Dynamic == nil {
-		return nil, fmt.Errorf("Kubernetes dynamic 客户端不可用")
-	}
-	available, err := monitoringResourceAvailable(ctx, clients, monitoringCoreGroup+"/v1", "prometheusrules")
-	if err != nil {
-		return nil, err
-	}
-	if !available {
-		return nil, fmt.Errorf("Monitoring PrometheusRule CRD 未安装")
-	}
-	desired, err := alertRuleToPrometheusRule(rule)
-	if err != nil {
-		return nil, err
-	}
-	resource := clients.Dynamic.Resource(gvrPrometheusRules).Namespace(desired.GetNamespace())
-	existing, err := resource.Get(ctx, desired.GetName(), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		created, createErr := resource.Create(ctx, desired, metav1.CreateOptions{})
-		if createErr != nil {
-			return nil, fmt.Errorf("创建 PrometheusRule 失败: %w", createErr)
-		}
-		return syncResultFromObject(created), nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("读取 PrometheusRule 失败: %w", err)
-	}
-	if existing.GetLabels()[monitoringManagedLabel] != "true" {
-		return nil, fmt.Errorf("同名 PrometheusRule %s 不是由 Kcloude 管理，拒绝覆盖", desired.GetName())
-	}
-	desired.SetResourceVersion(existing.GetResourceVersion())
-	updated, err := resource.Update(ctx, desired, metav1.UpdateOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("更新 PrometheusRule 失败: %w", err)
-	}
-	return syncResultFromObject(updated), nil
-}
-
-func deleteAlertRuleFromKubernetes(ctx context.Context, clients *kubeclient.Clients, rule map[string]any) error {
-	if clients == nil || clients.Dynamic == nil {
-		return fmt.Errorf("Kubernetes dynamic 客户端不可用")
-	}
-	available, err := monitoringResourceAvailable(ctx, clients, monitoringCoreGroup+"/v1", "prometheusrules")
-	if err != nil {
-		return err
-	}
-	if !available {
-		return nil
-	}
-	desired, err := alertRuleToPrometheusRule(rule)
-	if err != nil {
-		return err
-	}
-	resource := clients.Dynamic.Resource(gvrPrometheusRules).Namespace(desired.GetNamespace())
-	existing, err := resource.Get(ctx, desired.GetName(), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("读取 PrometheusRule 失败: %w", err)
-	}
-	if existing.GetLabels()[monitoringManagedLabel] != "true" {
-		return fmt.Errorf("同名 PrometheusRule %s 不是由 Kcloude 管理，拒绝删除", desired.GetName())
-	}
-	if err := resource.Delete(ctx, desired.GetName(), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("删除 PrometheusRule 失败: %w", err)
-	}
-	return nil
-}
-
 func monitoringResourceAvailable(ctx context.Context, clients *kubeclient.Clients, groupVersion, resourceName string) (bool, error) {
 	if clients == nil || clients.Kube == nil {
 		return false, fmt.Errorf("Kubernetes 客户端不可用")
@@ -375,118 +205,4 @@ func monitoringResourceAvailable(ctx context.Context, clients *kubeclient.Client
 		}
 	}
 	return false, nil
-}
-
-func syncResultFromObject(object *unstructured.Unstructured) map[string]any {
-	return map[string]any{
-		"kind":            object.GetKind(),
-		"name":            object.GetName(),
-		"namespace":       object.GetNamespace(),
-		"resourceVersion": object.GetResourceVersion(),
-		"status":          "Synced",
-	}
-}
-
-func alertRuleSyncAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-	cluster := strings.TrimSpace(textOr(a.Current["cluster"], ""))
-	if cluster == "" || cluster == "全局" {
-		return nil, fmt.Errorf("同步到 Prometheus 需要指定具体集群")
-	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-	if err != nil {
-		return nil, err
-	}
-	synced, err := syncAlertRuleToKubernetes(ctx, clients, a.Current)
-	if err != nil {
-		return nil, err
-	}
-	a.Current["engine"] = "prometheus"
-	a.Current["prometheusRuleName"] = synced["name"]
-	a.Current["prometheusNamespace"] = synced["namespace"]
-	a.Current["syncedAt"] = crud.Now()
-	a.Current["prometheusStatus"] = "Synced"
-	return a.Save(ctx)
-}
-
-func alertRuleUnsyncAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-	cluster := strings.TrimSpace(textOr(a.Current["cluster"], ""))
-	if cluster != "" && cluster != "全局" {
-		clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-		if err != nil {
-			return nil, err
-		}
-		if err := deleteAlertRuleFromKubernetes(ctx, clients, a.Current); err != nil {
-			return nil, err
-		}
-	}
-	a.Current["engine"] = "kcloude"
-	delete(a.Current, "prometheusRuleName")
-	delete(a.Current, "prometheusNamespace")
-	delete(a.Current, "syncedAt")
-	a.Current["prometheusStatus"] = "NotSynced"
-	return a.Save(ctx)
-}
-
-func shouldSkipLocalAlertEvaluation(data map[string]any) bool {
-	return strings.EqualFold(textOr(data["engine"], ""), "prometheus") ||
-		strings.TrimSpace(textOr(data["prometheusRuleName"], "")) != ""
-}
-
-func prepareLocalAlertRuleCreate(body map[string]any) {
-	body["engine"] = "kcloude"
-	body["prometheusStatus"] = "NotSynced"
-	delete(body, "prometheusRuleName")
-	delete(body, "prometheusNamespace")
-	delete(body, "syncedAt")
-}
-
-func prepareLocalAlertRuleUpdate(current, body map[string]any) {
-	for _, key := range []string{"engine", "prometheusRuleName", "prometheusNamespace", "syncedAt", "prometheusStatus"} {
-		if value, ok := current[key]; ok {
-			body[key] = value
-		} else {
-			delete(body, key)
-		}
-	}
-}
-
-func syncUpdatedPrometheusAlertRule(ctx context.Context, current, body map[string]any) error {
-	if !strings.EqualFold(textOr(current["engine"], ""), "prometheus") {
-		return nil
-	}
-	merged := map[string]any{}
-	for key, value := range current {
-		merged[key] = value
-	}
-	for key, value := range body {
-		merged[key] = value
-	}
-	cluster := strings.TrimSpace(textOr(merged["cluster"], ""))
-	if cluster == "" || cluster == "全局" {
-		return fmt.Errorf("已同步的告警规则必须保留具体集群")
-	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-	if err != nil {
-		return err
-	}
-	if _, err := syncAlertRuleToKubernetes(ctx, clients, merged); err != nil {
-		return err
-	}
-	body["syncedAt"] = crud.Now()
-	return nil
-}
-
-func deleteSyncedPrometheusAlertRule(ctx context.Context, current map[string]any) error {
-	if !strings.EqualFold(textOr(current["engine"], ""), "prometheus") {
-		return nil
-	}
-	cluster := strings.TrimSpace(textOr(current["cluster"], ""))
-	if cluster == "" || cluster == "全局" {
-		return fmt.Errorf("已同步的告警规则缺少具体集群")
-	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-	if err != nil {
-		return err
-	}
-	return deleteAlertRuleFromKubernetes(ctx, clients, current)
 }

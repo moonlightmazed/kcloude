@@ -38,7 +38,7 @@ var resourceAlias = map[string]string{
 	"projects":                       "projects", "project-namespaces": "namespaces", "project-quotas": "resourcequotas",
 	"auth-configs": "authconfigs", "principals": "principals",
 	"groups": "groups", "group-members": "groupmembers",
-	"alert-rules": "prometheusrules", "alert-events": "alerts", "logs": "logs",
+	"alert-events": "alerts", "logs": "logs",
 	"backups": "backups", "inspections": "inspections",
 	"gitops-apps": "gitrepos", "releases": "releases",
 	"cost-rows": "costrows", "invoices": "invoices", "tickets": "tickets",
@@ -167,8 +167,11 @@ func observabilityPermissionForRequest(method, path string) (permission, bool) {
 			switch parts[3] {
 			case "install":
 				return permission{Resource: "monitoringstacks", Verb: "update", Scope: ScopeCluster}, true
-			case "uninstall":
+			case "uninstall", "remove-crds":
 				return permission{Resource: "monitoringstacks", Verb: "delete", Scope: ScopeCluster}, true
+			case "configure":
+				// 编辑集群级默认通知等 chart 值，属于组件配置，集群所有者即可操作。
+				return permission{Resource: "monitoringstacks", Verb: "update", Scope: ScopeCluster}, true
 			}
 		}
 		return permission{Resource: "monitoringstacks", Verb: verb, Scope: ScopeCluster}, true
@@ -209,9 +212,12 @@ func observabilityPermissionForRequest(method, path string) (permission, bool) {
 		return permission{Resource: "logginginstances", Verb: verb, Scope: ScopeCluster}, true
 	case "events":
 		return permission{Resource: "events", Verb: verb, Scope: ScopeProject}, true
+	case "grafana":
+		// 签发 Grafana 入口票据属于只读访问，实际代理仍以调用者身份经过 Kubernetes 服务代理鉴权。
+		return permission{Resource: "monitoringqueries", Verb: "get", Scope: ScopeProject}, true
 	case "logs":
 		return permission{Resource: "logs", Verb: verb, Scope: ScopeProject}, true
-	case "alert-rules", "prometheus-rules":
+	case "prometheus-rules":
 		return permission{Resource: "prometheusrules", Verb: verb, Scope: ScopeProject}, true
 	case "alert-events":
 		return permission{Resource: "alerts", Verb: verb, Scope: ScopeProject}, true
@@ -264,8 +270,18 @@ func methodVerb(method string, hasID bool, hasAction bool, parts []string) strin
 	}
 }
 
+// knownAPIModules 列出已登记授权映射的 API 模块（/api/<module>/...）。
+// 新增模块必须在这里登记，并在 resourceScope 中声明作用域；未登记的模块默认拒绝。
+var knownAPIModules = map[string]bool{
+	"auth": true, "cluster": true, "config": true, "delivery": true, "fleet": true,
+	"k8s": true, "network": true, "observability": true, "operation": true, "ops": true,
+	"overview": true, "security": true, "storage": true, "system": true, "workload": true,
+}
+
 func resourceScope(module, rawResource, resource string) string {
 	switch module {
+	case "auth", "overview":
+		return ScopeGlobal
 	case "cluster":
 		if rawResource == "clusters" {
 			return ScopeCluster
@@ -318,6 +334,6 @@ func resourceScope(module, rawResource, resource string) string {
 		}
 		return ScopeFleetWorkspace
 	default:
-		return ScopeGlobal
+		return ScopeUnknown
 	}
 }

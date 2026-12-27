@@ -16,6 +16,8 @@ const (
 	ScopeProject        = "project"
 	ScopeSelf           = "self"
 	ScopeFleetWorkspace = "fleet-workspace"
+	// ScopeUnknown 表示请求所属的 API 模块没有登记授权映射，授权时默认拒绝。
+	ScopeUnknown = "unknown"
 )
 
 // Rule is a Kcloude/Rancher style RBAC rule.

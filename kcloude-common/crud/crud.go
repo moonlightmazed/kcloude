@@ -543,7 +543,7 @@ func resourceNamespaced(r *Resource) bool {
 	case "deployments", "pods", "statefulsets", "daemonsets", "jobs", "cronjobs",
 		"helm-apps", "services", "ingresses", "policies", "volumes", "snapshots",
 		"configmaps", "secrets", "hpas", "backups", "releases", "gitops-apps",
-		"alert-rules", "alert-events", "logs", "cost-rows":
+		"alert-events", "logs", "cost-rows":
 		return true
 	default:
 		return false

@@ -72,6 +72,11 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 		decision.AllNamespaces = true
 		return decision, nil
 	}
+	// 未登记授权映射的模块默认拒绝，避免新增接口因默认作用域被意外放行。
+	if perm.Scope == ScopeUnknown {
+		decision.Reason = "接口未登记授权映射，默认拒绝"
+		return decision, nil
+	}
 	if perm.Scope == ScopeFleetWorkspace {
 		return authorizeFleetWorkspace(ctx, conn, req, perm, globalBindings)
 	}

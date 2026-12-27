@@ -73,11 +73,6 @@ type alertEventStore interface {
 	Update(ctx context.Context, id uint64, data map[string]any) error
 }
 
-type alertNotification struct {
-	Event map[string]any
-	Title string
-}
-
 func registerAlertmanagerRoutes(h *server.Hertz) {
 	h.GET("/api/observability/alertmanager/alerts", alertmanagerAlertsHandler)
 	h.GET("/api/observability/alertmanager/silences", alertmanagerListSilencesHandler)
@@ -255,7 +250,9 @@ func fallbackAlertFingerprint(labels map[string]string, startsAt time.Time) stri
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-func syncAlertmanagerEvents(ctx context.Context, conn *sql.DB, cacheClient *cache.Client, cluster string, alerts []alertmanagerAlert, notify func(event map[string]any, title string) error) (created, updated, resolved int, err error) {
+// syncAlertmanagerEvents 把 Alertmanager 当前告警同步为平台的告警事件历史。
+// 通知由 Alertmanager 按 Receiver/Route 发送，平台不再重复推送。
+func syncAlertmanagerEvents(ctx context.Context, conn *sql.DB, cacheClient *cache.Client, cluster string, alerts []alertmanagerAlert) (created, updated, resolved int, err error) {
 	if conn == nil {
 		return 0, 0, 0, fmt.Errorf("数据库不可用")
 	}
@@ -264,14 +261,7 @@ func syncAlertmanagerEvents(ctx context.Context, conn *sql.DB, cacheClient *cach
 		return 0, 0, 0, err
 	}
 	store := &sqlAlertEventStore{q: tx, cache: cacheClient}
-	notifications := make([]alertNotification, 0)
-	created, updated, resolved, err = syncAlertmanagerEventsWithStore(
-		ctx, store, cluster, alerts, time.Now(), alertmanagerResolveGrace(),
-		func(event map[string]any, title string) error {
-			notifications = append(notifications, alertNotification{Event: cloneAnyMap(event), Title: title})
-			return nil
-		},
-	)
+	created, updated, resolved, err = syncAlertmanagerEventsWithStore(ctx, store, cluster, alerts, time.Now(), alertmanagerResolveGrace())
 	if err != nil {
 		_ = tx.Rollback()
 		return 0, 0, 0, err
@@ -279,17 +269,10 @@ func syncAlertmanagerEvents(ctx context.Context, conn *sql.DB, cacheClient *cach
 	if err := tx.Commit(); err != nil {
 		return 0, 0, 0, err
 	}
-	if notify != nil {
-		for _, item := range notifications {
-			if notifyErr := notify(item.Event, item.Title); notifyErr != nil {
-				logger.Printf("[observability] Alertmanager 通知发送失败: %v", notifyErr)
-			}
-		}
-	}
 	return created, updated, resolved, nil
 }
 
-func syncAlertmanagerEventsWithStore(ctx context.Context, store alertEventStore, cluster string, alerts []alertmanagerAlert, now time.Time, grace time.Duration, notify func(event map[string]any, title string) error) (created, updated, resolved int, err error) {
+func syncAlertmanagerEventsWithStore(ctx context.Context, store alertEventStore, cluster string, alerts []alertmanagerAlert, now time.Time, grace time.Duration) (created, updated, resolved int, err error) {
 	existingRows, err := store.ListByCluster(ctx, cluster)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("读取 Alertmanager 事件失败: %w", err)
@@ -326,22 +309,12 @@ func syncAlertmanagerEventsWithStore(ctx context.Context, store alertEventStore,
 			if err := store.Update(ctx, previous.ID, event); err != nil {
 				return created, updated, resolved, fmt.Errorf("更新 Alertmanager 事件失败: %w", err)
 			}
-			if alertmanagerShouldNotifyFiring(previous.Data, event) && notify != nil {
-				if err := notify(event, "告警触发"); err != nil {
-					return created, updated, resolved, err
-				}
-			}
 			continue
 		}
 		if err := store.Insert(ctx, id, event); err != nil {
 			return created, updated, resolved, fmt.Errorf("写入 Alertmanager 事件失败: %w", err)
 		}
 		created++
-		if alertmanagerShouldNotifyFiring(nil, event) && notify != nil {
-			if err := notify(event, "告警触发"); err != nil {
-				return created, updated, resolved, err
-			}
-		}
 	}
 	for _, row := range existingRows {
 		id := textOr(row.Data["id"], "")
@@ -369,26 +342,8 @@ func syncAlertmanagerEventsWithStore(ctx context.Context, store alertEventStore,
 			return created, updated, resolved, fmt.Errorf("恢复 Alertmanager 事件失败: %w", err)
 		}
 		resolved++
-		if notify != nil {
-			if err := notify(data, "告警恢复"); err != nil {
-				return created, updated, resolved, err
-			}
-		}
 	}
 	return created, updated, resolved, nil
-}
-
-func alertmanagerShouldNotifyFiring(previous, current map[string]any) bool {
-	if observabilityBool(current["silenced"]) || textOr(current["status"], "") != "Firing" {
-		return false
-	}
-	if previous == nil {
-		return true
-	}
-	if textOr(previous["status"], "") == "Resolved" || !observabilityBool(previous["firing"]) {
-		return true
-	}
-	return observabilityBool(previous["silenced"])
 }
 
 func observabilityBool(value any) bool {
@@ -535,7 +490,7 @@ func buildAlertmanagerSilenceRequest(body map[string]any, actor string, now time
 	}}
 	for _, field := range []string{"cluster", "namespace", "pod", "instance"} {
 		value := strings.TrimSpace(textOr(body[field], ""))
-		if value == "" || (field == "cluster" && value == "全局") {
+		if value == "" {
 			continue
 		}
 		if field != "cluster" && strings.ContainsAny(value, "\r\n") {
@@ -583,14 +538,10 @@ type alertmanagerSilenceCreator func(ctx context.Context, clients *kubeclient.Cl
 
 func silenceEventWithCreator(ctx context.Context, clients *kubeclient.Clients, event map[string]any, duration time.Duration, actor string, now time.Time, creator alertmanagerSilenceCreator) (map[string]any, error) {
 	updated := cloneAnyMap(event)
+	// 静默统一为 Alertmanager Silence：没有关联集群的事件无法静默。
 	cluster := strings.TrimSpace(textOr(event["cluster"], ""))
-	if cluster == "" || cluster == "全局" {
-		until := now.Add(alertmanagerDefaultSilenceTTL)
-		updated["status"] = "Resolved"
-		updated["silenced"] = true
-		updated["silencedBy"] = []string{"local"}
-		updated["silencedUntil"] = until.Format("2006-01-02 15:04:05")
-		return updated, nil
+	if cluster == "" {
+		return nil, fmt.Errorf("该告警事件没有关联集群，无法创建 Alertmanager 静默")
 	}
 	body := map[string]any{
 		"cluster":   cluster,
@@ -619,28 +570,6 @@ func silenceEventWithCreator(ctx context.Context, clients *kubeclient.Clients, e
 	return updated, nil
 }
 
-func silenceAlertEvent(ctx context.Context, conn *sql.DB, cacheClient *cache.Client, clients *kubeclient.Clients, event map[string]any, duration time.Duration, actor string) (map[string]any, error) {
-	if duration <= 0 {
-		duration = alertmanagerDefaultSilenceTTL
-	}
-	updated, err := silenceEventWithCreator(ctx, clients, event, duration, actor, time.Now(), createAlertmanagerSilence)
-	if err != nil {
-		return nil, err
-	}
-	var rowID uint64
-	eventID := textOr(event["id"], "")
-	if err := conn.QueryRowContext(ctx, "SELECT id FROM `observability_alert_events` WHERE name = ? LIMIT 1", eventID).Scan(&rowID); err != nil {
-		return nil, err
-	}
-	if err := updateRowData(ctx, conn, "observability_alert_events", rowID, updated); err != nil {
-		return nil, err
-	}
-	if cacheClient != nil {
-		cacheClient.Bump(ctx, "kcloudde:crud:observability_alert_events:ver")
-	}
-	return updated, nil
-}
-
 func alertEventSilenceAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	duration := alertmanagerDefaultSilenceTTL
 	if raw := strings.TrimSpace(textOr(a.Body["duration"], "")); raw != "" {
@@ -650,13 +579,12 @@ func alertEventSilenceAction(ctx context.Context, a *crud.ActionContext) (map[st
 		}
 	}
 	cluster := strings.TrimSpace(textOr(a.Current["cluster"], ""))
-	var clients *kubeclient.Clients
-	var err error
-	if cluster != "" && cluster != "全局" {
-		clients, err = kubeclient.ClientsForClusterFromContext(ctx, cluster)
-		if err != nil {
-			return nil, err
-		}
+	if cluster == "" {
+		return nil, fmt.Errorf("该告警事件没有关联集群，无法创建 Alertmanager 静默")
+	}
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
+	if err != nil {
+		return nil, err
 	}
 	actor := middleware.ActorFromContext(ctx)
 	if actor == "" {
@@ -950,7 +878,7 @@ func alertmanagerSyncHandler(ctx context.Context, c *app.RequestContext) {
 		failObservabilityRequest(c, err)
 		return
 	}
-	created, updated, resolved, err := syncAlertmanagerEvents(requestCtx, obsDB, obsCache, cluster, alerts, notifyAlertmanagerEvent)
+	created, updated, resolved, err := syncAlertmanagerEvents(requestCtx, obsDB, obsCache, cluster, alerts)
 	if err != nil {
 		failObservabilityRequest(c, err)
 		return
@@ -962,50 +890,6 @@ func alertmanagerSyncHandler(ctx context.Context, c *app.RequestContext) {
 		"resolved": resolved,
 		"total":    len(alerts),
 	})
-}
-
-func notifyAlertmanagerEvent(event map[string]any, title string) error {
-	target := strings.TrimRight(config.Get("SVC_SYSTEM", "http://127.0.0.1:9011"), "/")
-	payload, _ := json.Marshal(map[string]any{
-		"title":     title + ": " + textOr(event["rule"], "Alertmanager"),
-		"channel":   textOr(event["channel"], ""),
-		"content":   alertNotificationContent(event),
-		"eventId":   textOr(event["id"], ""),
-		"cluster":   textOr(event["cluster"], ""),
-		"namespace": textOr(event["namespace"], ""),
-		"status":    textOr(event["status"], ""),
-		"actor":     "system",
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target+"/internal/notify", strings.NewReader(string(payload)))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("系统通知服务返回 HTTP %d", resp.StatusCode)
-	}
-	return nil
-}
-
-func alertNotificationContent(event map[string]any) string {
-	return fmt.Sprintf("规则: %s\n集群: %s\n命名空间: %s\n告警对象: %s\n级别: %s\n当前值: %s\n状态: %s\n时间: %s",
-		textOr(event["rule"], ""),
-		textOr(event["cluster"], ""),
-		textOr(event["namespace"], "-"),
-		textOr(event["target"], "-"),
-		textOr(event["severity"], "警告"),
-		textOr(event["value"], "-"),
-		textOr(event["status"], "Firing"),
-		textOr(event["time"], ""),
-	)
 }
 
 func startAlertmanagerPolling(ctx context.Context, conn *sql.DB, cacheClient *cache.Client) {
@@ -1097,6 +981,6 @@ func pollAlertmanagerCluster(ctx context.Context, conn *sql.DB, cacheClient *cac
 	if err != nil {
 		return err
 	}
-	_, _, _, err = syncAlertmanagerEvents(ctx, conn, cacheClient, cluster, alerts, notifyAlertmanagerEvent)
+	_, _, _, err = syncAlertmanagerEvents(ctx, conn, cacheClient, cluster, alerts)
 	return err
 }

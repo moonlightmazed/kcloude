@@ -91,6 +91,7 @@ func cleanupServiceURLs() ([]string, map[string]string) {
 	services := []string{
 		"SVC_WORKLOAD", "SVC_NETWORK", "SVC_STORAGE", "SVC_CONFIG",
 		"SVC_OBSERVABILITY", "SVC_OPS", "SVC_DELIVERY", "SVC_OPERATION", "SVC_SECURITY",
+		"SVC_FLEET", "SVC_SYSTEM",
 	}
 	defaults := map[string]string{
 		"SVC_WORKLOAD": "http://127.0.0.1:9002", "SVC_NETWORK": "http://127.0.0.1:9003",
@@ -98,6 +99,7 @@ func cleanupServiceURLs() ([]string, map[string]string) {
 		"SVC_OBSERVABILITY": "http://127.0.0.1:9007", "SVC_OPS": "http://127.0.0.1:9008",
 		"SVC_DELIVERY": "http://127.0.0.1:9009", "SVC_OPERATION": "http://127.0.0.1:9010",
 		"SVC_SECURITY": "http://127.0.0.1:9006",
+		"SVC_FLEET":    "http://127.0.0.1:9012", "SVC_SYSTEM": "http://127.0.0.1:9011",
 	}
 	return services, defaults
 }

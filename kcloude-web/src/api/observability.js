@@ -9,12 +9,13 @@ export async function fetchObservabilityStacks(cluster) {
   return res.data || {}
 }
 
-export async function installObservabilityStack(cluster, component, version) {
+// values 是可选的 chart 覆盖值（点路径键），目前仅支持 monitoring 的 alertmanager.config。
+export async function installObservabilityStack(cluster, component, version, values) {
   const selected = clusterValue(cluster)
   const res = await request('/observability/stacks/install', {
     method: 'POST',
     params: { cluster: selected },
-    body: { cluster: selected, component, ...(version ? { version } : {}) },
+    body: { cluster: selected, component, ...(version ? { version } : {}), ...(values ? { values } : {}) },
   })
   return res.data || {}
 }
@@ -25,6 +26,38 @@ export async function uninstallObservabilityStack(cluster, component) {
     method: 'POST',
     params: { cluster: selected },
     body: { cluster: selected, component },
+  })
+  return res.data || {}
+}
+
+// 卸载组件后 CRD 默认保留；此操作会连同 CRD 内的全部自定义资源一起删除。
+export async function removeObservabilityCrds(cluster, component) {
+  const selected = clusterValue(cluster)
+  const res = await request('/observability/stacks/remove-crds', {
+    method: 'POST',
+    params: { cluster: selected },
+    body: { cluster: selected, component },
+  })
+  return res.data || {}
+}
+
+// 更新组件的 chart 覆盖值（例如集群级默认通知 alertmanager.config），通过 Helm 升级生效。
+export async function configureObservabilityStack(cluster, component, values) {
+  const selected = clusterValue(cluster)
+  const res = await request('/observability/stacks/configure', {
+    method: 'POST',
+    params: { cluster: selected },
+    body: { cluster: selected, component, values },
+  })
+  return res.data || {}
+}
+
+// 申请一次性票据：浏览器随后打开返回的 path 并带上 ticket，换取 Grafana 会话 cookie。
+export async function createGrafanaTicket(cluster) {
+  const res = await request('/observability/grafana/ticket', {
+    method: 'POST',
+    params: { cluster: clusterValue(cluster) },
+    body: {},
   })
   return res.data || {}
 }
