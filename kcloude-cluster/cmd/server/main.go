@@ -201,6 +201,7 @@ type kubeResourceMeta struct {
 	Namespace         string            `json:"namespace"`
 	CreationTimestamp string            `json:"creationTimestamp"`
 	Annotations       map[string]string `json:"annotations"`
+	Labels            map[string]string `json:"labels"`
 }
 
 type kubeContainer struct {
@@ -1307,6 +1308,7 @@ func syncKubeResources(ctx context.Context, conn sqlExecutor, dyn dynamic.Interf
 
 	// 从 Helm v3 存储 Secret（type=helm.sh/release.v1）中提取每个发布的最新版本信息。
 	helmByKey := map[string]*k8s.HelmRelease{}
+	helmRepoByKey := map[string]string{}
 	for _, sec := range secrets.Items {
 		if sec.Type != "helm.sh/release.v1" {
 			continue
@@ -1332,10 +1334,11 @@ func syncKubeResources(ctx context.Context, conn sqlExecutor, dyn dynamic.Interf
 		key := ns + "/" + release.Name
 		if cur := helmByKey[key]; cur == nil || release.Version > cur.Version {
 			helmByKey[key] = release
+			helmRepoByKey[key] = strings.TrimSpace(sec.Metadata.Labels["catalog.cattle.io/cluster-repo-name"])
 		}
 	}
 	helmRows := make([]map[string]any, 0, len(helmByKey))
-	for _, release := range helmByKey {
+	for key, release := range helmByKey {
 		ns := release.Namespace
 		if ns == "" {
 			ns = "default"
@@ -1347,12 +1350,16 @@ func syncKubeResources(ctx context.Context, conn sqlExecutor, dyn dynamic.Interf
 		if t, err := time.Parse(time.RFC3339, updated); err == nil {
 			updated = t.Local().Format("2006-01-02 15:04:05")
 		}
+		repo := helmRepoByKey[key]
+		if repo == "" {
+			repo = "-"
+		}
 		helmRows = append(helmRows, map[string]any{
 			"name":       release.Name,
 			"namespace":  ns,
 			"cluster":    cluster,
 			"chart":      release.Chart.Metadata.Name,
-			"repo":       "-",
+			"repo":       repo,
 			"version":    release.Chart.Metadata.Version,
 			"appVersion": release.Chart.Metadata.AppVersion,
 			"status":     strings.ToLower(release.Info.Status),

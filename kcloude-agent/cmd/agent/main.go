@@ -153,7 +153,7 @@ func collectInitialInfo(ctx context.Context, client kubernetes.Interface, restCf
 	info.KubernetesVersion = version
 	info.NodeCount = count
 	if restCfg != nil {
-		info.APIServerURL = strings.TrimRight(strings.TrimSpace(restCfg.Host), "/")
+		info.APIServerURL = reportedAPIServerURL(restCfg)
 		caData := restCfg.CAData
 		if len(caData) == 0 && strings.TrimSpace(restCfg.CAFile) != "" {
 			if raw, err := os.ReadFile(restCfg.CAFile); err == nil {
@@ -165,6 +165,16 @@ func collectInitialInfo(ctx context.Context, client kubernetes.Interface, restCf
 		}
 	}
 	return info
+}
+
+func reportedAPIServerURL(restCfg *rest.Config) string {
+	if override := strings.TrimRight(strings.TrimSpace(os.Getenv("KCLOUDE_APISERVER_URL")), "/"); override != "" {
+		return override
+	}
+	if restCfg == nil {
+		return ""
+	}
+	return strings.TrimRight(strings.TrimSpace(restCfg.Host), "/")
 }
 
 func collectNodeCount(ctx context.Context, client kubernetes.Interface) int {

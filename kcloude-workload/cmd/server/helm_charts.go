@@ -306,6 +306,14 @@ func helmChartItem(item map[string]any, top map[string]any, fallbackRelease stri
 	if err != nil {
 		return nil, err
 	}
+	labelsRaw := item["labels"]
+	if labelsRaw == nil {
+		labelsRaw = top["labels"]
+	}
+	labels, err := helmAnnotationsFromValue(labelsRaw)
+	if err != nil {
+		return nil, fmt.Errorf("labels 必须是对象")
+	}
 	valuesBody := map[string]any{"values": values}
 	if _, _, err := helmValuesFromBody(valuesBody); err != nil {
 		return nil, err
@@ -321,7 +329,7 @@ func helmChartItem(item map[string]any, top map[string]any, fallbackRelease stri
 	return map[string]any{
 		"chartName": chartName, "version": strings.TrimSpace(mapString(item, "version", "")),
 		"releaseName": releaseName, "description": description, "values": values,
-		"annotations": annotations, "repo": repo, "chartUrl": chartURL,
+		"annotations": annotations, "labels": labels, "repo": repo, "chartUrl": chartURL,
 		"force": force, "resetValues": resetValues,
 	}, nil
 }
@@ -357,7 +365,7 @@ func helmChartsFromBody(body map[string]any, fallbackRelease string) ([]map[stri
 		return out, nil
 	}
 	item := map[string]any{}
-	for _, key := range []string{"chartName", "chart", "version", "releaseName", "release", "description", "values", "annotations", "repo", "chartUrl", "chartSource", "force", "resetValues"} {
+	for _, key := range []string{"chartName", "chart", "version", "releaseName", "release", "description", "values", "annotations", "labels", "repo", "chartUrl", "chartSource", "force", "resetValues"} {
 		if value, exists := body[key]; exists {
 			item[key] = value
 		}

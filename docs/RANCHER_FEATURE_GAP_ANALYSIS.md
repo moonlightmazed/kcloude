@@ -157,7 +157,7 @@
 | D23 | 集群认证 Token 与用户属性下发 | `managementuser/clusterauthtoken`、`cavalidator` | 网关逐请求校验（等价路径） | different | 保持 Kcloude 路径，核对等价性 | OrbStack | P7 |
 | D24 | 下游系统资源写保护 | `api/steve/disallow` | 已实现系统 Namespace 与托管策略保护 | implemented | — | OrbStack | — |
 | D25 | 隐藏本地集群 | `hide-local-cluster` | Kcloude 无本地集群概念 | not-applicable | — | — | — |
-| D26 | 删除集群时清理全部模块的数据 | `management/clustergc` | `cleanupServiceURLs()` 已包含 fleet 与 system；fleet 新增 `ClusterCleanup` 钩子与 `fleet_cleanup_tasks` reconcile（P4b 代码完成，待 OrbStack 验收） | implemented | — | OrbStack | P4b |
+| D26 | 删除集群时清理全部模块的数据 | `management/clustergc` | `cleanupServiceURLs()` 已包含 fleet 与 system；fleet 新增 `ClusterCleanup` 钩子与 `fleet_cleanup_tasks` reconcile；OrbStack 验收通过（正常删除清理、不可达落库补删、未安装成功） | implemented | — | OrbStack | P4b |
 
 ### 5.5 E 工作负载
 
@@ -194,7 +194,7 @@
 | F10 | VolumeSnapshot | K8s snapshot CRD | 已实现 | implemented | — | OrbStack | — |
 | F11 | ConfigMap | `norman/store/secret` 同类 | 已实现 | implemented | — | OrbStack | — |
 | F12 | Secret 值查看与 immutable | `norman/customization/secret`、`norman/store/secret` | values 动作与 immutable 保护已实现；读明文与「config 模块写权限」绑定，靠角色名约定判断（`kcloude-gateway/cmd/server/authorize.go:113-150`） | implemented | 随 RBAC 对齐改为按资源权限 | OrbStack | P7 |
-| F13 | HPA | `norman/store/hpa` | P4b 已下线本地评估循环与 `evaluate`；原生 HPA 支持完整 `autoscaling/v2` 指标与 `behavior`（代码完成，待 OrbStack metrics-server 验收） | implemented | — | OrbStack | P4b |
+| F13 | HPA | `norman/store/hpa` | P4b 已下线本地评估循环与 `evaluate`；原生 HPA 支持完整 `autoscaling/v2` 指标与 `behavior`；OrbStack 验收通过（CPU 与自定义指标 HPA `ScalingActive=True`） | implemented | — | OrbStack | P4b |
 | F14 | PDB/LimitRange/ResourceQuota/CRD 动态资源 | Steve 通用资源 | 已实现 | implemented | — | OrbStack | — |
 | F15 | ServiceAccount、Certificate、Registry、BasicAuth/SSH | `project.cattle.io/v3` | 已实现 | implemented | — | OrbStack | — |
 | F16 | Ingress 主机名自动生成 | `managementagent/ingresshostgen` | 无 | different | 空 host 时的生成规则 | 单测 | P7 |
@@ -207,15 +207,15 @@
 
 | ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| G01 | 全局 ClusterRepo 与集群级 Repo | `catalog.cattle.io/v1`、`pkg/catalogv2` | 全局仓库支持 HTTP/OCI/Git；P4b 补 `enabled`/`refreshInterval`/退避/启停动作/定时刷新/默认仓库 seed；按 Q14 不新增集群级 Repo（代码完成，待验收） | implemented | — | OrbStack | P4b |
-| G02 | Helm App 生命周期与操作选项 | `pkg/catalogv2/helmop`、`dashboard/helm`、`api/steve/catalog`、`api/steve/catalog/types/rest.go:28-95` | P4b 已补 timeout/wait/noHooks/disableOpenAPIValidation、force/takeOwnership/historyMax/cleanupOnFail/resetValues、upgrade 自动 install、多 chart、generateName、labels/annotations、卸载 dryRun/keepHistory/noHooks、回滚按 upgrade 旧版本、Project 命名空间绑定与视图（代码完成，待验收） | implemented | — | OrbStack | P4b |
-| G03 | Fleet：Workspace/GitRepo/Bundle/BundleDeployment/Cluster/ClusterGroup | `pkg/fleet`、`provisioningv2/{fleetcluster,fleetworkspace}` | P4b 补 GitRepo 字段白名单/校验、logs/resources、BundleDeployment force-sync/resources、correct-drift 父 GitRepo 影响范围、跨 workspace 去重、Agent-only TokenRequest 续期（代码完成，待双集群验收） | implemented | — | OrbStack×2 | P4b |
-| G04 | Kcloude 自有 GitOps | 无 | P4b 已下线 `delivery` GitOps 资源/动作/循环/前端/菜单/RBAC 别名与 `delivery_gitops_apps` 表 | implemented | — | OrbStack | P4b |
-| G05 | Kcloude 发布管理 | 无 | P4b 发布单回滚/暂停/镜像更新改走 workload 内部接口，记录 `deploymentRevision`，台账保留 | implemented | — | OrbStack | P4b |
+| G01 | 全局 ClusterRepo 与集群级 Repo | `catalog.cattle.io/v1`、`pkg/catalogv2` | 全局仓库支持 HTTP/OCI/Git；P4b 补 `enabled`/`refreshInterval`/退避/启停动作/定时刷新/默认仓库 seed；按 Q14 不新增集群级 Repo；OrbStack 验收通过（启停/退避恢复/默认仓库 seed） | implemented | — | OrbStack | P4b |
+| G02 | Helm App 生命周期与操作选项 | `pkg/catalogv2/helmop`、`dashboard/helm`、`api/steve/catalog`、`api/steve/catalog/types/rest.go:28-95` | P4b 已补 timeout/wait/noHooks/disableOpenAPIValidation、force/takeOwnership/historyMax/cleanupOnFail/resetValues、upgrade 自动 install、多 chart、generateName、labels/annotations、卸载 dryRun/keepHistory/noHooks、回滚按 upgrade 旧版本、Project 命名空间绑定与视图；OrbStack 验收通过 | implemented | — | OrbStack | P4b |
+| G03 | Fleet：Workspace/GitRepo/Bundle/BundleDeployment/Cluster/ClusterGroup | `pkg/fleet`、`provisioningv2/{fleetcluster,fleetworkspace}` | P4b 补 GitRepo 字段白名单/校验、logs/resources、BundleDeployment force-sync/resources、correct-drift 父 GitRepo 影响范围、跨 workspace 去重、Agent-only TokenRequest 续期；OrbStack 双集群验收通过 | implemented | — | OrbStack×2 | P4b |
+| G04 | Kcloude 自有 GitOps | 无 | P4b 已下线 `delivery` GitOps 资源/动作/循环/前端/菜单/RBAC 别名与 `delivery_gitops_apps` 表；OrbStack 验收通过（旧入口 404） | implemented | — | OrbStack | P4b |
+| G05 | Kcloude 发布管理 | 无 | P4b 发布单回滚/暂停/镜像更新改走 workload 内部接口，记录 `deploymentRevision`，台账保留；OrbStack 验收通过 | implemented | — | OrbStack | P4b |
 | G06 | UI 插件机制 | `catalog.cattle.io/v1` UIPlugin | 不适用 | not-applicable | — | — | — |
-| G07 | 默认仓库（rancher-charts、partner、rke2） | `chart-default-url`、`chart-default-branch`、`partner-chart-default-*` | P4b 启动时幂等 seed `rancher-charts`/`rancher-partner-charts`，读取 system 设置；rke2 留待 P8 | implemented | — | OrbStack | P4b |
-| G08 | App 列表覆盖全部命名空间 release | `dashboard/helm/apps` | 已实现全部命名空间 release 同步；P4b 补 `helm-apps?projectId=` Project 视图与 auth Project 内部接口 | implemented | — | OrbStack | P4b |
-| G09 | Fleet chart 安装与集群→Workspace 分配 | `dashboard/fleetcharts`、`fleetworkspace`、`fleet-default-workspace-name` | P4b 集群记录新增 `fleetWorkspaceName`，Agent 连接自动注册、Fleet 安装后补注册、workspace 迁移与 Feature 开关（代码完成，待双集群验收） | implemented | — | OrbStack×2 | P4b |
+| G07 | 默认仓库（rancher-charts、partner、rke2） | `chart-default-url`、`chart-default-branch`、`partner-chart-default-*` | P4b 启动时幂等 seed `rancher-charts`/`rancher-partner-charts`，读取 system 设置；rke2 留待 P8；OrbStack 验收通过 | implemented | — | OrbStack | P4b |
+| G08 | App 列表覆盖全部命名空间 release | `dashboard/helm/apps` | 已实现全部命名空间 release 同步；P4b 补 `helm-apps?projectId=` Project 视图与 auth Project 内部接口；OrbStack 验收通过 | implemented | — | OrbStack | P4b |
+| G09 | Fleet chart 安装与集群→Workspace 分配 | `dashboard/fleetcharts`、`fleetworkspace`、`fleet-default-workspace-name` | P4b 集群记录新增 `fleetWorkspaceName`，Agent 连接自动注册、Fleet 安装后补注册、workspace 迁移与 Feature 开关；OrbStack 双集群验收通过 | implemented | — | OrbStack×2 | P4b |
 | G10 | 系统 chart 部署方式（webhook/capi/fleet） | `provisioningv2/managedchart`、`dashboard/systemcharts` | Kcloude 自有安装方式 | not-applicable | — | — | — |
 
 ### 5.8 H 可观测性

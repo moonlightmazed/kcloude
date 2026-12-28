@@ -342,7 +342,7 @@ P5 执行计划 `docs/superpowers/plans/2026-12-26-p5-execution-plan.md` 的 A1�
 - 4.6：Fleet `InternalOnly` 占位资源 + `ClusterCleanup` 钩子 + `fleet_cleanup_tasks` 表与 reconcile。
 - 新增环境变量：`FLEET_TARGET_TOKEN_TTL`、`FLEET_TARGET_TOKEN_RENEW_BEFORE`、`FLEET_TARGET_TOKEN_RENEW_INTERVAL`；删除 `GITOPS_SYNC_INTERVAL`、`GITOPS_ALLOW_LOCAL`、`HPA_EVAL_INTERVAL`。
 - 单测：新增 Catalog 启停/退避/到期、Fleet 字段校验/去重/清理/错误码/Token 配置、Helm 多 chart/自动 Release 名等覆盖；质量门禁通过。
-- 待办：OrbStack 真实验收（metrics-server、第二临时集群、Fleet 安装、Token 续期、Helm 选项/Project 视图）。用户已确认：告警默认不带 `namespace` 标签保持现状；`cluster-member` 已补齐 `logs`/`logginginstances` 只读权限。
+- 验收（2026-12-28，OrbStack 真实环境）：旧 GitOps/HPA evaluate 入口 404；发布单回滚/暂停/恢复与 Deployment revision 一致；CPU 与自定义指标 HPA `ScalingActive=True`；Fleet 双集群注册/409/force-sync/暂停恢复/correct-drift/Agent-only 自动注册/TokenRequest 续期/删除清理/不可达任务落库补删全部通过；Helm 仓库启停/退避恢复、16 项选项、多 chart、rollback 新语义、Project + 自动建 Namespace、Project 视图通过；权限矩阵通过。验收期间修复 11 项问题（Fleet apiServerURL/CA、Agent 上报地址、注册状态并发、发布单 revision 等待、Helm projectId/releaseName/labels、集群同步 Helm 仓库、cluster-member logging 权限、Fleet 清理不可达落库、Fleet 卸载 finalizer）。临时资源已清理；metrics-server 保留，Fleet 已卸载。用户已确认：告警默认不带 `namespace` 标签保持现状；`cluster-member` 已补齐 `logs`/`logginginstances` 只读权限。
 
 ---
 

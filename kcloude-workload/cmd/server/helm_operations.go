@@ -100,12 +100,15 @@ func prepareHelmOperationCreate(ctx context.Context, body map[string]any) error 
 	payload := map[string]any{
 		"charts": charts, "timeout": options.Timeout.String(), "wait": options.Wait,
 		"noHooks": options.NoHooks, "disableOpenAPIValidation": options.DisableOpenAPIValidation,
-		"projectId": projectID, "namespace": namespace, "cluster": cluster,
+		"namespace": namespace, "cluster": cluster,
+	}
+	if projectID > 0 {
+		payload["projectId"] = projectID
 	}
 	if raw, exists := body["timeout"]; exists && raw != nil {
 		payload["timeout"] = raw
 	}
-	for _, key := range []string{"values", "chartUrl", "chartSource", "chartName", "description"} {
+	for _, key := range []string{"values", "chartUrl", "chartSource", "chartName", "description", "labels"} {
 		if value, exists := first[key]; exists {
 			payload[key] = value
 		}
@@ -117,7 +120,7 @@ func prepareHelmOperationCreate(ctx context.Context, body map[string]any) error 
 	if value, exists := body["annotations"]; exists {
 		payload["annotations"] = value
 	}
-	for _, key := range []string{"values", "chartUrl", "chartSource", "chartName", "releaseName", "branch", "charts", "annotations", "timeout", "wait", "noHooks", "disableOpenAPIValidation", "projectId"} {
+	for _, key := range []string{"values", "chartUrl", "chartSource", "chartName", "releaseName", "branch", "charts", "annotations", "labels", "timeout", "wait", "noHooks", "disableOpenAPIValidation", "projectId"} {
 		delete(body, key)
 	}
 	body["payload"] = payload
@@ -909,9 +912,11 @@ func enqueueHelmAppOperation(ctx context.Context, a *crud.ActionContext, action 
 		payload["cleanupOnFail"] = cleanupOnFail
 		payload["historyMax"] = historyMax
 		payload["namespace"] = namespace
-		payload["projectId"] = projectID
+		if projectID > 0 {
+			payload["projectId"] = projectID
+		}
 		first := charts[0]
-		for _, key := range []string{"values", "repo", "chart", "version", "chartUrl", "chartSource", "chartName", "description", "resetValues"} {
+		for _, key := range []string{"values", "repo", "chart", "version", "chartUrl", "chartSource", "chartName", "description", "resetValues", "labels"} {
 			if key == "chart" {
 				if value, exists := first["chartName"]; exists {
 					payload[key] = value

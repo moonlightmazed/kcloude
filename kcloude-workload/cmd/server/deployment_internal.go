@@ -117,13 +117,18 @@ func deploymentRollbackInternal(ctx context.Context, cluster, namespace, name st
 			return nil, fmt.Errorf("Deployment %s 没有可回滚的历史版本", name)
 		}
 	}
+	previousRev := deploymentRevisionNumber(dep)
 	dep.Spec.Template = *target.Spec.Template.DeepCopy()
 	updated, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("回滚 Deployment 失败: %w", err)
 	}
+	newRevision := deploymentRevisionNumber(updated)
+	if !dep.Spec.Paused {
+		newRevision = waitDeploymentRevision(ctx, clients, namespace, name, previousRev)
+	}
 	return map[string]any{
-		"revision":  deploymentRevisionNumber(updated),
+		"revision":  newRevision,
 		"image":     deploymentContainerImage(updated, container),
 		"updatedAt": time.Now().Format("2006-01-02 15:04:05"),
 	}, nil
@@ -177,16 +182,44 @@ func deploymentImageInternal(ctx context.Context, cluster, namespace, name, imag
 		}
 		index = found
 	}
+	previousRev := deploymentRevisionNumber(dep)
+	previousImage := dep.Spec.Template.Spec.Containers[index].Image
 	dep.Spec.Template.Spec.Containers[index].Image = image
 	updated, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("更新 Deployment 镜像失败: %w", err)
 	}
+	revision := deploymentRevisionNumber(updated)
+	if image != previousImage && !dep.Spec.Paused {
+		revision = waitDeploymentRevision(ctx, clients, namespace, name, previousRev)
+	}
 	return map[string]any{
 		"image":     image,
-		"revision":  deploymentRevisionNumber(updated),
+		"revision":  revision,
 		"updatedAt": time.Now().Format("2006-01-02 15:04:05"),
 	}, nil
+}
+
+func waitDeploymentRevision(ctx context.Context, clients *kubeclient.Clients, namespace, name string, previous int) int {
+	deadline := time.Now().Add(5 * time.Second)
+	latest := previous
+	for {
+		dep, err := clients.Kube.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			latest = deploymentRevisionNumber(dep)
+			if latest != previous {
+				return latest
+			}
+		}
+		if time.Now().After(deadline) {
+			return latest
+		}
+		select {
+		case <-ctx.Done():
+			return latest
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 func authorizeWorkloadDeploymentAction(ctx context.Context, cluster, namespace, action string) error {

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/client-go/rest"
 )
 
 func TestBackoffDelaysFollowAgentReconnectSchedule(t *testing.T) {
@@ -150,5 +152,17 @@ func TestParseKubectlCommandAllowsOnlyKubectlArgs(t *testing.T) {
 		if args, err := parseKubectlCommand(command); err == nil {
 			t.Errorf("command %q must be rejected, parsed as %v", command, args)
 		}
+	}
+}
+
+func TestReportedAPIServerURLPrefersOverride(t *testing.T) {
+	cfg := &rest.Config{Host: "https://10.43.0.1:443/"}
+	t.Setenv("KCLOUDE_APISERVER_URL", "https://192.168.117.2:6443/")
+	if got := reportedAPIServerURL(cfg); got != "https://192.168.117.2:6443" {
+		t.Fatalf("reportedAPIServerURL = %q", got)
+	}
+	t.Setenv("KCLOUDE_APISERVER_URL", "")
+	if got := reportedAPIServerURL(cfg); got != "https://10.43.0.1:443" {
+		t.Fatalf("reportedAPIServerURL fallback = %q", got)
 	}
 }

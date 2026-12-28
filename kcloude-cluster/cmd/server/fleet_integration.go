@@ -132,17 +132,32 @@ func loadClusterRecordByName(ctx context.Context, conn *sql.DB, name string) (ui
 }
 
 func updateClusterRecordByName(ctx context.Context, conn *sql.DB, name string, mutate func(map[string]any)) (map[string]any, error) {
-	id, data, err := loadClusterRecordByName(ctx, conn, name)
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var id uint64
+	var raw []byte
+	if err := tx.QueryRowContext(ctx,
+		"SELECT id, data FROM `cluster_clusters` WHERE name = ? ORDER BY id LIMIT 1 FOR UPDATE", name,
+	).Scan(&id, &raw); err != nil {
+		return nil, err
+	}
+	data := map[string]any{}
+	if err := json.Unmarshal(raw, &data); err != nil {
 		return nil, err
 	}
 	mutate(data)
 	delete(data, "_id")
-	raw, err := json.Marshal(data)
+	updated, err := json.Marshal(data)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := conn.ExecContext(ctx, "UPDATE `cluster_clusters` SET data = ? WHERE id = ?", raw, id); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE `cluster_clusters` SET data = ? WHERE id = ?", updated, id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	data["_id"] = id
@@ -198,17 +213,19 @@ func ensureFleetRegistration(ctx context.Context, conn *sql.DB, clusterName stri
 		if status == http.StatusConflict || status == http.StatusBadRequest {
 			nextStatus = "Failed"
 		}
-		_, _ = updateClusterRecordByName(ctx, conn, clusterName, func(record map[string]any) {
+		if _, updateErr := updateClusterRecordByName(ctx, conn, clusterName, func(record map[string]any) {
 			record["fleetRegistrationStatus"] = nextStatus
 			record["fleetRegistrationError"] = err.Error()
 			record["updatedAt"] = crud.Now()
-		})
+		}); updateErr != nil {
+			logger.Printf("[cluster] 更新集群 %s Fleet 注册失败状态失败: %v", clusterName, updateErr)
+		}
 		auditClusterFleet("system", "fleet.register", clusterName, "workspace="+workspace, "失败: "+err.Error())
 		return
 	}
 	registeredWorkspace := mapStringValue(result, "workspace", workspace)
 	fleetClusterName := mapStringValue(result, "fleetClusterName", "")
-	_, _ = updateClusterRecordByName(ctx, conn, clusterName, func(record map[string]any) {
+	if _, updateErr := updateClusterRecordByName(ctx, conn, clusterName, func(record map[string]any) {
 		record["fleetWorkspaceName"] = registeredWorkspace
 		record["fleetRegistrationStatus"] = "Registered"
 		record["fleetRegistrationError"] = ""
@@ -217,7 +234,9 @@ func ensureFleetRegistration(ctx context.Context, conn *sql.DB, clusterName stri
 			record["fleetClusterName"] = fleetClusterName
 		}
 		record["updatedAt"] = crud.Now()
-	})
+	}); updateErr != nil {
+		logger.Printf("[cluster] 更新集群 %s Fleet 注册状态失败: %v", clusterName, updateErr)
+	}
 	auditClusterFleet("system", "fleet.register", clusterName, "workspace="+registeredWorkspace, "成功")
 }
 

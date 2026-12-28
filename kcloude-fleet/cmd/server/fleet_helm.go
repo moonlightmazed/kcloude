@@ -12,13 +12,17 @@ import (
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached/memory"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/clientcmd"
@@ -191,7 +195,10 @@ func installFleetCharts(ctx context.Context, cluster, version string) error {
 		}
 		var values map[string]any
 		if spec.Name == "fleet" {
-			values = fleetChartValues()
+			values, err = fleetChartValuesForCluster(ctx, cluster)
+			if err != nil {
+				return err
+			}
 		}
 		if err := ensureFleetChart(ctx, cluster, spec, loaded, values); err != nil {
 			return err
@@ -217,6 +224,9 @@ func uninstallFleetCharts(ctx context.Context, cluster string) error {
 	if err := prepareFleetCRDUninstall(ctx, cluster); err != nil {
 		return err
 	}
+	if err := cleanupFleetCustomResources(ctx, cluster); err != nil {
+		return err
+	}
 	uninstallCRD := action.NewUninstall(cfg)
 	uninstallCRD.Wait = true
 	uninstallCRD.Timeout = 5 * time.Minute
@@ -231,6 +241,71 @@ func uninstallFleetCharts(ctx context.Context, cluster string) error {
 	for _, namespace := range []string{fleetLocalAgentNamespace, fleetSystemNamespace} {
 		if err := clients.Kube.CoreV1().Namespaces().Delete(ctx, namespace, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("清理 Fleet 系统 Namespace %s 失败: %w", namespace, err)
+		}
+	}
+	return nil
+}
+
+func cleanupFleetCustomResources(ctx context.Context, cluster string) error {
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	apiExtensions, err := apiextensionsclient.NewForConfig(clients.RestConfig)
+	if err != nil {
+		return fmt.Errorf("创建 CRD 客户端失败: %w", err)
+	}
+	list, err := apiExtensions.ApiextensionsV1().CustomResourceDefinitions().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("列出 Fleet CRD 失败: %w", err)
+	}
+	for i := range list.Items {
+		crd := &list.Items[i]
+		if !strings.HasSuffix(crd.Name, "."+fleetGroup) {
+			continue
+		}
+		gvr := schema.GroupVersionResource{Group: fleetGroup, Version: fleetAPIVersion, Resource: crd.Spec.Names.Plural}
+		resource := clients.Dynamic.Resource(gvr)
+		var items []map[string]any
+		if crd.Spec.Scope == apiextensionsv1.NamespaceScoped {
+			objects, listErr := resource.Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+			if listErr != nil {
+				if apierrors.IsNotFound(listErr) {
+					continue
+				}
+				return fmt.Errorf("列出 Fleet 资源 %s 失败: %w", crd.Spec.Names.Plural, listErr)
+			}
+			for j := range objects.Items {
+				items = append(items, map[string]any{"namespace": objects.Items[j].GetNamespace(), "name": objects.Items[j].GetName()})
+			}
+		} else {
+			objects, listErr := resource.List(ctx, metav1.ListOptions{})
+			if listErr != nil {
+				if apierrors.IsNotFound(listErr) {
+					continue
+				}
+				return fmt.Errorf("列出 Fleet 资源 %s 失败: %w", crd.Spec.Names.Plural, listErr)
+			}
+			for j := range objects.Items {
+				items = append(items, map[string]any{"namespace": "", "name": objects.Items[j].GetName()})
+			}
+		}
+		for _, item := range items {
+			namespace := mapString(item, "namespace", "")
+			name := mapString(item, "name", "")
+			if name == "" {
+				continue
+			}
+			var target dynamic.ResourceInterface = resource
+			if namespace != "" {
+				target = resource.Namespace(namespace)
+			}
+			if _, patchErr := target.Patch(ctx, name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); patchErr != nil && !apierrors.IsNotFound(patchErr) {
+				return fmt.Errorf("清理 Fleet 资源 %s/%s finalizer 失败: %w", namespace, name, patchErr)
+			}
+			if deleteErr := target.Delete(ctx, name, metav1.DeleteOptions{}); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
+				return fmt.Errorf("删除 Fleet 资源 %s/%s 失败: %w", namespace, name, deleteErr)
+			}
 		}
 	}
 	return nil

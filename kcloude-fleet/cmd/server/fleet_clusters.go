@@ -210,11 +210,22 @@ func authorizeFleetClusterOwner(ctx context.Context, actor, cluster string) erro
 }
 
 func fleetInstalled(ctx context.Context, clients *kubeclient.Clients) bool {
+	installed, _ := fleetInstalledWithError(ctx, clients)
+	return installed
+}
+
+func fleetInstalledWithError(ctx context.Context, clients *kubeclient.Clients) (bool, error) {
 	if clients == nil || clients.Kube == nil {
-		return false
+		return false, fmt.Errorf("Kubernetes 客户端不可用")
 	}
 	resources, err := clients.Kube.Discovery().ServerResourcesForGroupVersion(fleetGroup + "/" + fleetAPIVersion)
-	return err == nil && resources != nil
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return resources != nil, nil
 }
 
 func listFleetWorkspaceNames(ctx context.Context, clients *kubeclient.Clients) ([]string, error) {
@@ -678,7 +689,12 @@ func cleanupFleetClusterInternal(ctx context.Context, conn *sql.DB, cluster stri
 		recordFleetCleanupTask(ctx, conn, cluster, "", "", "", "", err.Error())
 		return 0, err
 	}
-	if !fleetInstalled(ctx, clients) {
+	installed, installErr := fleetInstalledWithError(ctx, clients)
+	if installErr != nil {
+		recordFleetCleanupTask(ctx, conn, cluster, "", "", "", "", installErr.Error())
+		return 0, installErr
+	}
+	if !installed {
 		return 0, nil
 	}
 	clusterID := ""
@@ -803,7 +819,10 @@ func reconcileFleetCleanupTasks(ctx context.Context, conn *sql.DB) {
 			continue
 		}
 		clients, err := kubeclient.ClientsForCluster(ctx, mapString(settings, "managementCluster", ""))
-		if err != nil || !fleetInstalled(ctx, clients) {
+		if err != nil {
+			continue
+		}
+		if installed, installErr := fleetInstalledWithError(ctx, clients); installErr != nil || !installed {
 			continue
 		}
 		workspace := mapString(item.data, "workspace", "")

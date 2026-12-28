@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -81,6 +82,27 @@ func fleetChartValues() map[string]any {
 		},
 		"gitops": map[string]any{"enabled": true},
 	}
+}
+
+func fleetChartValuesForCluster(ctx context.Context, cluster string) (map[string]any, error) {
+	values := fleetChartValues()
+	metadata, err := fetchClusterMetadata(ctx, cluster)
+	if err != nil {
+		return nil, fmt.Errorf("读取管理集群元数据失败: %w", err)
+	}
+	apiServer := strings.TrimRight(strings.TrimSpace(mapString(metadata, "apiServer", "")), "/")
+	if apiServer == "" {
+		return nil, fmt.Errorf("管理集群 %s 缺少 API Server 地址，无法配置 Fleet 集群注册", cluster)
+	}
+	values["apiServerURL"] = apiServer
+	if caData := strings.TrimSpace(mapString(metadata, "caData", "")); caData != "" {
+		decoded, err := base64.StdEncoding.DecodeString(caData)
+		if err != nil {
+			return nil, fmt.Errorf("管理集群 CA 数据无效: %w", err)
+		}
+		values["apiServerCA"] = string(decoded)
+	}
+	return values, nil
 }
 
 func prepareFleetSetting(body map[string]any) error {

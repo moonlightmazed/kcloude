@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	downstreamManagedLabel = "kcloude.io/managed"
-	downstreamBindingLabel = "kcloude.io/binding-hash"
-	downstreamProjectLabel = "kcloude.io/project-id"
-	nodesManageClusterRole = "kcloude-nodes-manage"
-	nodesViewClusterRole   = "kcloude-nodes-view"
+	downstreamManagedLabel          = "kcloude.io/managed"
+	downstreamBindingLabel          = "kcloude.io/binding-hash"
+	downstreamProjectLabel          = "kcloude.io/project-id"
+	nodesManageClusterRole          = "kcloude-nodes-manage"
+	nodesViewClusterRole            = "kcloude-nodes-view"
+	clusterMemberLoggingClusterRole = "kcloude-cluster-member-logging"
 )
 
 func customClusterRoleRules(roleName string) ([]rbacv1.PolicyRule, bool) {
@@ -52,6 +53,14 @@ func customClusterRoleRules(roleName string) ([]rbacv1.PolicyRule, bool) {
 			{
 				APIGroups: []string{""},
 				Resources: []string{"nodes"},
+				Verbs:     []string{"get", "list", "watch"},
+			},
+		}, true
+	case clusterMemberLoggingClusterRole:
+		return []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{"logging.banzaicloud.io"},
+				Resources: []string{"loggings", "flows", "outputs", "clusterflows", "clusteroutputs"},
 				Verbs:     []string{"get", "list", "watch"},
 			},
 		}, true
@@ -309,7 +318,14 @@ func syncClusterRoleTemplateBinding(ctx context.Context, binding map[string]any)
 	if err != nil {
 		return err
 	}
-	return ensureClusterRoleBinding(ctx, cluster, downstreamBindingName("cluster", sourceName), role, subject, sourceName, 0)
+	if err := ensureClusterRoleBinding(ctx, cluster, downstreamBindingName("cluster", sourceName), role, subject, sourceName, 0); err != nil {
+		return err
+	}
+	if roleTemplate == "cluster-member" {
+		loggingSource := sourceName + ":logging"
+		return ensureClusterRoleBinding(ctx, cluster, downstreamBindingName("cluster", loggingSource), clusterMemberLoggingClusterRole, subject, loggingSource, 0)
+	}
+	return nil
 }
 
 func deleteClusterRoleTemplateBinding(ctx context.Context, binding map[string]any) error {
@@ -318,7 +334,11 @@ func deleteClusterRoleTemplateBinding(ctx context.Context, binding map[string]an
 	if cluster == "" || sourceName == "" {
 		return nil
 	}
-	return deleteClusterRoleBinding(ctx, cluster, downstreamBindingName("cluster", sourceName), sourceName)
+	if err := deleteClusterRoleBinding(ctx, cluster, downstreamBindingName("cluster", sourceName), sourceName); err != nil {
+		return err
+	}
+	loggingSource := sourceName + ":logging"
+	return deleteClusterRoleBinding(ctx, cluster, downstreamBindingName("cluster", loggingSource), loggingSource)
 }
 
 // syncProjectRoleTemplateBinding creates the downstream RoleBinding in every

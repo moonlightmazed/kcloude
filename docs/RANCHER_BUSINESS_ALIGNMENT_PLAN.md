@@ -21,7 +21,7 @@
 | 1 | S0 开工准备 | 完成 |
 | 2 | P0+ 清单刷新 | 完成 |
 | 3 | P5 可观测性与通知（续） | 代码基本完成，待修正、验收、收尾 |
-| 4 | P4b 应用/GitOps 收尾与独有功能改造 | 代码完成，待真实验收 |
+| 4 | P4b 应用/GitOps 收尾与独有功能改造 | 完成（OrbStack 真实验收通过） |
 | 5 | P6 备份、CIS、PSA、运维安全 | 待开始 |
 | 6 | P8 集群供给（RKE2/K3s） | 待开始，先出设计稿 |
 | 7 | P9 托管集群与集群驱动 | 待开始 |
@@ -36,7 +36,7 @@
 - 4.4 Fleet：GitRepo 字段白名单与校验、logs/resources、BundleDeployment force-sync/resources、correct-drift 影响范围提示；集群记录 `fleetWorkspaceName`、Agent 上报 `apiServerURL/caData`、自动注册与跨 workspace 去重、Agent-only TokenRequest 与续期、workspace 迁移；前端补齐字段与操作。
 - 4.5 Catalog/Helm：仓库 `enabled`/`refreshInterval`/`exponentialBackOffValues`/`serviceAccount`、enable/disable、定时刷新与退避、默认仓库 seed；Helm 安装/升级/卸载/回滚选项、多 chart、Project 命名空间绑定与条件等待、Project 视图；auth 新增 Project 内部接口。
 - 4.6 集群删除清理：fleet 新增 `InternalOnly` 占位资源与 `ClusterCleanup` 钩子，新增 `fleet_cleanup_tasks` 表与 reconcile 循环。
-- 质量门禁：`scripts/build-all.sh`、`scripts/test-all.sh`、`kcloude-web npm run build` 通过；真实 OrbStack 验收（metrics-server、第二临时集群、Fleet 安装、Token 续期、Helm 选项）待执行。
+- 质量门禁：`scripts/build-all.sh`、`scripts/test-all.sh`、`kcloude-web npm run build` 通过；OrbStack 真实验收（metrics-server、第二临时集群、Fleet 安装/卸载、Token 续期、Helm 选项/Project 视图、权限矩阵）通过，验收记录见 `docs/superpowers/plans/2026-12-28-p4b-execution-plan.md` §8.2。验收期间修复 11 项问题（Fleet apiServerURL/CA、Agent 上报地址、注册状态并发、发布单 revision 等待、Helm projectId/releaseName/labels、集群同步 Helm 仓库、cluster-member logging 权限、Fleet 清理不可达落库、Fleet 卸载 finalizer）。临时资源已清理；metrics-server 保留，Fleet 已卸载。
 
 ### 旧矩阵的重新定级
 

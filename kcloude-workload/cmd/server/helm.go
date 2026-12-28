@@ -166,7 +166,15 @@ func helmInstallOptionsFromBody(body map[string]any) (helmInstallOptions, error)
 }
 
 func helmChartAnnotations(chartReq map[string]any) map[string]string {
-	switch value := chartReq["annotations"].(type) {
+	return helmStringMap(chartReq["annotations"])
+}
+
+func helmChartLabels(chartReq map[string]any) map[string]string {
+	return helmStringMap(chartReq["labels"])
+}
+
+func helmStringMap(raw any) map[string]string {
+	switch value := raw.(type) {
 	case map[string]string:
 		return value
 	case map[string]any:
@@ -178,6 +186,21 @@ func helmChartAnnotations(chartReq map[string]any) map[string]string {
 	default:
 		return nil
 	}
+}
+
+func helmReleaseLabelsWithChart(repo string, chartReq map[string]any) map[string]string {
+	labels := helmReleaseLabels(repo)
+	extra := helmChartLabels(chartReq)
+	if len(extra) == 0 {
+		return labels
+	}
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	for key, value := range extra {
+		labels[key] = value
+	}
+	return labels
 }
 
 func helmChartValues(chartReq map[string]any) (map[string]any, error) {
@@ -244,19 +267,13 @@ func performHelmInstall(ctx context.Context, body map[string]any) (map[string]an
 		install.DisableHooks = options.NoHooks
 		install.DisableOpenAPIValidation = options.DisableOpenAPIValidation
 		install.Description = mapString(chartReq, "description", mapString(body, "description", "Installed by Kcloude"))
-		install.Labels = helmReleaseLabels(repo)
+		install.Labels = helmReleaseLabelsWithChart(repo, chartReq)
 		force, _ := helmBoolOption(chartReq, "force", false)
 		install.Force = force
 		if releaseName == "" {
-			if len(charts) == 1 {
-				install.GenerateName = true
-			} else {
-				releaseName = helmGenerateReleaseName(chartName)
-				install.ReleaseName = releaseName
-			}
-		} else {
-			install.ReleaseName = releaseName
+			releaseName = helmGenerateReleaseName(chartName)
 		}
+		install.ReleaseName = releaseName
 		rel, runErr := install.RunWithContext(ctx, loaded, values)
 		if runErr != nil {
 			return map[string]any{"releases": releases, "completed": completed}, fmt.Errorf("安装 Helm 应用 %s 失败: %w", releaseName, runErr)
@@ -366,7 +383,7 @@ func performHelmUpgrade(ctx context.Context, current, body map[string]any) (map[
 		chartForce, _ := helmBoolOption(chartReq, "force", false)
 		resetValues, _ := helmBoolOption(chartReq, "resetValues", false)
 		description := mapString(chartReq, "description", mapString(body, "description", "Upgraded by Kcloude"))
-		labels := helmReleaseLabels(repo)
+		labels := helmReleaseLabelsWithChart(repo, chartReq)
 		var rel *release.Release
 		if !helmReleaseExists(cfg, releaseName) {
 			install := action.NewInstall(cfg)
