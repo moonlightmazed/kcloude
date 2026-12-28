@@ -241,13 +241,13 @@
 
 | ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| I01 | Rancher Backups：Backup（周期/保留/S3/加密）、Restore、ResourceSet | rancher-backup chart、`resources.cattle.io/v1` | P6 已实现：ResourceSet、平台备份（本地/S3、AES-256-GCM、保留份数、任务表）、恢复（prune/维护 503/Stalled）、文件与存储浏览；OrbStack + 本地 S3 兼容服务验收通过（MinIO 镜像源 403，未真实安装 MinIO） | implemented | — | OrbStack + S3 | P6 |
-| I02 | CIS Benchmark / ClusterScan（Benchmark、Profile、Report、计划扫描、保留） | rancher-cis-benchmark chart、`cis.cattle.io/v1` | P6 已实现：安装 chart 复用 operator，Profile/ClusterScan/Report/Benchmark 管理，标准 `cis-1.11` 133 项扫描、周期/保留/告警、报告下载；OrbStack 验收通过（provider 不识别，节点加 minikube 标签模拟） | implemented | — | OrbStack | P6 |
+| I01 | Rancher Backups：Backup（周期/保留/S3/加密）、Restore、ResourceSet | rancher-backup chart、`resources.cattle.io/v1` | P6 已实现：ResourceSet、平台备份（本地/S3、AES-256-GCM、保留份数、任务表）、恢复（prune/维护 503/Stalled）、文件与存储浏览；真实 MinIO 验收通过（备份/保留 2 份/从 MinIO 恢复，探针恢复 `minio-before`），全量 `kcloude-full` 58 表 / 49,089 行 `prune=true` 恢复通过 | implemented | — | OrbStack + MinIO | P6 |
+| I02 | CIS Benchmark / ClusterScan（Benchmark、Profile、Report、计划扫描、保留） | rancher-cis-benchmark chart、`cis.cattle.io/v1` | P6 已实现：安装 chart 复用 operator，Profile/ClusterScan/Report/Benchmark 管理，标准 `cis-1.11` 133 项扫描、周期/保留/告警、报告下载；OrbStack 验收通过；真实 k3s（k3d v1.32.5+k3s1）验证 operator 识别 k3s provider、`k3s-cis-1.11` 132 项扫描生成报告并同步（132 项全部 fail，未逐项分析原因）；rke2 未验证 | implemented | — | OrbStack + k3s | P6 |
 | I03 | PSA 配置模板 | `pod_security_types.go`、webhook psa、默认模板 privileged/restricted | P6 已实现：模板 CRUD、内置 privileged/restricted、集群默认模板、Namespace 标签动作、自动补齐与 reconcile（跳过系统命名空间、不覆盖手工标签）；restricted 拦截特权 Pod、非 owner 403、被引用删除 409 实测通过 | implemented | — | OrbStack | P6 |
 | I04 | Kcloude 自定义安全扫描 | 无 | P6 已并入 ClusterScan 自定义 Benchmark（`kcloude-security`），删除 `scan.go`、`/api/security/scan` 与 `security_checks` 表；自定义扫描与报告下载实测通过 | custom-only | — | OrbStack | P6 |
-| I05 | Kcloude 卷快照备份策略 | 无 | P6 已对齐流程层：`retentionCount`、`conditions`/`lastSnapshotTs`/`nextSnapshotAt`/`observedGeneration`、`ops_backup_jobs` 任务落库、`restore` 支持 `batch`/`targetNamespace` 与调用者身份；OrbStack 无 VolumeSnapshot CRD，真实快照未验收 | custom-only | — | 单测+未验收 | P6 |
+| I05 | Kcloude 卷快照备份策略 | 无 | P6 已对齐流程层：`retentionCount`、`conditions`/`lastSnapshotTs`/`nextSnapshotAt`/`observedGeneration`、`ops_backup_jobs` 任务落库、`restore` 支持 `batch`/`targetNamespace` 与调用者身份；真实 VolumeSnapshot 验收通过（external-snapshotter + csi-driver-host-path，快照 Ready，跨命名空间预置快照恢复 PVC Bound、Pod 读取 `p6`） | custom-only | — | OrbStack + CSI hostpath | P6 |
 | I06 | Kcloude 巡检任务 | 无 | P6 已并入 ClusterScan 自定义 Benchmark（`kcloude-inspection`），删除 `inspect.go`、`/api/ops/inspections` 与 `ops_inspections` 表；6 项巡检扫描实测通过 | custom-only | — | OrbStack | P6 |
-| I07 | 证书到期检查与通知 | `management/certsexpiration`、`managementuser/certsexpiration` | P6 已实现到期列表与集群条件 `CertificatesExpiring`；用户通知按计划在 P7 接入 | implemented | 用户通知 P7 | OrbStack | P6 |
+| I07 | 证书到期检查与通知 | `management/certsexpiration`、`managementuser/certsexpiration` | P6 已实现到期列表、集群条件 `CertificatesExpiring` 与条件变化通知（经 `SVC_SYSTEM` `/internal/notify` 发送到系统通知渠道，相同条件不重复发送）；Webhook 实测收到 `集群证书即将到期` | implemented | — | OrbStack + Webhook | P6 |
 | I08 | RKE1 EtcdBackup | `management/etcdbackup` | 不适用 | not-applicable | — | — | — |
 | I09 | 密钥加密轮换与 KMS | `rke.cattle.io/v1` EncryptionKeyRotation | 缺失 | missing | 见 L13 | 单测+未验收 | P8 |
 
@@ -565,7 +565,7 @@ Kcloude：
 - P5 已在 OrbStack 上完成真实验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 8.0）：H01–H12 均为 implemented；H07 的企业微信 / Slack / PagerDuty 渠道未端到端验证。
 - 组件卸载不再删除系统命名空间：只卸载主 chart，保留 CRD 与用户自定义资源（H11）。
 - 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关（P9）；`cluster-member` 的 `logs` / `logginginstances` 只读权限已在 P4b 补齐。
-- P6 已在 OrbStack 上完成真实验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md`「P6 实施进度」）：C11、F17、H13、I01、I02、I03、I07 更新为 implemented；I04、I06 并入自定义 Benchmark；I05 流程层已对齐，真实 VolumeSnapshot 因 OrbStack 无 snapshot CRD 未验收。
+- P6 已在 OrbStack 上完成真实验收，并追加真实 MinIO、k3d/k3s CIS、CSI hostpath VolumeSnapshot、全量备份恢复与证书到期 Webhook 通知验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md`「P6 实施进度」）：C11、F17、H13、I01、I02、I03、I07 更新为 implemented；I04、I06 并入自定义 Benchmark；I05 真实 VolumeSnapshot 与跨命名空间恢复已验证。验收资源已清理；残余限制为真实 rke2 未验证、k3s 标准扫描 132 项全部 fail 未逐项分析、外部通知渠道需真实凭据。
 
 ## 12. 外部依赖与验收边界
 

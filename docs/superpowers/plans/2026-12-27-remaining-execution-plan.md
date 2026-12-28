@@ -384,7 +384,7 @@ Rancher 的对象是它自己的 K8s 资源；Kcloude 的等价对象是平台�
 **并入与下线**：删除 `/api/ops/inspections*`（含 `run/report`、调度器、表 `ops_inspections`）、`/api/security/checks*` 与 `POST /api/security/scan`（表 `security_checks`）；页面与菜单替换为「集群扫描」；`cleanupAuthCluster` 中 `security_checks` 清理行删除。执行身份由平台身份改为 `ClientsForClusterFromContext`。
 **失败告警（H13）**：周期扫描的 `scanAlertRule` 由 cis-operator 生成 PrometheusRule（依赖 Monitoring 已安装，未安装 → 接口返回 412 并说明）；自定义 Benchmark 的失败在 P7 接入用户通知。
 **RBAC**：网关 `adminOnlyReadPrefixes` 去掉 `/api/security/checks`；RBAC 特例 `/api/security/scan` 删除；新增 `inspections`、`checks` 别名删除并登记 `clusterscans`、`scanprofiles`、`scanbenchmarks`、`scanreports`。
-**验收边界**：OrbStack 不是 k3s/rke2 发行版，标准 CIS Benchmark 可能不匹配；此时用自定义 Benchmark 跑通「创建 → 运行 → 报告 → 保留 → 失败告警」，标准 CIS 标【未验收】。
+**验收边界**：OrbStack 不是 k3s/rke2 发行版，标准 CIS Benchmark 可能不匹配；此时用自定义 Benchmark 跑通「创建 → 运行 → 报告 → 保留 → 失败告警」。真实 k3s 已通过 k3d 集群验证 provider 检测与标准 Benchmark 扫描；rke2 未验证。
 
 ### 5.3 PSA 配置模板（I03、C11）—— 模块 `cluster`，全局 + 集群
 
@@ -401,7 +401,7 @@ Rancher 的对象是它自己的 K8s 资源；Kcloude 的等价对象是平台�
 | --- | --- | --- |
 | `POST/PUT /api/ops/backups` | `retention` 自由文本 → `retentionCount`（整数，默认 10）；status 增加 `conditions[Ready/Reconciling/Stalled]`、`lastSnapshotTs`、`nextSnapshotAt`、`observedGeneration` | 保留策略按份数执行，有单测 |
 | `POST /api/ops/backups/:id/run` | 保持按需执行；任务状态落库（`ops_backup_jobs`），不用进程内 map；同一策略运行中 → 409 | 真实创建 VolumeSnapshot |
-| `POST /api/ops/backups/:id/restore` | 参数增加 `batch`（指定批次）、`targetNamespace`；执行身份改为调用者 | 恢复是新 PVC（现有语义），成功/失败明确并审计 |
+| `POST /api/ops/backups/:id/restore` | 参数增加 `batch`（指定批次）、`targetNamespace`；执行身份改为调用者；跨命名空间恢复在目标命名空间创建预置 VolumeSnapshot/VolumeSnapshotContent 并复用源快照句柄 | 恢复是新 PVC（现有语义），成功/失败明确并审计 |
 
 PVC 快照备份本身保留（Rancher 无此对象）。
 
@@ -411,7 +411,7 @@ PVC 快照备份本身保留（Rancher 无此对象）。
 | --- | --- | --- | --- | --- | --- |
 | `GET /api/cluster/clusters/:id/certificates?namespace=&expiringInDays=` | 集群 `read-only`（需能读 Secret，下游 RBAC 为最终边界） | — → `{namespace, name, commonName, sans[], expiresAt, daysRemaining, algorithm, issuer, selfSigned}[]`，按到期升序 | 实时读取 `kubernetes.io/tls` Secret 并解析证书 | 与 `openssl x509 -enddate` 一致；临期（默认 ≤ 90 天可筛）标记 | 只读；`norman/store/cert` |
 | `GET /api/cluster/certificates?expiringInDays=` | 全局 admin | 跨集群聚合 | 并发查询各集群，不可达集群在响应中标明 | — | 新增 |
-| 后台巡检 | — | — | 每 6 小时扫描，临期写集群条件 `CertificatesExpiring`；P7 接入用户通知 | 条件可查 | `management/certsexpiration` |
+| 后台巡检 | — | — | 每 6 小时扫描，临期写集群条件 `CertificatesExpiring`；条件状态或消息变化时通过 `SVC_SYSTEM` 的 `/internal/notify` 发送到系统通知渠道，相同条件不重复通知 | 条件可查；webhook 收到通知且重复巡检不重复发送 | `management/certsexpiration` |
 
 ### 5.6 P6 验收清单
 
@@ -423,21 +423,24 @@ PVC 快照备份本身保留（Rancher 无此对象）。
 
 ### 5.7 P6 实施与验收记录（2026-12-28）
 
-**实现**：平台备份（`resource-sets`、`platform-backups`、`platform-restores`、本地/S3 存储、AES-256-GCM 加密、保留份数、任务表 worker、恢复维护模式 503）；CIS（`scan-profiles`、`cluster-scans`、`scan-reports`、`scan-benchmarks`、Helm 安装 `rancher-cis-benchmark`、标准 CR 同步、自定义 `kcloude-inspection`/`kcloude-security` 执行器、报告下载、失败告警）；PSA（模板 CRUD、内置 `kcloude-privileged`/`kcloude-restricted`、集群默认模板、Namespace 标签动作、自动补齐与 reconcile）；证书到期（集群/全局列表、6 小时巡检写 `CertificatesExpiring` 条件）；卷备份流程层（`retentionCount`、`ops_backup_jobs`、`batch`/`targetNamespace`）；旧入口 `/api/security/checks`、`/api/security/scan`、`/api/ops/inspections` 与旧表 `security_checks`/`ops_inspections` 下线。新增迁移 `backend/deploy/mysql/migrations/20261228_p6.sql`。
+**实现**：平台备份（`resource-sets`、`platform-backups`、`platform-restores`、本地/S3 存储、AES-256-GCM 加密、保留份数、任务表 worker、恢复维护模式 503）；CIS（`scan-profiles`、`cluster-scans`、`scan-reports`、`scan-benchmarks`、Helm 安装 `rancher-cis-benchmark`、标准 CR 同步、自定义 `kcloude-inspection`/`kcloude-security` 执行器、报告下载、失败告警）；PSA（模板 CRUD、内置 `kcloude-privileged`/`kcloude-restricted`、集群默认模板、Namespace 标签动作、自动补齐与 reconcile）；证书到期（集群/全局列表、6 小时巡检写 `CertificatesExpiring` 条件、条件变化时经 `SVC_SYSTEM` `/internal/notify` 发送用户通知）；卷备份（`retentionCount`、`ops_backup_jobs`、`batch`/`targetNamespace`、跨命名空间预置快照恢复）；旧入口 `/api/security/checks`、`/api/security/scan`、`/api/ops/inspections` 与旧表 `security_checks`/`ops_inspections` 下线。新增迁移 `backend/deploy/mysql/migrations/20261228_p6.sql`。
 
-**验收证据（OrbStack + 本地 S3 兼容服务）**：
-- 平台备份：本地加密备份 `Ready`（文件 `KCLOUDE-ENC-V1:` 前缀）、`retentionCount=2` 保留 2 份、`runNow` 重复调用 409、`files`/`storage/browse` 列表一致；S3 备份/列表/恢复通过；探针表恢复（`prune=true`）恢复为备份前值；恢复维护期间非 GET 返回 503、GET 正常；S3 不可达策略进入 `Stalled` 并带原因；`kcloude-full` 全量备份 58 表 / 48700 行 / 105MB。
-- CIS：`POST /api/ops/cis/install` 安装 `rancher-cis-benchmark-crd` 与 `rancher-cis-benchmark`；`cis-1.11` 标准扫描 133 项（pass 2 / fail 130 / warn 1）生成 `ClusterScanReport` 并可下载最新报告与全部报告 zip；周期扫描 `*/5 * * * *`、`retentionCount=2`、`scanAlertRule` 生成 `PrometheusRule`（`CISScanHasFailures`/`CISScanHasCompleted`）且 `Alerted=True`；自定义 `kcloude-inspection` 扫描 6 项全部 pass，报告下载通过；未安装 Monitoring 时带告警规则的扫描返回 412。
+**验收证据（OrbStack + 真实 MinIO + k3d/k3s + CSI hostpath）**：
+- 平台备份（真实 MinIO）：用 Go 源码构建 MinIO 服务（`127.0.0.1:19000`，bucket `kcloude-backups`）；策略 `p6-minio` 使用 S3 endpoint、凭据 Secret 与加密 Secret，备份 `Ready` 并生成加密文件 `p6-minio-20261228T151105Z.json.enc`（343B）；`retentionCount=2` 后 MinIO 仅保留最新 2 份；从 MinIO 恢复 `Ready`，探针表 `p6_restore_probe` 恢复为备份前值 `minio-before`。本地加密备份、`runNow` 重复调用 409、`files`/`storage/browse` 一致、恢复维护期间非 GET 503、S3 不可达 `Stalled` 等原有验收继续通过。
+- 全量备份恢复：策略 `p6-full-restore` 使用内置 `kcloude-full`（本地、`retentionCount=1`），备份 `Ready`，文件 110,094,460 字节，58 表 / 49,089 行；将探针表改为 `full-after` 后创建恢复 `p6-full-restore-run`（`prune=true`），恢复 `Ready`，summary `{prune:true, rows:49089, skipped:[], tables:58}`，探针恢复为 `minio-before`，`/api/cluster/clusters` 返回 docker-desktop/orbstack/p6-k3s 均 Healthy。恢复完成后 API 缓存曾短暂显示 Reconciling，随后为 Ready。
+- CIS（真实 k3s）：k3d 5.9.0 创建 `p6-k3s`（`rancher/k3s:v1.32.5-k3s1`），导入 kubeconfig 并安装 CIS chart；operator 日志显示 `ClusterProvider detected k3s`、`KubernetesVersion detected v1.32.5+k3s1`；创建 profile `p6-k3s-profile`（`k3s-cis-1.11`）与扫描 `p6-k3s-scan`，扫描完成 `total=132, pass=0, fail=132`，生成报告 `scan-report-p6-k3s-scan-p6-k3s-profile-ccrbx` 并同步到 `cluster-scans?cluster=p6-k3s` 与 `scan-reports?cluster=p6-k3s`。OrbStack 上的标准 `cis-1.11` 扫描（133 项，pass 2 / fail 130 / warn 1）、周期/保留/告警、自定义 Benchmark 与报告下载继续通过。
+- 卷快照（真实 VolumeSnapshot）：OrbStack 安装 external-snapshotter v8.2.0（snapshot-controller）与 csi-driver-host-path v1.18.0，创建 StorageClass `csi-hostpath-sc` 与默认 VolumeSnapshotClass `csi-hostpath-snapclass`；策略 `p6-vol-real` 执行成功，VolumeSnapshot `p6-vol-test/bk-p6-vol-pvc-f1e4195a-1798470087` Ready。首次跨命名空间恢复因目标 PVC 引用源命名空间快照失败；修复 `kcloude-ops/cmd/server/backup.go`，在目标命名空间创建预置 VolumeSnapshot + VolumeSnapshotContent（`deletionPolicy=Retain`，复用源 `snapshotHandle`/driver/class）后，恢复成功：目标快照 Ready、PVC `p6-vol-restore/p6-vol-pvc-c550de99-r-1798470087` Bound，Pod 读取文件内容为 `p6`。
+- 证书到期通知：配置本地 Webhook 通知渠道，创建 10 天后到期 TLS Secret `default/p6-expiring-tls-2`；重启 cluster 服务后首次巡检写入 `CertificatesExpiring=True`（消息含 `default/p6-expiring-tls-2(9天)`），Webhook 收到 `title=集群证书即将到期`、`message=发现 1 张 90 天内到期的证书: default/p6-expiring-tls-2(9天)`；再次重启触发相同巡检，Webhook 未重复收到通知。证书列表、`daysRemaining=9` 与条件查询继续通过。
 - PSA：创建 `p6-restricted` 并设为集群默认后，新/已有命名空间自动补齐 restricted 标签；restricted 命名空间创建特权 Pod 被 K8s 拒绝；非 owner 用户调用 PSA 动作 403；被集群引用的模板删除 409；内置模板删除 400；手工标签不会被 reconcile 覆盖；系统命名空间（`kube-*`、`cattle-*`、`cis-*`、`kcloude-*`、`security-scan`）不自动打标签。
-- 证书：创建 10 天后到期自签 TLS Secret，`GET /api/cluster/certificates?expiringInDays=90` 返回并标记 `daysRemaining=9`；集群条件写入 `CertificatesExpiring=True`。
 - 旧入口：`/api/security/checks`、`/api/security/scan`、`/api/ops/inspections` 均 404；迁移后 `security_checks`/`ops_inspections` 已删除。
-- 验收期间修复：Helm history `release: not found` 处理、`kcloude-full` 选择器未包含全部表、PSA 默认模板误覆盖系统命名空间与手工标签、证书首次巡检启动竞态重试、CIS 报告保留同步删除旧记录、CIS 412 前置校验与 chart 告警开关、CRUD 412 错误映射。
+- 验收期间修复：Helm history `release: not found` 处理、`kcloude-full` 选择器未包含全部表、PSA 默认模板误覆盖系统命名空间与手工标签、证书首次巡检启动竞态重试、CIS 报告保留同步删除旧记录、CIS 412 前置校验与 chart 告警开关、CRUD 412 错误映射、跨命名空间 VolumeSnapshot 恢复、证书到期通知去重。
+- 清理：验收后已删除 OrbStack 测试命名空间/Pod/PVC/VolumeSnapshot/VolumeSnapshotContent、测试 Secret、k3d 集群与 Kcloude 集群记录、测试备份策略/恢复记录/任务/ResourceSet/探针表、MinIO 数据与进程、OrbStack 上的 CIS chart 与 CSI/snapshot-controller 组件及节点 workaround 标签，并移除临时文件；OrbStack 原有 Monitoring CRD 与集群保留。
 
-**未验收 / 环境限制**：
-- MinIO 镜像源返回 403，S3 验收改用本地 S3 兼容测试服务（PUT/GET/DELETE/ListObjectsV2），未真实安装 MinIO。
-- OrbStack 的 Kubernetes 版本为 `v1.37.2+orb1`，CIS operator 的 provider detector 不识别 OrbStack；验收时给节点加 `minikube.k8s.io/name=orbstack` 标签使 operator 以 minikube provider 启动，并使用无 provider 限制的 `cis-1.11` profile。真实 k3s/rke2 集群未复验。
-- OrbStack 未安装 VolumeSnapshot CRD，卷快照备份真实创建快照未验收；已验证 `retentionCount` 校验、任务落库 `ops_backup_jobs`、失败状态 `Stalled` 与原因，以及 `batch`/`targetNamespace` 代码路径。
-- 全量备份恢复未在验收库执行（避免覆盖当前数据）；恢复流程用探针表验证。
+**环境限制 / 残余说明**：
+- MinIO 镜像源返回 403，真实 MinIO 通过 Go 源码构建二进制运行验证；S3 兼容接口验收通过。
+- 真实 k3s 通过 k3d 验证；真实 rke2 未验证。k3s 标准扫描 132 项全部 fail，报告结构与同步链路正常，但未逐项分析 kube-bench 失败原因。
+- OrbStack 本身未提供 VolumeSnapshot CRD，真实快照通过安装 external-snapshotter 与 csi-driver-host-path 验证；测试组件已卸载。
+- 证书到期通知已通过本地 Webhook 渠道验证；短信、邮件、企业微信、钉钉、Slack、PagerDuty 等外部渠道仍需真实凭据后验证。
 
 ---
 

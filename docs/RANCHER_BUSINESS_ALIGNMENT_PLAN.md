@@ -22,7 +22,7 @@
 | 2 | P0+ 清单刷新 | 完成 |
 | 3 | P5 可观测性与通知（续） | 代码基本完成，待修正、验收、收尾 |
 | 4 | P4b 应用/GitOps 收尾与独有功能改造 | 完成（OrbStack 真实验收通过） |
-| 5 | P6 备份、CIS、PSA、运维安全 | 完成（OrbStack 真实验收通过） |
+| 5 | P6 备份、CIS、PSA、运维安全 | 完成（OrbStack + 真实 MinIO/k3s/VolumeSnapshot 验收通过） |
 | 6 | P8 集群供给（RKE2/K3s） | 待开始，先出设计稿 |
 | 7 | P9 托管集群与集群驱动 | 待开始 |
 | 8 | P10 集群工具与默认仓库 | 待开始 |
@@ -43,9 +43,9 @@
 - 5.1 平台备份：`ops` 新增 `resource-sets`、`platform-backups`、`platform-restores`、`platform-backups/:id/files`、`storage/browse`、`runNow`；内置 `kcloude-full`（全部表 + 设置 + 密钥材料 + 认证配置）；本地目录与 S3（SigV4）存储；AES-256-GCM 加密；按 `retentionCount` 保留；任务落库 `ops_platform_backup_jobs`；恢复支持 `prune`、`ignoreErrors`、`encryptionSecretName`，恢复期间网关对非 GET 返回 503；新增 `ops_resource_sets`、`ops_platform_backups`、`ops_platform_backup_jobs`、`ops_platform_restores` 表。
 - 5.2 CIS：`ops` 新增 `scan-profiles`、`cluster-scans`、`scan-reports`、`scan-benchmarks`、`scan-benchmarks/custom`、`cis/install`；安装 `rancher-cis-benchmark-crd`/`rancher-cis-benchmark` chart（默认开启告警、写入集群名）；标准 Benchmark 映射 `cis.cattle.io/v1` CR 并同步状态/报告；自定义 `kcloude-inspection`/`kcloude-security` 由平台执行器产出同结构报告；报告下载动作；未安装 CIS chart 或未安装 Monitoring 且配置告警规则时返回 412；删除 `/api/ops/inspections*`、`/api/security/checks*`、`/api/security/scan` 与 `security_checks`/`ops_inspections` 表。
 - 5.3 PSA：`cluster` 新增 `psa-templates`（内置 `kcloude-privileged`/`kcloude-restricted`、校验、被引用删除 409）；集群字段 `defaultPodSecurityAdmissionConfigurationTemplateName`；`auth` 新增 `POST /api/security/project-namespaces/:id/psa`（`namespaces updatepsa`，仅 admin/cluster-owner/cluster-admin，写 Namespace 标签并审计）；新命名空间绑定与 30 秒 reconcile 自动补齐标签，跳过系统命名空间且不覆盖已有 PSA 标签。
-- 5.4 卷备份：`ops` 的 `backups` 改为 `retentionCount`（默认 10）、`conditions`/`lastSnapshotTs`/`nextSnapshotAt`/`observedGeneration`；任务落库 `ops_backup_jobs`；`restore` 支持 `batch`/`targetNamespace` 并使用调用者身份。
-- 5.5 证书：`cluster` 新增 `GET /api/cluster/clusters/:id/certificates`、`GET /api/cluster/certificates`；解析 `kubernetes.io/tls` Secret；6 小时巡检写 `CertificatesExpiring` 条件（启动首次失败重试）。
-- 质量门禁：`scripts/build-all.sh`、`scripts/test-all.sh`、`kcloude-web npm run build` 通过；OrbStack 真实验收通过（平台备份本地/S3/加密/保留/恢复/维护 503/Stalled、CIS 标准与自定义扫描/周期/保留/告警、PSA 拦截/403/409、证书到期与条件、旧入口 404）。验收期间修复 8 项问题（Helm history not found、全量 ResourceSet 选择器、PSA 系统命名空间与手工标签、证书首次巡检竞态、CIS 报告保留同步、CIS 412 前置校验、chart 告警开关、CRUD 412 映射）。新增迁移 `backend/deploy/mysql/migrations/20261228_p6.sql`。环境限制：MinIO 镜像源 403，S3 验收用本地 S3 兼容服务；OrbStack provider 不被 CIS operator 识别，验收时加节点标签模拟 minikube；OrbStack 无 VolumeSnapshot CRD，真实卷快照未验收。
+- 5.4 卷备份：`ops` 的 `backups` 改为 `retentionCount`（默认 10）、`conditions`/`lastSnapshotTs`/`nextSnapshotAt`/`observedGeneration`；任务落库 `ops_backup_jobs`；`restore` 支持 `batch`/`targetNamespace` 并使用调用者身份；跨命名空间恢复在目标命名空间创建预置 VolumeSnapshot/VolumeSnapshotContent（`deletionPolicy=Retain`，复用源快照句柄）后恢复 PVC。
+- 5.5 证书：`cluster` 新增 `GET /api/cluster/clusters/:id/certificates`、`GET /api/cluster/certificates`；解析 `kubernetes.io/tls` Secret；6 小时巡检写 `CertificatesExpiring` 条件（启动首次失败重试）；条件状态或消息变化时经 `SVC_SYSTEM` `/internal/notify` 发送到系统通知渠道，相同条件不重复通知。
+- 质量门禁：`scripts/build-all.sh`、`scripts/test-all.sh`、`kcloude-web npm run build` 通过；OrbStack 真实验收通过（平台备份本地/S3/加密/保留/恢复/维护 503/Stalled、CIS 标准与自定义扫描/周期/保留/告警、PSA 拦截/403/409、证书到期与条件、旧入口 404）。追加验收通过：真实 MinIO 备份/保留/恢复（`p6-minio`，bucket `kcloude-backups`，探针恢复 `minio-before`）；全量备份恢复（`kcloude-full` 58 表 / 49,089 行，`prune=true` 恢复后探针回滚、集群 Healthy）；真实 k3s CIS（k3d `p6-k3s` / k3s v1.32.5+k3s1，operator 识别 k3s provider，`k3s-cis-1.11` 132 项扫描生成报告并同步）；真实 VolumeSnapshot（external-snapshotter v8.2.0 + csi-driver-host-path v1.18.0，快照 Ready，跨命名空间恢复 PVC Bound、Pod 读取 `p6`）；证书到期 Webhook 通知（收到 `集群证书即将到期`，重复巡检不重复发送）。验收期间修复 10 项问题（Helm history not found、全量 ResourceSet 选择器、PSA 系统命名空间与手工标签、证书首次巡检竞态、CIS 报告保留同步、CIS 412 前置校验、chart 告警开关、CRUD 412 映射、跨命名空间 VolumeSnapshot 恢复、证书到期通知去重）。新增迁移 `backend/deploy/mysql/migrations/20261228_p6.sql`。验收后已清理 MinIO、k3d、CSI/snapshot-controller、CIS chart、测试命名空间/记录/临时文件，并移除 OrbStack 节点 workaround 标签。残余限制：真实 rke2 未验证；k3s 标准扫描 132 项全部 fail，报告链路正常但未逐项分析 kube-bench 失败原因；短信/邮件/企业微信/钉钉/Slack/PagerDuty 等外部通知渠道仍需真实凭据验证。
 
 ### 旧矩阵的重新定级
 

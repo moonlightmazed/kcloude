@@ -281,7 +281,8 @@ P6 相关环境变量：
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | 空 | S3 凭据兜底；优先使用 `storageLocation.s3.accessKeySecretName` / `secretKeySecretName` 指向的 Secret |
 | `CIS_CHART_BASE_URL` | `https://charts.rancher.io/assets` | CIS chart 镜像根地址 |
 | `CIS_CHART_VERSION` | `106.9.0+up8.11.0` | CIS chart 版本 |
-| `ALLOW_PRIVATE_WEBHOOKS` | 空 | 本地联调设为 `1`，允许下载 127.0.0.1 上的 CIS chart 镜像 |
+| `ALLOW_PRIVATE_WEBHOOKS` | 空 | 本地联调设为 `1`，允许下载 127.0.0.1 上的 CIS chart 镜像与投递本地 Webhook |
+| `SVC_SYSTEM` | `http://127.0.0.1:9011` | 证书到期通知调用系统服务 `/internal/notify` 的地址 |
 
 平台备份加密 Secret 示例（管理集群 `default` 命名空间，键 `key`）：`kubectl create secret generic backup-encryption --from-literal=key='<32+ 字节随机串>'`。S3 凭据 Secret 示例：`minio-access`（键 `accessKey`）与 `minio-secret`（键 `secretKey`）。
 
@@ -304,7 +305,7 @@ docker compose -f deploy/docker-compose.yml up -d mysql redis
 - 业务资源写操作支持下游 Kubernetes impersonation，按当前登录用户/组执行真实 K8s RBAC。
 - 租户按绑定集群物化为 Project；Namespace 绑定写入 Rancher 兼容 `field.cattle.io/projectId` 标签；Project 总配额与 Namespace ResourceQuota 支持校验、下发和 `usedLimit` 回写。
 - 支持 Rancher v2.11 的 15 个认证 Provider 配置：OAuth2/OIDC/LDAP/AD/SAML 真实登录、回调、SAML ACS 校验、SAML SLO 注销跳转与响应校验、组同步与手工/周期刷新。
-- P6 运维安全：平台数据备份/恢复（ResourceSet、本地/S3、AES-256-GCM、保留份数、维护模式 503）；CIS Benchmark（安装 rancher-cis-benchmark chart、ClusterScan/Profile/Report/Benchmark、周期扫描与失败告警、自定义巡检/安全扫描）；PSA 模板与 Namespace 标签（restricted 拦截、系统命名空间排除）；TLS 证书到期列表与 `CertificatesExpiring` 条件；卷快照备份流程层（`retentionCount`、任务落库、`batch`/`targetNamespace`）。
+- P6 运维安全：平台数据备份/恢复（ResourceSet、本地/S3、AES-256-GCM、保留份数、维护模式 503；真实 MinIO 与全量 `kcloude-full` 恢复已验证）；CIS Benchmark（安装 rancher-cis-benchmark chart、ClusterScan/Profile/Report/Benchmark、周期扫描与失败告警、自定义巡检/安全扫描；真实 k3s provider 已验证）；PSA 模板与 Namespace 标签（restricted 拦截、系统命名空间排除）；TLS 证书到期列表、`CertificatesExpiring` 条件与条件变化通知（经系统通知渠道发送，相同条件不重复）；卷快照备份（`retentionCount`、任务落库、`batch`/`targetNamespace`、跨命名空间预置快照恢复；真实 VolumeSnapshot 已验证）。
 
 后续演进（需要外部基础设施）：
 - 各业务模块逐步接入 Kubernetes informer / watch 实时同步，替代手动导入触发同步；当前已接入的资源动作会通过 client-go 写回真实 K8s 集群。

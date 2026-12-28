@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"database/sql"
@@ -18,9 +19,11 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/middleware"
 	"kcloude/kcloude-common/response"
 )
 
@@ -271,16 +274,61 @@ func scanCertificateExpiry(ctx context.Context, conn *sql.DB) (int, int) {
 			}
 			message = fmt.Sprintf("发现 %d 张 90 天内到期的证书: %s", len(items), strings.Join(names, ", "))
 		}
+		previousStatus, previousMessage := "", ""
 		if _, err := updateClusterRecord(ctx, conn, ref.clusterID, func(cluster map[string]any) {
+			previousStatus, previousMessage = clusterConditionState(cluster["conditions"], "CertificatesExpiring")
 			cluster["conditions"] = updateClusterConditionList(cluster["conditions"], map[string]any{
 				"type": "CertificatesExpiring", "status": status, "reason": reason, "message": message,
 			}, now)
 			cluster["updatedAt"] = now
 		}); err != nil {
 			logger.Printf("[cluster] 更新集群 %s 证书到期条件失败: %v", ref.name, err)
+			continue
+		}
+		if len(items) > 0 && (previousStatus != status || previousMessage != message) {
+			notifyCertificateExpiry(ctx, ref.name, message)
 		}
 	}
 	return scanned, failed
+}
+
+func clusterConditionState(existing any, conditionType string) (string, string) {
+	list, ok := existing.([]any)
+	if !ok {
+		return "", ""
+	}
+	for _, item := range list {
+		record, ok := item.(map[string]any)
+		if !ok || targetName(record["type"]) != conditionType {
+			continue
+		}
+		return targetName(record["status"]), targetName(record["message"])
+	}
+	return "", ""
+}
+
+func notifyCertificateExpiry(ctx context.Context, cluster, message string) {
+	payload, _ := json.Marshal(map[string]any{
+		"title": "集群证书即将到期", "content": message, "cluster": cluster, "actor": "system",
+	})
+	target := strings.TrimRight(config.Get("SVC_SYSTEM", "http://127.0.0.1:9011"), "/") + "/internal/notify"
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		logger.Printf("[cluster] 发送集群 %s 证书到期通知失败: %v", cluster, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		logger.Printf("[cluster] 发送集群 %s 证书到期通知失败: HTTP %d", cluster, resp.StatusCode)
+	}
 }
 
 func startCertificateExpiryLoop(conn *sql.DB) {

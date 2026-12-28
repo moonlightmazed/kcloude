@@ -26,7 +26,10 @@ import (
 	"kcloude/kcloude-common/logger"
 )
 
-var snapshotGVR = schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}
+var (
+	snapshotGVR        = schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}
+	snapshotContentGVR = schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshotcontents"}
+)
 
 const (
 	backupLabel = "kcloudde.io/backup"
@@ -438,6 +441,98 @@ func runBackupAction(ctx context.Context, a *crud.ActionContext) (map[string]any
 	}, nil
 }
 
+// ensureCrossNamespaceSnapshot 在目标命名空间创建引用同一 CSI 快照句柄的预置 VolumeSnapshot。
+// VolumeSnapshot 是命名空间级资源，跨命名空间恢复 PVC 时不能直接引用源命名空间的快照。
+func ensureCrossNamespaceSnapshot(ctx context.Context, clients *kubeclient.Clients, item *unstructured.Unstructured, targetNamespace string) (string, error) {
+	status, _ := item.Object["status"].(map[string]any)
+	sourceContentName, _ := status["boundVolumeSnapshotContentName"].(string)
+	if sourceContentName == "" {
+		return "", fmt.Errorf("快照 %s/%s 尚未绑定 VolumeSnapshotContent", item.GetNamespace(), item.GetName())
+	}
+	sourceContent, err := clients.Dynamic.Resource(snapshotContentGVR).Get(ctx, sourceContentName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("读取源 VolumeSnapshotContent %s 失败: %w", sourceContentName, err)
+	}
+	sourceSpec, _ := sourceContent.Object["spec"].(map[string]any)
+	sourceStatus, _ := sourceContent.Object["status"].(map[string]any)
+	handle, _ := sourceStatus["snapshotHandle"].(string)
+	driver, _ := sourceSpec["driver"].(string)
+	if handle == "" || driver == "" {
+		return "", fmt.Errorf("源 VolumeSnapshotContent %s 缺少 snapshotHandle 或 driver", sourceContentName)
+	}
+	targetSnapshotName := kubeNameWithHash("", item.GetName(), "-restore")
+	targetContentName := kubeNameWithHash("snapcontent-", item.GetName(), "-restore")
+	existing, err := clients.Dynamic.Resource(snapshotGVR).Namespace(targetNamespace).Get(ctx, targetSnapshotName, metav1.GetOptions{})
+	if err == nil {
+		if ready, _ := nestedBool(existing.Object, "status", "readyToUse"); ready {
+			return targetSnapshotName, nil
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return "", fmt.Errorf("查询目标命名空间快照失败: %w", err)
+	}
+	targetSnapshot := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshot",
+		"metadata": map[string]any{"name": targetSnapshotName, "namespace": targetNamespace, "labels": map[string]any{"kcloudde.io/restored-from": item.GetName()}},
+		"spec":     map[string]any{"source": map[string]any{"volumeSnapshotContentName": targetContentName}},
+	}}
+	if existing == nil {
+		created, createErr := clients.Dynamic.Resource(snapshotGVR).Namespace(targetNamespace).Create(ctx, targetSnapshot, metav1.CreateOptions{})
+		if createErr != nil && !apierrors.IsAlreadyExists(createErr) {
+			return "", fmt.Errorf("创建目标命名空间 VolumeSnapshot 失败: %w", createErr)
+		}
+		if created != nil {
+			targetSnapshot = created
+		}
+	}
+	contentSpec := map[string]any{
+		"deletionPolicy": "Retain", "driver": driver,
+		"source": map[string]any{"snapshotHandle": handle},
+		"volumeSnapshotRef": map[string]any{
+			"apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshot",
+			"name": targetSnapshotName, "namespace": targetNamespace, "uid": string(targetSnapshot.GetUID()),
+		},
+	}
+	if className, _ := sourceSpec["volumeSnapshotClassName"].(string); className != "" {
+		contentSpec["volumeSnapshotClassName"] = className
+	}
+	content := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshotContent",
+		"metadata": map[string]any{"name": targetContentName},
+		"spec":     contentSpec,
+	}}
+	if _, err := clients.Dynamic.Resource(snapshotContentGVR).Create(ctx, content, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", fmt.Errorf("创建目标 VolumeSnapshotContent 失败: %w", err)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		current, getErr := clients.Dynamic.Resource(snapshotGVR).Namespace(targetNamespace).Get(ctx, targetSnapshotName, metav1.GetOptions{})
+		if getErr == nil {
+			if ready, _ := nestedBool(current.Object, "status", "readyToUse"); ready {
+				return targetSnapshotName, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return "", fmt.Errorf("目标命名空间快照 %s/%s 在 60 秒内未就绪", targetNamespace, targetSnapshotName)
+}
+
+func nestedBool(obj map[string]any, fields ...string) (bool, bool) {
+	var current any = obj
+	for _, field := range fields {
+		m, ok := current.(map[string]any)
+		if !ok {
+			return false, false
+		}
+		current = m[field]
+	}
+	value, ok := current.(bool)
+	return value, ok
+}
+
 func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	name := strings.TrimSpace(fmt.Sprint(a.Current["name"]))
 	cluster := strings.TrimSpace(fmt.Sprint(a.Current["cluster"]))
@@ -523,6 +618,13 @@ func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string
 				capacity = q
 			}
 		}
+		snapshotName := item.GetName()
+		if restoreNamespace != itemNamespace {
+			snapshotName, err = ensureCrossNamespaceSnapshot(ctx, clients, &item, restoreNamespace)
+			if err != nil {
+				return nil, err
+			}
+		}
 		restoreName := kubeNameWithHash("", sourcePVC, "-r-"+latestBatch)
 		pvc := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
@@ -538,7 +640,7 @@ func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string
 				DataSource: &corev1.TypedLocalObjectReference{
 					APIGroup: &snapshotAPIGroup,
 					Kind:     "VolumeSnapshot",
-					Name:     item.GetName(),
+					Name:     snapshotName,
 				},
 			},
 		}
