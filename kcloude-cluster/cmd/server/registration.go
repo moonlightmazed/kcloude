@@ -368,27 +368,26 @@ func resetClusterRegistration(ctx context.Context, conn *sql.DB, clusterID, acto
 	if err != nil {
 		return nil, err
 	}
-	rowID, cluster, err := clusterRecordByClusterID(ctx, conn, clusterID)
-	if errors.Is(err, sql.ErrNoRows) {
+	if _, _, err := clusterRecordByClusterID(ctx, conn, clusterID); errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("集群不存在")
-	}
-	if err != nil {
+	} else if err != nil {
 		return nil, err
 	}
 	if err := revokeRegistrationTokens(ctx, conn, clusterID); err != nil {
 		return nil, fmt.Errorf("撤销旧注册 Token 失败: %w", err)
 	}
-	delete(cluster, "agentCredentialHash")
-	cluster["agentStatus"] = "Waiting"
-	cluster["status"] = "Pending"
-	cluster["syncStatus"] = "Pending"
-	delete(cluster, "syncError")
-	cluster["updatedAt"] = crud.Now()
-	cluster["conditions"] = updateClusterConditionList(cluster["conditions"], map[string]any{
-		"type": "AgentConnected", "status": "False", "reason": "RegistrationPending", "message": "已重置注册 Token，等待 Agent 重新注册",
-	}, crud.Now())
-	raw, _ := json.Marshal(cluster)
-	if _, err := conn.ExecContext(ctx, "UPDATE `cluster_clusters` SET data = ? WHERE id = ?", raw, rowID); err != nil {
+	cluster, err := updateClusterRecord(ctx, conn, clusterID, func(record map[string]any) {
+		delete(record, "agentCredentialHash")
+		record["agentStatus"] = "Waiting"
+		record["status"] = "Pending"
+		record["syncStatus"] = "Pending"
+		delete(record, "syncError")
+		record["updatedAt"] = crud.Now()
+		record["conditions"] = updateClusterConditionList(record["conditions"], map[string]any{
+			"type": "AgentConnected", "status": "False", "reason": "RegistrationPending", "message": "已重置注册 Token，等待 Agent 重新注册",
+		}, crud.Now())
+	})
+	if err != nil {
 		return nil, err
 	}
 	rawToken, tokenRecord, err := issueRegistrationToken(ctx, conn, clusterID, targetName(cluster["name"]), actor, ttl)
