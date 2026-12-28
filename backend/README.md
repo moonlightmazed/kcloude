@@ -257,6 +257,14 @@ KCLOUDE_E2E_MYSQL_DSN='root:root@tcp(127.0.0.1:13306)/kcloudde_auth_e2e?parseTim
 cd backend && make seed
 ```
 
+已有数据库升级到 P4b 时执行迁移脚本（新增 `fleet_cleanup_tasks`、删除已下线的 `delivery_gitops_apps`）：
+
+```bash
+docker exec -i kcloudde-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" kcloudde' < deploy/mysql/migrations/20261228_p4b.sql
+```
+
+`fleet` 服务启动时也会幂等补建 `fleet_cleanup_tasks`；`delivery_gitops_apps` 不再使用，旧数据不迁移。
+
 初始化 SQL 不再写入固定管理员口令；清空数据后首次启动安全服务会生成一次性密码：
 
 ```bash

@@ -434,7 +434,7 @@ func registerAgent(ctx context.Context, conn *sql.DB, clusterID, rawToken string
 	if err != nil {
 		return "", nil, err
 	}
-	rowID, cluster, err := clusterRecordByClusterID(ctx, conn, clusterID)
+	_, _, err = clusterRecordByClusterID(ctx, conn, clusterID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, fmt.Errorf("注册 Token 对应的集群不存在")
 	}
@@ -446,35 +446,33 @@ func registerAgent(ctx context.Context, conn *sql.DB, clusterID, rawToken string
 		return "", nil, fmt.Errorf("生成 Agent 凭据失败: %w", err)
 	}
 	now := crud.Now()
-	cluster["agentCredentialHash"] = hashSecret(credential)
-	cluster["agentStatus"] = "Registered"
-	cluster["agentVersion"] = strings.TrimSpace(request.AgentVersion)
-	cluster["kubernetesVersion"] = strings.TrimSpace(request.KubernetesVersion)
-	cluster["agentCapabilities"] = cleanCapabilities(request.Capabilities)
-	if apiServer := strings.TrimSpace(request.APIServerURL); apiServer != "" {
-		cluster["apiServer"] = strings.TrimRight(apiServer, "/")
-	}
-	if caData := strings.TrimSpace(request.CAData); caData != "" {
-		cluster["caData"] = caData
-	}
-	if owner := strings.TrimSpace(targetName(record["createdBy"])); owner != "" {
-		cluster["owner"] = owner
-	}
-	cluster["agentRegisteredAt"] = now
-	cluster["updatedAt"] = now
-	cluster["conditions"] = updateClusterConditionList(cluster["conditions"], map[string]any{
-		"type": "AgentConnected", "status": "False", "reason": "Registered",
-		"message": "Agent 已完成注册，等待建立隧道连接",
-	}, now)
-	raw, err := json.Marshal(cluster)
+	updated, err := updateClusterRecord(ctx, conn, clusterID, func(cluster map[string]any) {
+		cluster["agentCredentialHash"] = hashSecret(credential)
+		cluster["agentStatus"] = "Registered"
+		cluster["agentVersion"] = strings.TrimSpace(request.AgentVersion)
+		cluster["kubernetesVersion"] = strings.TrimSpace(request.KubernetesVersion)
+		cluster["agentCapabilities"] = cleanCapabilities(request.Capabilities)
+		if apiServer := strings.TrimSpace(request.APIServerURL); apiServer != "" {
+			cluster["apiServer"] = strings.TrimRight(apiServer, "/")
+		}
+		if caData := strings.TrimSpace(request.CAData); caData != "" {
+			cluster["caData"] = caData
+		}
+		if owner := strings.TrimSpace(targetName(record["createdBy"])); owner != "" {
+			cluster["owner"] = owner
+		}
+		cluster["agentRegisteredAt"] = now
+		cluster["updatedAt"] = now
+		cluster["conditions"] = updateClusterConditionList(cluster["conditions"], map[string]any{
+			"type": "AgentConnected", "status": "False", "reason": "Registered",
+			"message": "Agent 已完成注册，等待建立隧道连接",
+		}, now)
+	})
 	if err != nil {
 		return "", nil, err
 	}
-	if _, err := conn.ExecContext(ctx, "UPDATE `cluster_clusters` SET data = ? WHERE id = ?", raw, rowID); err != nil {
-		return "", nil, err
-	}
-	delete(cluster, "_id")
-	return credential, cluster, nil
+	delete(updated, "_id")
+	return credential, updated, nil
 }
 
 func authenticateAgentCredential(ctx context.Context, conn *sql.DB, clusterID, credential string) (map[string]any, error) {

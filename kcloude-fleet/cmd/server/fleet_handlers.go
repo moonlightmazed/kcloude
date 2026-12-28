@@ -648,7 +648,7 @@ func fleetRegisterClusterHandler(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	fleetName := mapString(row, "fleetClusterName", mapString(body, "name", cluster))
-	updateClusterFleetRegistration(requestCtx, cluster, workspace, "Registered", fleetName, "")
+	_ = updateClusterFleetRegistration(requestCtx, cluster, workspace, "Registered", fleetName, "")
 	auditFleet(actor, "fleet.cluster.register", cluster, workspace+"/"+fleetName, "成功")
 	response.Created(c, row)
 }

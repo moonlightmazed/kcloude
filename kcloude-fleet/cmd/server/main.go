@@ -24,8 +24,26 @@ var resources = []*crud.Resource{
 	},
 }
 
+func ensureFleetCleanupTasksTable(ctx context.Context, conn *sql.DB) error {
+	_, err := conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS `fleet_cleanup_tasks` ("+
+		"id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,"+
+		"name VARCHAR(255) NOT NULL DEFAULT '',"+
+		"data JSON NOT NULL,"+
+		"created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,"+
+		"updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,"+
+		"identity_key VARCHAR(768) GENERATED ALWAYS AS (CONCAT_WS('/', name)) STORED,"+
+		"PRIMARY KEY (id),"+
+		"KEY idx_name (name),"+
+		"UNIQUE KEY uniq_identity (identity_key)"+
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci")
+	return err
+}
+
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	fleetDB = conn
+	if err := ensureFleetCleanupTasksTable(context.Background(), conn); err != nil {
+		return fmt.Errorf("初始化 fleet_cleanup_tasks 表失败: %w", err)
+	}
 	recoverInterruptedFleetJobs(context.Background(), conn)
 	registerFleetRoutes(h)
 	registerFleetClusterInternalRoutes(h)

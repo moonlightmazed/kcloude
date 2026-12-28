@@ -138,10 +138,14 @@ func fetchClusterMetadata(ctx context.Context, cluster string) (map[string]any, 
 	return out, nil
 }
 
-func updateClusterFleetRegistration(ctx context.Context, cluster, workspace, status, fleetClusterName, errText string) {
-	_ = callClusterInternal(ctx, http.MethodPost, "/internal/clusters/"+url.PathEscape(cluster)+"/fleet-registration", map[string]any{
+func updateClusterFleetRegistration(ctx context.Context, cluster, workspace, status, fleetClusterName, errText string) error {
+	if err := callClusterInternal(ctx, http.MethodPost, "/internal/clusters/"+url.PathEscape(cluster)+"/fleet-registration", map[string]any{
 		"workspace": workspace, "status": status, "fleetClusterName": fleetClusterName, "error": errText,
-	}, nil)
+	}, nil); err != nil {
+		logger.Printf("[fleet] 更新集群 %s Fleet 注册状态失败: %v", cluster, err)
+		return err
+	}
+	return nil
 }
 
 func auditFleet(actor, action, cluster, detail, result string) {
