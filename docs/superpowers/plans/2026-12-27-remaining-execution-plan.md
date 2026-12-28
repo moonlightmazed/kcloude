@@ -90,7 +90,7 @@
 | P3 K8s 资源面 | ✅ 已验收 | 遗留项排在 P7（E01、F01、F04 等） |
 | P4 Helm / Catalog / Fleet | ✅ 第一至三阶段已验收 | 收尾与独有功能改造在 P4b |
 | P5 可观测性 | 🟠 代码完成、**未验收、未提交** | 文档（E2）、真实验收（F2）、清理（F3）未做 → §3 |
-| P4b | ⬜ 未开始 | §4 |
+| P4b | 🟠 代码完成、待真实验收 | §4；实施记录见 §4.9 |
 | P6 | ⬜ 未开始 | §5 |
 | P8 | ⬜ 未开始 | 方向已定（Q6）；进入阶段先出编码级设计交你确认 → §6 |
 | P9 | ⬜ 未开始 | §7 |
@@ -331,6 +331,18 @@ P5 执行计划 `docs/superpowers/plans/2026-12-26-p5-execution-plan.md` 的 A1�
 5. Helm：仓库启停与定时刷新退避、16 项选项、Project + 自动建 Namespace、多 chart、rollback 新语义、Project 视图。
 6. 删除集群后 Fleet 侧无残留。
 7. 权限矩阵相关项通过。
+
+### 4.9 P4b 实施记录（2026-12-28）
+
+- 4.1：删除 `delivery_gitops_apps` 资源/动作/循环/前端/菜单/RBAC 别名与 `developerWritePrefixes` 中的 `/api/delivery/`；`gen-seed.mjs` 与 `01_schema.sql` 移除该表。
+- 4.2：`workload` 新增内部 rollback/pause/image 接口；`delivery` 发布单记录 `deploymentRevision`，回滚/暂停/创建镜像更新改走内部接口；暂停请求显式 `{paused}`。
+- 4.3：删除 HPA 本地评估与 `HPA_EVAL_INTERVAL`；`config` 支持完整 `autoscaling/v2` 指标与 `behavior`；前端改为原生 HPA 表单。
+- 4.4：Fleet GitRepo 字段白名单/校验、logs/resources、BundleDeployment force-sync/resources、correct-drift 影响范围提示；集群 `fleetWorkspaceName`、Agent `apiServerURL/caData`、自动注册/去重/Agent-only TokenRequest 续期/workspace 迁移；前端补齐。
+- 4.5：Catalog 启停/定时刷新/退避/默认仓库 seed；Helm 16 项选项、多 chart、Project 命名空间绑定与条件等待、Project 视图；auth Project 内部接口。
+- 4.6：Fleet `InternalOnly` 占位资源 + `ClusterCleanup` 钩子 + `fleet_cleanup_tasks` 表与 reconcile。
+- 新增环境变量：`FLEET_TARGET_TOKEN_TTL`、`FLEET_TARGET_TOKEN_RENEW_BEFORE`、`FLEET_TARGET_TOKEN_RENEW_INTERVAL`；删除 `GITOPS_SYNC_INTERVAL`、`GITOPS_ALLOW_LOCAL`、`HPA_EVAL_INTERVAL`。
+- 单测：新增 Catalog 启停/退避/到期、Fleet 字段校验/去重/清理/错误码/Token 配置、Helm 多 chart/自动 Release 名等覆盖；质量门禁通过。
+- 待办：OrbStack 真实验收（metrics-server、第二临时集群、Fleet 安装、Token 续期、Helm 选项/Project 视图）与用户确认的两个遗留问题（告警默认 namespace 标签、cluster-member 是否补 logs/logginginstances）。
 
 ---
 

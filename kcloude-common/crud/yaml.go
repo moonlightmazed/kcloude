@@ -195,7 +195,6 @@ func resourceKind(module, resource string) (string, string) {
 		"observability/logs":         {"kcloudde.io/v1alpha1", "LogEntry"},
 		"ops/backups":                {"kcloudde.io/v1alpha1", "BackupPolicy"},
 		"ops/inspections":            {"kcloudde.io/v1alpha1", "InspectionTask"},
-		"delivery/gitops-apps":       {"kcloudde.io/v1alpha1", "GitOpsApplication"},
 		"delivery/releases":          {"kcloudde.io/v1alpha1", "Release"},
 		"operation/cost-rows":        {"kcloudde.io/v1alpha1", "CostRow"},
 		"operation/invoices":         {"kcloudde.io/v1alpha1", "Invoice"},

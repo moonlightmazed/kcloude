@@ -8,13 +8,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/cloudwego/hertz/pkg/app/server"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"kcloude/kcloude-common/cache"
-	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
@@ -95,11 +92,6 @@ func configDiff(ctx context.Context, a *crud.ActionContext) (map[string]any, err
 	}, nil
 }
 
-func metricUnit(string) string {
-	// 自动扩缩容统一指标均为占用率（CPU占用率、内存占用率、IO读取占用），单位为 %。
-	return "%"
-}
-
 func floatOf(v any) float64 {
 	switch t := v.(type) {
 	case float64:
@@ -137,223 +129,6 @@ func intOf(v any) int {
 	return 0
 }
 
-func clampReplicas(v, minV, maxV int) int {
-	if v < minV {
-		return minV
-	}
-	if v > maxV {
-		return maxV
-	}
-	return v
-}
-
-// evaluateHPA 按配置的多指标阈值评估扩缩容：
-// 任意指标当前值超过阈值时，把副本数调整为命中规则中最大的目标副本数；
-// 未超过阈值时保持当前副本并将状态置为 Stable。
-// 没有真实采集数据的指标（例如 IO，或 metrics-server 未安装时的 CPU/内存）会被跳过并说明原因，
-// 绝不使用表单里的静态填值触发扩缩容。
-func evaluateHPA(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
-	name := fmt.Sprint(a.Current["name"])
-	from := intOf(a.Current["current"])
-	if live, ok := liveTargetReplicas(ctx, a.Current); ok {
-		// 以集群中的真实副本数为准，避免数据库里的 current 与集群不一致时算出错误结果。
-		from = live
-	}
-	minV := intOf(a.Current["min"])
-	maxV := intOf(a.Current["max"])
-	if minV < 1 || maxV < minV {
-		return nil, fmt.Errorf("HPA 副本范围无效：要求 1 <= min <= max")
-	}
-	rawMetrics, _ := a.Current["metrics"].([]any)
-	reasons := make([]string, 0)
-	skipped := make([]string, 0)
-	desired := 0
-	for _, raw := range rawMetrics {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if enabled, ok := m["enabled"].(bool); ok && !enabled {
-			continue
-		}
-		metricType := strings.TrimSpace(fmt.Sprint(m["type"]))
-		if metricType == "" || metricType == "<nil>" {
-			continue
-		}
-		realVal, hasReal := collectHPAMetric(ctx, a.Current, metricType)
-		if !hasReal {
-			skipped = append(skipped, metricType)
-			continue
-		}
-		m["current"] = realVal
-		current := floatOf(m["current"])
-		threshold := floatOf(m["threshold"])
-		target := intOf(m["target"])
-		if threshold <= 0 || target <= 0 {
-			continue
-		}
-		if current > threshold {
-			clamped := clampReplicas(target, minV, maxV)
-			reasons = append(reasons, fmt.Sprintf("%s 当前 %.1f%s 超过阈值 %.1f%s，目标 %d 副本", metricType, current, metricUnit(metricType), threshold, metricUnit(metricType), clamped))
-			if clamped > desired {
-				desired = clamped
-			}
-		}
-	}
-	now := crud.Now()
-	stableReason := "所有指标未超过阈值"
-	if len(skipped) > 0 {
-		stableReason = "以下指标暂无真实采集数据，未参与评估: " + strings.Join(skipped, "、")
-	}
-	result := map[string]any{
-		"name":        name,
-		"from":        from,
-		"evaluatedAt": now,
-		"triggered":   len(reasons) > 0,
-		"reasons":     reasons,
-		"skipped":     skipped,
-		"changed":     false,
-	}
-	if desired > 0 {
-		reasonText := strings.Join(reasons, "；")
-		status := fmt.Sprint(a.Current["status"])
-		changed := desired != from || status != "Scaling"
-		if desired != from {
-			if err := applyHPAScale(ctx, a.Current, desired); err != nil {
-				return nil, fmt.Errorf("扩缩容目标 %s 至 %d 副本失败: %w", fmt.Sprint(a.Current["target"]), desired, err)
-			}
-			a.Current["current"] = desired
-			a.Current["lastScaleAt"] = now
-			a.Current["lastScaleFrom"] = from
-			a.Current["lastScaleTo"] = desired
-		}
-		if changed {
-			a.Current["status"] = "Scaling"
-			a.Current["lastScaleReason"] = reasonText
-			a.Current["evaluatedAt"] = now
-			if _, err := a.Save(ctx); err != nil {
-				return nil, err
-			}
-		}
-		result["scaled"] = desired != from
-		result["to"] = desired
-		result["current"] = desired
-		result["status"] = "Scaling"
-		result["reason"] = reasonText
-		result["changed"] = changed
-		return result, nil
-	}
-
-	status := fmt.Sprint(a.Current["status"])
-	changed := false
-	if status != "Stable" {
-		a.Current["status"] = "Stable"
-		changed = true
-	}
-	if fmt.Sprint(a.Current["lastScaleReason"]) != stableReason {
-		changed = true
-	}
-	a.Current["current"] = from
-	if changed {
-		a.Current["lastScaleReason"] = stableReason
-		a.Current["evaluatedAt"] = now
-		if _, err := a.Save(ctx); err != nil {
-			return nil, err
-		}
-	}
-	result["scaled"] = false
-	result["to"] = from
-	result["current"] = from
-	result["status"] = "Stable"
-	result["reason"] = stableReason
-	result["changed"] = changed
-	return result, nil
-}
-
-// evaluateAllHPAs 逐条评估全部带指标策略的 HPA；每条记录有独立的超时，避免个别目标不可达拖垮整轮评估。
-func evaluateAllHPAs(ctx context.Context, conn *sql.DB) (bool, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT id, data FROM `config_hpas`")
-	if err != nil {
-		return false, err
-	}
-	type record struct {
-		id   uint64
-		data map[string]any
-	}
-	records := make([]record, 0)
-	for rows.Next() {
-		var id uint64
-		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			continue
-		}
-		data := map[string]any{}
-		if err := json.Unmarshal(raw, &data); err != nil {
-			continue
-		}
-		if _, ok := data["metrics"].([]any); !ok {
-			continue
-		}
-		records = append(records, record{id: id, data: data})
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	anyChanged := false
-	deadline := time.Now().Add(2 * time.Minute)
-	for _, rec := range records {
-		if time.Now().After(deadline) {
-			logger.Printf("[config] 本轮 HPA 评估超出时间预算，剩余记录延后到下一轮")
-			break
-		}
-		actx := &crud.ActionContext{
-			DB:        conn,
-			Module:    "config",
-			Resource:  "hpas",
-			Table:     "config_hpas",
-			NameField: "name",
-			ID:        rec.id,
-			Body:      map[string]any{},
-			Current:   rec.data,
-		}
-		recCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		res, err := evaluateHPA(recCtx, actx)
-		cancel()
-		if err != nil {
-			logger.Printf("[config] 自动评估 HPA 失败 id=%d: %v", rec.id, err)
-			continue
-		}
-		if changed, _ := res["changed"].(bool); changed {
-			anyChanged = true
-		}
-	}
-	return anyChanged, nil
-}
-
-func hpaAutoEvaluateLoop(conn *sql.DB) {
-	interval := 30 * time.Second
-	if raw := config.Get("HPA_EVAL_INTERVAL", ""); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d >= time.Second {
-			interval = d
-		}
-	}
-	cacheClient := cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	logger.Printf("[config] HPA 自动评估已启动，间隔 %s", interval)
-	for range ticker.C {
-		changed, err := evaluateAllHPAs(context.Background(), conn)
-		if err != nil {
-			logger.Printf("[config] HPA 自动评估失败: %v", err)
-			continue
-		}
-		if changed {
-			cacheClient.Bump(context.Background(), "kcloudde:crud:config_hpas:ver")
-		}
-	}
-}
-
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	registerLiveResources(h)
 	h.GET("/api/config/project-resources", projectResourcesListHandler)
@@ -361,7 +136,6 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	h.PUT("/api/config/project-resources/:kind/:namespace/:name", projectResourcesItemHandler)
 	h.DELETE("/api/config/project-resources/:kind/:namespace/:name", projectResourcesItemHandler)
 	h.POST("/api/config/serviceaccounts/token", serviceAccountTokenHandler)
-	go hpaAutoEvaluateLoop(conn)
 	return nil
 }
 
@@ -417,9 +191,6 @@ var resources = []*crud.Resource{
 		BeforeUpdate: hpaBeforeUpdate,
 		// 从集群同步而来的 HPA 在删除时同时删除集群对象，避免只删平台记录。
 		BeforeDelete: deleteKubeHPA,
-		Actions: map[string]crud.ActionFunc{
-			"evaluate": evaluateHPA,
-		},
 	},
 }
 

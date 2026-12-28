@@ -58,6 +58,12 @@ func markAgentConnected(ctx context.Context, conn *sql.DB, clusterID, clusterNam
 		cluster["kubernetesVersion"] = info.KubernetesVersion
 		cluster["agentCapabilities"] = cleanCapabilities(info.Capabilities)
 		cluster["agentNodeCount"] = info.NodeCount
+		if apiServer := strings.TrimSpace(info.APIServerURL); apiServer != "" {
+			cluster["apiServer"] = strings.TrimRight(apiServer, "/")
+		}
+		if caData := strings.TrimSpace(info.CAData); caData != "" {
+			cluster["caData"] = caData
+		}
 		cluster["agentLastHeartbeatAt"] = now
 		if strings.TrimSpace(targetName(cluster["kubernetesVersion"])) != "" {
 			cluster["version"] = targetName(cluster["kubernetesVersion"])
@@ -92,6 +98,12 @@ func markAgentHeartbeat(ctx context.Context, conn *sql.DB, clusterID string, inf
 		}
 		if len(info.Capabilities) > 0 {
 			cluster["agentCapabilities"] = cleanCapabilities(info.Capabilities)
+		}
+		if apiServer := strings.TrimSpace(info.APIServerURL); apiServer != "" {
+			cluster["apiServer"] = strings.TrimRight(apiServer, "/")
+		}
+		if caData := strings.TrimSpace(info.CAData); caData != "" {
+			cluster["caData"] = caData
 		}
 		cluster["updatedAt"] = now
 	})

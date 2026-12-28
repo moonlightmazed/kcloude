@@ -29,6 +29,8 @@ func exchangeRegistrationToken(ctx context.Context, client *http.Client, serverU
 		"agentVersion":      info.AgentVersion,
 		"kubernetesVersion": info.KubernetesVersion,
 		"capabilities":      info.Capabilities,
+		"apiServerURL":      info.APIServerURL,
+		"caData":            info.CAData,
 	})
 	if err != nil {
 		return "", err

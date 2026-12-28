@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -40,7 +41,7 @@ func runAgent(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	info := collectInitialInfo(ctx, kubeClient)
+	info := collectInitialInfo(ctx, kubeClient, restCfg)
 	credential, err := loadAgentCredential(ctx, kubeClient, cfg, info)
 	if err != nil {
 		return err
@@ -146,11 +147,23 @@ func loadClusterRestConfig() (*rest.Config, error) {
 	return cfg, nil
 }
 
-func collectInitialInfo(ctx context.Context, client kubernetes.Interface) AgentInfo {
+func collectInitialInfo(ctx context.Context, client kubernetes.Interface, restCfg *rest.Config) AgentInfo {
 	info := AgentInfo{AgentVersion: agentVersion, Capabilities: agentCapabilities()}
 	version, count := collectNodeDetails(ctx, client)
 	info.KubernetesVersion = version
 	info.NodeCount = count
+	if restCfg != nil {
+		info.APIServerURL = strings.TrimRight(strings.TrimSpace(restCfg.Host), "/")
+		caData := restCfg.CAData
+		if len(caData) == 0 && strings.TrimSpace(restCfg.CAFile) != "" {
+			if raw, err := os.ReadFile(restCfg.CAFile); err == nil {
+				caData = raw
+			}
+		}
+		if len(caData) > 0 {
+			info.CAData = base64.StdEncoding.EncodeToString(caData)
+		}
+	}
 	return info
 }
 

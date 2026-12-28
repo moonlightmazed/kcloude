@@ -15,6 +15,8 @@ type AgentInfo struct {
 	KubernetesVersion string   `json:"kubernetesVersion"`
 	NodeCount         int      `json:"nodeCount"`
 	Capabilities      []string `json:"capabilities"`
+	APIServerURL      string   `json:"apiServerURL,omitempty"`
+	CAData            string   `json:"caData,omitempty"`
 }
 
 type agentConfig struct {

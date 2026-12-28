@@ -21,12 +21,22 @@
 | 1 | S0 开工准备 | 完成 |
 | 2 | P0+ 清单刷新 | 完成 |
 | 3 | P5 可观测性与通知（续） | 代码基本完成，待修正、验收、收尾 |
-| 4 | P4b 应用/GitOps 收尾与独有功能改造 | 待开始 |
+| 4 | P4b 应用/GitOps 收尾与独有功能改造 | 代码完成，待真实验收 |
 | 5 | P6 备份、CIS、PSA、运维安全 | 待开始 |
 | 6 | P8 集群供给（RKE2/K3s） | 待开始，先出设计稿 |
 | 7 | P9 托管集群与集群驱动 | 待开始 |
 | 8 | P10 集群工具与默认仓库 | 待开始 |
 | 9 | P7 系统设置、审计、Support Bundle、收尾 | 待开始 |
+
+### P4b 实施进度（2026-12-28）
+
+- 4.1 自有 GitOps 下线：删除 `delivery` 的 `gitops-apps` 资源、动作、后台循环与前端页面/路由/菜单；`gen-seed.mjs` 与 `01_schema.sql` 移除 `delivery_gitops_apps`；RBAC 删除 `gitops-apps` 别名与 `developerWritePrefixes` 中的 `/api/delivery/`。
+- 4.2 发布管理：`delivery` 改为调用 `workload` 内部 rollback/pause/image 接口；发布单记录 `deploymentRevision`，回滚优先按 revision、旧记录回退按镜像；暂停要求显式 `{paused}`。
+- 4.3 HPA：删除本地评估循环、`evaluate` 动作与 `HPA_EVAL_INTERVAL`；`config` 支持完整 `autoscaling/v2` `metrics[]`（Resource/ContainerResource/Pods/Object/External）与 `behavior`，仅保留只读 `current/status/metric`；前端改为原生 HPA 表单。
+- 4.4 Fleet：GitRepo 字段白名单与校验、logs/resources、BundleDeployment force-sync/resources、correct-drift 影响范围提示；集群记录 `fleetWorkspaceName`、Agent 上报 `apiServerURL/caData`、自动注册与跨 workspace 去重、Agent-only TokenRequest 与续期、workspace 迁移；前端补齐字段与操作。
+- 4.5 Catalog/Helm：仓库 `enabled`/`refreshInterval`/`exponentialBackOffValues`/`serviceAccount`、enable/disable、定时刷新与退避、默认仓库 seed；Helm 安装/升级/卸载/回滚选项、多 chart、Project 命名空间绑定与条件等待、Project 视图；auth 新增 Project 内部接口。
+- 4.6 集群删除清理：fleet 新增 `InternalOnly` 占位资源与 `ClusterCleanup` 钩子，新增 `fleet_cleanup_tasks` 表与 reconcile 循环。
+- 质量门禁：`scripts/build-all.sh`、`scripts/test-all.sh`、`kcloude-web npm run build` 通过；真实 OrbStack 验收（metrics-server、第二临时集群、Fleet 安装、Token 续期、Helm 选项）待执行。
 
 ### 旧矩阵的重新定级
 

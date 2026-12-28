@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -39,48 +41,83 @@ func allowedFleetGitRepoURL(raw string) bool {
 		strings.HasPrefix(lower, "git://")
 }
 
+var fleetGitRepoAllowedFields = map[string]bool{
+	"workspace": true, "name": true, "repo": true, "branch": true, "revision": true,
+	"targetNamespace": true, "serviceAccount": true, "clientSecretName": true,
+	"helmSecretName": true, "helmSecretNameForPaths": true, "helmRepoURLRegex": true,
+	"caBundle": true, "insecureSkipTLSVerify": true, "paths": true, "targets": true,
+	"paused": true, "disablePolling": true, "pollingInterval": true, "keepResources": true,
+	"deleteNamespace": true, "correctDrift": true, "imageScanInterval": true,
+	"imageScanCommit": true, "ociRegistry": true,
+	"username": true, "password": true, "sshPrivateKey": true, "knownHosts": true,
+}
+
 func validateGitRepoRequest(body map[string]any) error {
 	if mapString(body, "workspace", "") == "" {
 		return fmt.Errorf("GitRepo 缺少 workspace")
 	}
-	repo := mapString(body, "repo", "")
-	if !allowedFleetGitRepoURL(repo) {
-		return fmt.Errorf("GitRepo 仓库地址必须为 http(s)/ssh/git@/git:// 地址")
-	}
-	paths, err := fleetStringList(body["paths"])
-	if err != nil {
-		return fmt.Errorf("paths 必须是字符串数组")
-	}
-	for _, item := range paths {
-		raw := strings.TrimSpace(item)
-		clean := path.Clean(strings.ReplaceAll(raw, "\\", "/"))
-		if raw == "" || strings.HasPrefix(raw, "/") || filepathLikeAbsolute(raw) || clean == ".." || strings.HasPrefix(clean, "../") {
-			return fmt.Errorf("GitRepo path %q 超出仓库范围", item)
+	for key := range body {
+		if !fleetGitRepoAllowedFields[key] {
+			return fmt.Errorf("GitRepo 不支持字段 %s", key)
 		}
 	}
-	targets, err := fleetTargetList(body["targets"])
-	if err != nil {
-		return err
+	if raw, exists := body["repo"]; exists {
+		repo, ok := raw.(string)
+		if !ok || !allowedFleetGitRepoURL(repo) {
+			return fmt.Errorf("GitRepo 仓库地址必须为 http(s)/ssh/git@/git:// 地址")
+		}
 	}
-	if len(targets) == 0 {
+	for _, key := range []string{"branch", "revision", "targetNamespace", "serviceAccount", "clientSecretName", "helmSecretName", "helmSecretNameForPaths", "helmRepoURLRegex", "username", "password", "sshPrivateKey", "knownHosts"} {
+		if raw, exists := body[key]; exists && raw != nil {
+			if _, ok := raw.(string); !ok {
+				return fmt.Errorf("字段 %s 必须是字符串", key)
+			}
+		}
+	}
+	if raw := mapString(body, "helmRepoURLRegex", ""); raw != "" {
+		if _, err := regexp.Compile(raw); err != nil {
+			return fmt.Errorf("helmRepoURLRegex 不是有效的正则表达式: %v", err)
+		}
+	}
+	if raw, exists := body["paths"]; exists && raw != nil {
+		paths, err := fleetStringList(raw)
+		if err != nil {
+			return fmt.Errorf("paths 必须是字符串数组")
+		}
+		for _, item := range paths {
+			rawPath := strings.TrimSpace(item)
+			clean := path.Clean(strings.ReplaceAll(rawPath, "\\", "/"))
+			if rawPath == "" || strings.HasPrefix(rawPath, "/") || filepathLikeAbsolute(rawPath) || clean == ".." || strings.HasPrefix(clean, "../") {
+				return fmt.Errorf("GitRepo path %q 超出仓库范围", item)
+			}
+		}
+	}
+	if raw, exists := body["targets"]; exists && raw != nil {
+		targets, err := fleetTargetList(raw)
+		if err != nil {
+			return err
+		}
+		if len(targets) == 0 {
+			return fmt.Errorf("GitRepo 至少需要一个 target")
+		}
+		for i, target := range targets {
+			if err := validateFleetGitTarget(target, i); err != nil {
+				return err
+			}
+		}
+	} else {
 		return fmt.Errorf("GitRepo 至少需要一个 target")
 	}
-	for i, target := range targets {
-		if mapString(target, "clusterName", "") != "" || mapString(target, "clusterGroup", "") != "" {
-			continue
-		}
-		if !selectorHasValue(target["clusterSelector"]) && !selectorHasValue(target["clusterGroupSelector"]) {
-			return fmt.Errorf("GitRepo target[%d] 必须指定 clusterName、clusterGroup 或 selector", i)
+	for _, key := range []string{"pollingInterval", "imageScanInterval"} {
+		if raw := mapString(body, key, ""); raw != "" {
+			duration, parseErr := time.ParseDuration(raw)
+			if parseErr != nil || duration < time.Second {
+				return fmt.Errorf("%s 必须是有效的 Go duration 且不小于 1s", key)
+			}
+			body[key] = duration.String()
 		}
 	}
-	if raw := mapString(body, "pollingInterval", ""); raw != "" {
-		duration, parseErr := time.ParseDuration(raw)
-		if parseErr != nil || duration < time.Second {
-			return fmt.Errorf("pollingInterval 必须是有效的 Go duration 且不小于 1s")
-		}
-		body["pollingInterval"] = duration.String()
-	}
-	for _, key := range []string{"insecureSkipTLSVerify", "paused", "keepResources", "deleteNamespace", "correctDriftEnabled"} {
+	for _, key := range []string{"insecureSkipTLSVerify", "paused", "disablePolling", "keepResources", "deleteNamespace"} {
 		if _, exists := body[key]; !exists {
 			continue
 		}
@@ -90,7 +127,133 @@ func validateGitRepoRequest(body map[string]any) error {
 		}
 		body[key] = value
 	}
+	if raw, exists := body["caBundle"]; exists && raw != nil {
+		text, ok := raw.(string)
+		if !ok {
+			return fmt.Errorf("caBundle 必须是 base64 或 PEM 字符串")
+		}
+		normalized, err := normalizeFleetCABundle(text)
+		if err != nil {
+			return err
+		}
+		body["caBundle"] = normalized
+	}
+	if raw, exists := body["correctDrift"]; exists && raw != nil {
+		value, ok := raw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("correctDrift 必须是对象")
+		}
+		for key := range value {
+			if key != "enabled" && key != "force" && key != "keepFailHistory" {
+				return fmt.Errorf("correctDrift 不支持字段 %s", key)
+			}
+		}
+		for _, key := range []string{"enabled", "force", "keepFailHistory"} {
+			if _, exists := value[key]; !exists {
+				continue
+			}
+			parsed, ok := crud.Bool(value, key)
+			if !ok {
+				return fmt.Errorf("correctDrift.%s 必须是布尔值", key)
+			}
+			value[key] = parsed
+		}
+	}
+	if raw, exists := body["imageScanCommit"]; exists && raw != nil {
+		value, ok := raw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("imageScanCommit 必须是对象")
+		}
+		for key := range value {
+			if key != "authorName" && key != "authorEmail" && key != "messageTemplate" {
+				return fmt.Errorf("imageScanCommit 不支持字段 %s", key)
+			}
+		}
+		for key, item := range value {
+			if item == nil {
+				continue
+			}
+			if _, ok := item.(string); !ok {
+				return fmt.Errorf("imageScanCommit.%s 必须是字符串", key)
+			}
+		}
+	}
+	if raw, exists := body["ociRegistry"]; exists && raw != nil {
+		value, ok := raw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("ociRegistry 必须是对象")
+		}
+		for key := range value {
+			if key != "reference" && key != "authSecretName" && key != "basicHTTP" && key != "insecureSkipTLS" {
+				return fmt.Errorf("ociRegistry 不支持字段 %s", key)
+			}
+		}
+		if strings.TrimSpace(mapString(value, "reference", "")) == "" {
+			return fmt.Errorf("ociRegistry.reference 不能为空")
+		}
+		for _, key := range []string{"basicHTTP", "insecureSkipTLS"} {
+			if _, exists := value[key]; !exists {
+				continue
+			}
+			parsed, ok := crud.Bool(value, key)
+			if !ok {
+				return fmt.Errorf("ociRegistry.%s 必须是布尔值", key)
+			}
+			value[key] = parsed
+		}
+	}
 	return nil
+}
+
+func validateFleetGitTarget(target map[string]any, index int) error {
+	for key := range target {
+		switch key {
+		case "name", "clusterName", "clusterSelector", "clusterGroup", "clusterGroupSelector":
+		default:
+			return fmt.Errorf("GitRepo target[%d] 不支持字段 %s", index, key)
+		}
+	}
+	for _, key := range []string{"name", "clusterName", "clusterGroup"} {
+		if raw, exists := target[key]; exists && raw != nil {
+			if _, ok := raw.(string); !ok {
+				return fmt.Errorf("GitRepo target[%d].%s 必须是字符串", index, key)
+			}
+		}
+	}
+	for _, key := range []string{"clusterSelector", "clusterGroupSelector"} {
+		if raw, exists := target[key]; exists && raw != nil {
+			selector, ok := raw.(map[string]any)
+			if !ok || !selectorHasValue(selector) {
+				return fmt.Errorf("GitRepo target[%d].%s 必须是有效的 LabelSelector", index, key)
+			}
+			for field := range selector {
+				if field != "matchLabels" && field != "matchExpressions" {
+					return fmt.Errorf("GitRepo target[%d].%s 不支持字段 %s", index, key, field)
+				}
+			}
+		}
+	}
+	if mapString(target, "clusterName", "") != "" || mapString(target, "clusterGroup", "") != "" {
+		return nil
+	}
+	if !selectorHasValue(target["clusterSelector"]) && !selectorHasValue(target["clusterGroupSelector"]) {
+		return fmt.Errorf("GitRepo target[%d] 必须指定 clusterName、clusterGroup 或 selector", index)
+	}
+	return nil
+}
+
+func normalizeFleetCABundle(raw string) (string, error) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return "", nil
+	}
+	if strings.Contains(text, "-----BEGIN") {
+		return base64.StdEncoding.EncodeToString([]byte(text)), nil
+	}
+	if _, err := base64.StdEncoding.DecodeString(text); err != nil {
+		return "", fmt.Errorf("caBundle 必须是有效的 base64 或 PEM")
+	}
+	return text, nil
 }
 
 func filepathLikeAbsolute(raw string) bool {
@@ -462,6 +625,45 @@ func ensureFleetGitRepoSecret(ctx context.Context, clients *kubeclient.Clients, 
 	return secret.Name, nil
 }
 
+func validateFleetGitRepoSecrets(ctx context.Context, clients *kubeclient.Clients, workspace string, body map[string]any) error {
+	if clients == nil || clients.Kube == nil {
+		return nil
+	}
+	hasCredentials := strings.TrimSpace(mapString(body, "username", "")) != "" ||
+		strings.TrimSpace(mapString(body, "password", "")) != "" ||
+		strings.TrimSpace(mapString(body, "sshPrivateKey", "")) != ""
+	check := func(field, name string) error {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil
+		}
+		if _, err := clients.Kube.CoreV1().Secrets(workspace).Get(ctx, name, metav1.GetOptions{}); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("%s 引用的 Secret %s/%s 不存在", field, workspace, name)
+			}
+			return fmt.Errorf("读取 %s 引用的 Secret 失败: %w", field, err)
+		}
+		return nil
+	}
+	if !hasCredentials {
+		if err := check("clientSecretName", mapString(body, "clientSecretName", "")); err != nil {
+			return err
+		}
+	}
+	if err := check("helmSecretName", mapString(body, "helmSecretName", "")); err != nil {
+		return err
+	}
+	if err := check("helmSecretNameForPaths", mapString(body, "helmSecretNameForPaths", "")); err != nil {
+		return err
+	}
+	if oci, ok := body["ociRegistry"].(map[string]any); ok {
+		if err := check("ociRegistry.authSecretName", mapString(oci, "authSecretName", "")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func deleteFleetGitRepoSecret(ctx context.Context, clients *kubeclient.Clients, workspace, repoName, secretName string) {
 	if secretName == "" {
 		return
@@ -481,9 +683,13 @@ func gitRepoSpecFromRequest(existing map[string]any, body map[string]any, secret
 	if value := mapString(body, "repo", ""); value != "" {
 		spec["repo"] = value
 	}
-	for _, key := range []string{"branch", "revision", "targetNamespace", "serviceAccount", "pollingInterval"} {
-		if raw, exists := body[key]; exists && raw != nil {
-			spec[key] = strings.TrimSpace(fmt.Sprint(raw))
+	for _, key := range []string{"branch", "revision", "targetNamespace", "serviceAccount", "pollingInterval", "imageScanInterval", "helmSecretName", "helmSecretNameForPaths", "helmRepoURLRegex"} {
+		if raw, exists := body[key]; exists {
+			if raw == nil || strings.TrimSpace(fmt.Sprint(raw)) == "" {
+				delete(spec, key)
+			} else {
+				spec[key] = strings.TrimSpace(fmt.Sprint(raw))
+			}
 		}
 	}
 	if raw, exists := body["paths"]; exists {
@@ -494,15 +700,45 @@ func gitRepoSpecFromRequest(existing map[string]any, body map[string]any, secret
 		targets, _ := fleetTargetList(raw)
 		spec["targets"] = targets
 	}
-	for _, key := range []string{"insecureSkipTLSVerify", "paused", "keepResources", "deleteNamespace"} {
+	for _, key := range []string{"insecureSkipTLSVerify", "paused", "disablePolling", "keepResources", "deleteNamespace"} {
 		if value, exists := body[key]; exists {
 			spec[key] = boolValueFromAny(value)
 		}
 	}
-	if value, exists := body["correctDriftEnabled"]; exists {
-		spec["correctDrift"] = map[string]any{"enabled": boolValueFromAny(value)}
-	} else if value, exists := body["correctDrift"]; exists {
-		spec["correctDrift"] = value
+	if raw, exists := body["caBundle"]; exists {
+		if raw == nil || strings.TrimSpace(fmt.Sprint(raw)) == "" {
+			delete(spec, "caBundle")
+		} else {
+			spec["caBundle"] = strings.TrimSpace(fmt.Sprint(raw))
+		}
+	}
+	if raw, exists := body["correctDrift"]; exists {
+		if raw == nil {
+			delete(spec, "correctDrift")
+		} else if value, ok := raw.(map[string]any); ok {
+			spec["correctDrift"] = value
+		}
+	}
+	if raw, exists := body["imageScanCommit"]; exists {
+		if raw == nil {
+			delete(spec, "imageScanCommit")
+		} else if value, ok := raw.(map[string]any); ok {
+			spec["imageScanCommit"] = value
+		}
+	}
+	if raw, exists := body["ociRegistry"]; exists {
+		if raw == nil {
+			delete(spec, "ociRegistry")
+		} else if value, ok := raw.(map[string]any); ok {
+			spec["ociRegistry"] = value
+		}
+	}
+	if raw, exists := body["clientSecretName"]; exists {
+		if raw == nil || strings.TrimSpace(fmt.Sprint(raw)) == "" {
+			delete(spec, "clientSecretName")
+		} else {
+			spec["clientSecretName"] = strings.TrimSpace(fmt.Sprint(raw))
+		}
 	}
 	if secretName != "" {
 		spec["clientSecretName"] = secretName

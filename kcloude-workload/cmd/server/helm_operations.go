@@ -59,56 +59,79 @@ func prepareHelmOperationCreate(ctx context.Context, body map[string]any) error 
 	if action != "install" {
 		return fmt.Errorf("仅支持通过 Helm 操作安装应用；升级、回滚、卸载请在 Helm 应用上执行对应动作")
 	}
-	release := mapString(body, "release", mapString(body, "releaseName", ""))
 	cluster := mapString(body, "cluster", "")
 	namespace := mapString(body, "namespace", "default")
-	if release == "" || cluster == "" {
-		return fmt.Errorf("Helm 操作缺少 Release 名称或集群")
+	if namespace == "" {
+		namespace = "default"
 	}
-	if strings.HasPrefix(namespace, "kube-") || namespace == "local-path-storage" ||
-		strings.HasPrefix(namespace, "kcloude-") || strings.HasPrefix(namespace, "cattle-") {
-		return fmt.Errorf("系统命名空间不允许通过 Helm 操作写入")
+	if cluster == "" {
+		return fmt.Errorf("Helm 操作缺少集群")
 	}
-	repo := mapString(body, "repo", "")
-	chart := mapString(body, "chart", "")
-	version := mapString(body, "version", "")
-	chartURL := mapString(body, "chartUrl", mapString(body, "chartSource", ""))
-	if repo == "" && chartURL == "" {
-		lowerChart := strings.ToLower(chart)
-		if !strings.HasPrefix(lowerChart, "http://") && !strings.HasPrefix(lowerChart, "https://") &&
-			!strings.HasPrefix(lowerChart, "oci://") && !strings.HasPrefix(lowerChart, "file://") &&
-			!strings.HasPrefix(chart, "/") {
-			return fmt.Errorf("Helm 操作缺少 chart 来源")
-		}
-		chartURL = chart
-	}
-	if repo != "" && chart == "" {
-		return fmt.Errorf("选择 Catalog 仓库时必须指定 Chart")
-	}
-	if _, _, err := helmValuesFromBody(body); err != nil {
+	if err := validateHelmNamespace(namespace); err != nil {
 		return err
 	}
-	payload := map[string]any{}
+	projectID, err := helmProjectIDFromBody(body)
+	if err != nil {
+		return err
+	}
+	if err := helmValidateProjectForCluster(ctx, projectID, cluster); err != nil {
+		return err
+	}
+	charts, err := helmChartsFromBody(body, "")
+	if err != nil {
+		return err
+	}
+	if len(charts) == 0 {
+		return fmt.Errorf("Helm 操作至少需要一个 chart")
+	}
+	for _, chartReq := range charts {
+		if err := validateHelmChartRequest(chartReq); err != nil {
+			return err
+		}
+		if _, err := helmChartValues(chartReq); err != nil {
+			return err
+		}
+	}
+	options, err := helmInstallOptionsFromBody(body)
+	if err != nil {
+		return err
+	}
+	first := charts[0]
+	payload := map[string]any{
+		"charts": charts, "timeout": options.Timeout.String(), "wait": options.Wait,
+		"noHooks": options.NoHooks, "disableOpenAPIValidation": options.DisableOpenAPIValidation,
+		"projectId": projectID, "namespace": namespace, "cluster": cluster,
+	}
+	if raw, exists := body["timeout"]; exists && raw != nil {
+		payload["timeout"] = raw
+	}
 	for _, key := range []string{"values", "chartUrl", "chartSource", "chartName", "description"} {
-		if value, exists := body[key]; exists {
+		if value, exists := first[key]; exists {
 			payload[key] = value
 		}
 	}
-	delete(body, "values")
-	delete(body, "chartUrl")
-	delete(body, "chartSource")
-	delete(body, "chartName")
-	delete(body, "releaseName")
-	delete(body, "branch")
+	payload["repo"] = mapString(first, "repo", "")
+	payload["chart"] = mapString(first, "chartName", "")
+	payload["version"] = mapString(first, "version", "")
+	payload["releaseName"] = mapString(first, "releaseName", "")
+	if value, exists := body["annotations"]; exists {
+		payload["annotations"] = value
+	}
+	for _, key := range []string{"values", "chartUrl", "chartSource", "chartName", "releaseName", "branch", "charts", "annotations", "timeout", "wait", "noHooks", "disableOpenAPIValidation", "projectId"} {
+		delete(body, key)
+	}
 	body["payload"] = payload
 	body["action"] = "install"
-	body["release"] = release
+	body["release"] = mapString(first, "releaseName", "")
 	body["namespace"] = namespace
 	body["cluster"] = cluster
-	body["repo"] = repo
-	body["chart"] = chart
-	body["version"] = version
-	body["description"] = mapString(body, "description", "Installed by Kcloude")
+	body["repo"] = mapString(first, "repo", "")
+	body["chart"] = mapString(first, "chartName", "")
+	body["version"] = mapString(first, "version", "")
+	body["description"] = mapString(first, "description", mapString(body, "description", "Installed by Kcloude"))
+	if projectID > 0 {
+		body["projectId"] = projectID
+	}
 	body["status"] = "Pending"
 	body["progress"] = 0
 	body["createdAt"] = crud.Now()
@@ -392,7 +415,7 @@ func runHelmOperation(id uint64) {
 		logger.Printf("[workload] 更新 Helm 操作 %d 为 Running 失败: %v", id, err)
 		return
 	}
-	parent, cancel := context.WithTimeout(context.Background(), helmOperationTimeout)
+	parent, cancel := context.WithTimeout(context.Background(), helmOperationTimeoutFor(op))
 	defer cancel()
 	ctx := helmOperationContext(parent, op)
 	result, execErr := executeHelmOperation(ctx, op)
@@ -432,6 +455,65 @@ func runHelmOperation(id uint64) {
 	auditHelmOperation(mapString(op, "actor", "system"), action, cluster, namespace, release, chart, version, "成功", "Helm 操作完成")
 }
 
+func helmResultReleases(result map[string]any) []map[string]any {
+	if result == nil {
+		return nil
+	}
+	switch list := result["releases"].(type) {
+	case []map[string]any:
+		return list
+	case []any:
+		out := make([]map[string]any, 0, len(list))
+		for _, item := range list {
+			if entry, ok := item.(map[string]any); ok {
+				out = append(out, entry)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func helmCompletedError(err error, result map[string]any) error {
+	if err == nil {
+		return nil
+	}
+	completed := helmOperationStringSlice(result, "completed")
+	if len(completed) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w（已完成: %s）", err, strings.Join(completed, ", "))
+}
+
+func persistHelmReleases(ctx context.Context, current map[string]any, appID uint64, releases []map[string]any) (map[string]any, error) {
+	currentName := mapString(current, "name", "")
+	var primary map[string]any
+	for _, summary := range releases {
+		if currentName != "" && mapString(summary, "name", "") == currentName {
+			updated := mergeWorkloadFields(current, summary)
+			if err := saveWorkloadRow(ctx, "workload_helm_apps", appID, updated); err != nil {
+				return nil, err
+			}
+			primary = updated
+			continue
+		}
+		if _, err := upsertHelmAppRow(ctx, summary); err != nil {
+			return nil, err
+		}
+	}
+	if primary == nil && len(releases) > 0 {
+		primary = mergeWorkloadFields(current, releases[0])
+		if err := saveWorkloadRow(ctx, "workload_helm_apps", appID, primary); err != nil {
+			return nil, err
+		}
+	}
+	if primary == nil {
+		primary = current
+	}
+	return primary, nil
+}
+
 func executeHelmOperation(ctx context.Context, op map[string]any) (map[string]any, error) {
 	action := mapString(op, "action", "")
 	payload, _ := op["payload"].(map[string]any)
@@ -451,15 +533,28 @@ func executeHelmOperation(ctx context.Context, op map[string]any) (map[string]an
 		for key, value := range payload {
 			request[key] = value
 		}
-		summary, err := performHelmInstall(ctx, request)
+		result, err := performHelmInstall(ctx, request)
+		releases := helmResultReleases(result)
 		if err != nil {
-			return nil, err
+			for _, summary := range releases {
+				_, _ = upsertHelmAppRow(ctx, summary)
+			}
+			return nil, helmCompletedError(err, result)
 		}
-		id, err := upsertHelmAppRow(ctx, summary)
-		if err != nil {
-			return nil, fmt.Errorf("保存 Helm 应用记录失败: %w", err)
+		appIDs := make([]uint64, 0, len(releases))
+		for _, summary := range releases {
+			id, upsertErr := upsertHelmAppRow(ctx, summary)
+			if upsertErr != nil {
+				return nil, fmt.Errorf("保存 Helm 应用记录失败: %w", upsertErr)
+			}
+			appIDs = append(appIDs, id)
 		}
-		return map[string]any{"appId": id, "release": summary}, nil
+		response := map[string]any{"appIds": appIDs, "releases": releases}
+		if len(releases) > 0 {
+			response["appId"] = appIDs[0]
+			response["release"] = releases[0]
+		}
+		return response, nil
 	case "upgrade":
 		appID, ok := crud.Int(payload, "appId")
 		if !ok || appID <= 0 {
@@ -475,18 +570,23 @@ func executeHelmOperation(ctx context.Context, op map[string]any) (map[string]an
 				request[key] = value
 			}
 		}
-		summary, err := performHelmUpgrade(ctx, current, request)
+		result, err := performHelmUpgrade(ctx, current, request)
+		releases := helmResultReleases(result)
+		if err != nil {
+			_, _ = persistHelmReleases(ctx, current, uint64(appID), releases)
+			return nil, helmCompletedError(err, result)
+		}
+		updated, err := persistHelmReleases(ctx, current, uint64(appID), releases)
 		if err != nil {
 			return nil, err
 		}
-		updated := mergeWorkloadFields(current, summary)
-		if err := saveWorkloadRow(ctx, "workload_helm_apps", uint64(appID), updated); err != nil {
-			return nil, err
+		if len(releases) == 0 {
+			updated = mergeWorkloadFields(current, result)
+			if err := saveWorkloadRow(ctx, "workload_helm_apps", uint64(appID), updated); err != nil {
+				return nil, err
+			}
 		}
-		if summary["chartSource"] == nil {
-			summary["chartSource"] = updated["chartSource"]
-		}
-		return map[string]any{"appId": appID, "release": updated}, nil
+		return map[string]any{"appId": appID, "releases": releases, "release": updated}, nil
 	case "rollback":
 		appID, ok := crud.Int(payload, "appId")
 		revision, hasRevision := crud.Int(payload, "revision")
@@ -504,7 +604,8 @@ func executeHelmOperation(ctx context.Context, op map[string]any) (map[string]an
 		if err := saveWorkloadRow(ctx, "workload_helm_apps", uint64(appID), updated); err != nil {
 			return nil, err
 		}
-		return map[string]any{"appId": appID, "targetRevision": revision, "release": updated}, nil
+		newRevision, _ := crud.Int(updated, "revision")
+		return map[string]any{"appId": appID, "targetRevision": revision, "newRevision": newRevision, "release": updated}, nil
 	case "uninstall":
 		appID, ok := crud.Int(payload, "appId")
 		if !ok || appID <= 0 {
@@ -514,13 +615,16 @@ func executeHelmOperation(ctx context.Context, op map[string]any) (map[string]an
 		if err != nil {
 			return nil, fmt.Errorf("读取 Helm 应用失败: %w", err)
 		}
-		if err := helmUninstallRelease(ctx, current); err != nil {
+		if err := helmUninstallReleaseWithOptions(ctx, current, payload); err != nil {
 			return nil, err
 		}
-		if err := deleteWorkloadRow(ctx, "workload_helm_apps", uint64(appID)); err != nil {
-			return nil, err
+		dryRun, _ := helmBoolOption(payload, "dryRun", false)
+		if !dryRun {
+			if err := deleteWorkloadRow(ctx, "workload_helm_apps", uint64(appID)); err != nil {
+				return nil, err
+			}
 		}
-		return map[string]any{"appId": appID, "uninstalled": true, "release": mapString(current, "name", "")}, nil
+		return map[string]any{"appId": appID, "uninstalled": !dryRun, "dryRun": dryRun, "release": mapString(current, "name", "")}, nil
 	default:
 		return nil, fmt.Errorf("不支持的 Helm 操作 %s", action)
 	}
@@ -653,12 +757,14 @@ func storedHelmReleaseSummary(rel *kubeclient.HelmRelease, repo string) map[stri
 func insertAndEnqueueHelmOperation(ctx context.Context, a *crud.ActionContext, op map[string]any) (map[string]any, error) {
 	helmOperationInsertMu.Lock()
 	defer helmOperationInsertMu.Unlock()
-	active, err := hasActiveHelmOperation(ctx, mapString(op, "cluster", ""), mapString(op, "namespace", "default"), mapString(op, "release", ""))
-	if err != nil {
-		return nil, err
-	}
-	if active {
-		return nil, fmt.Errorf("该 Release 已有进行中的 Helm 操作，请等待完成")
+	if release := mapString(op, "release", ""); release != "" {
+		active, err := hasActiveHelmOperation(ctx, mapString(op, "cluster", ""), mapString(op, "namespace", "default"), release)
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			return nil, fmt.Errorf("该 Release 已有进行中的 Helm 操作，请等待完成")
+		}
 	}
 	id, err := a.Insert(ctx, "workload_helm_operations", "name", op)
 	if err != nil {
@@ -714,7 +820,10 @@ func newHelmOperationBase(ctx context.Context, action, release, namespace, clust
 
 func enqueueHelmAppOperation(ctx context.Context, a *crud.ActionContext, action string, body map[string]any) (map[string]any, error) {
 	release := mapString(a.Current, "name", "")
-	namespace := mapString(a.Current, "namespace", "default")
+	namespace := mapString(body, "namespace", mapString(a.Current, "namespace", "default"))
+	if namespace == "" {
+		namespace = "default"
+	}
 	cluster := mapString(a.Current, "cluster", "")
 	chart := mapString(body, "chart", mapString(a.Current, "chart", ""))
 	version := mapString(body, "version", mapString(a.Current, "version", ""))
@@ -723,14 +832,99 @@ func enqueueHelmAppOperation(ctx context.Context, a *crud.ActionContext, action 
 	payload := map[string]any{"appId": a.ID}
 	switch action {
 	case "upgrade":
-		if _, _, err := helmValuesFromBody(body); err != nil {
+		if err := validateHelmNamespace(namespace); err != nil {
 			return nil, err
 		}
-		for _, key := range []string{"values", "repo", "chart", "version", "chartUrl", "chartSource", "chartName", "description"} {
-			if value, exists := body[key]; exists {
+		projectID, err := helmProjectIDFromBody(body)
+		if err != nil {
+			return nil, err
+		}
+		if projectID == 0 {
+			projectID, _ = helmProjectIDFromBody(a.Current)
+		}
+		if err := helmValidateProjectForCluster(ctx, projectID, cluster); err != nil {
+			return nil, err
+		}
+		if rawCharts, exists := body["charts"]; exists && rawCharts != nil {
+			if list, ok := rawCharts.([]any); ok {
+				for _, entry := range list {
+					item, _ := entry.(map[string]any)
+					if item == nil || strings.TrimSpace(mapString(item, "releaseName", mapString(item, "release", ""))) == "" {
+						return nil, fmt.Errorf("升级操作每个 chart 都必须提供 releaseName")
+					}
+				}
+			}
+		}
+		charts, err := helmChartsFromBody(body, release)
+		if err != nil {
+			return nil, err
+		}
+		for _, chartReq := range charts {
+			if mapString(chartReq, "releaseName", "") == "" {
+				return nil, fmt.Errorf("升级操作每个 chart 都必须提供 releaseName")
+			}
+			if err := validateHelmChartRequest(chartReq); err != nil {
+				return nil, err
+			}
+			if _, err := helmChartValues(chartReq); err != nil {
+				return nil, err
+			}
+		}
+		options, err := helmInstallOptionsFromBody(body)
+		if err != nil {
+			return nil, err
+		}
+		force, err := helmBoolOption(body, "force", false)
+		if err != nil {
+			return nil, err
+		}
+		takeOwnership, err := helmBoolOption(body, "takeOwnership", false)
+		if err != nil {
+			return nil, err
+		}
+		cleanupOnFail, err := helmBoolOption(body, "cleanupOnFail", false)
+		if err != nil {
+			return nil, err
+		}
+		historyMax := 5
+		if raw, exists := body["historyMax"]; exists && raw != nil {
+			value, ok := crud.Int(body, "historyMax")
+			if !ok || value < 0 {
+				return nil, fmt.Errorf("historyMax 必须是非负整数")
+			}
+			if value > 0 {
+				historyMax = value
+			}
+		}
+		payload["charts"] = charts
+		payload["timeout"] = options.Timeout.String()
+		if raw, exists := body["timeout"]; exists && raw != nil {
+			payload["timeout"] = raw
+		}
+		payload["wait"] = options.Wait
+		payload["noHooks"] = options.NoHooks
+		payload["disableOpenAPIValidation"] = options.DisableOpenAPIValidation
+		payload["force"] = force
+		payload["takeOwnership"] = takeOwnership
+		payload["cleanupOnFail"] = cleanupOnFail
+		payload["historyMax"] = historyMax
+		payload["namespace"] = namespace
+		payload["projectId"] = projectID
+		first := charts[0]
+		for _, key := range []string{"values", "repo", "chart", "version", "chartUrl", "chartSource", "chartName", "description", "resetValues"} {
+			if key == "chart" {
+				if value, exists := first["chartName"]; exists {
+					payload[key] = value
+				}
+				continue
+			}
+			if value, exists := first[key]; exists {
 				payload[key] = value
 			}
 		}
+		op["chart"] = mapString(first, "chartName", chart)
+		op["version"] = mapString(first, "version", version)
+		op["repo"] = mapString(first, "repo", repo)
 	case "rollback":
 		revision, ok := crud.Int(body, "revision")
 		if !ok || revision < 1 {
@@ -738,6 +932,26 @@ func enqueueHelmAppOperation(ctx context.Context, a *crud.ActionContext, action 
 		}
 		payload["revision"] = revision
 	case "uninstall":
+		options, err := helmInstallOptionsFromBody(body)
+		if err != nil {
+			return nil, err
+		}
+		dryRun, err := helmBoolOption(body, "dryRun", false)
+		if err != nil {
+			return nil, err
+		}
+		keepHistory, err := helmBoolOption(body, "keepHistory", false)
+		if err != nil {
+			return nil, err
+		}
+		payload["timeout"] = options.Timeout.String()
+		if raw, exists := body["timeout"]; exists && raw != nil {
+			payload["timeout"] = raw
+		}
+		payload["dryRun"] = dryRun
+		payload["keepHistory"] = keepHistory
+		payload["noHooks"] = options.NoHooks
+		payload["description"] = mapString(body, "description", "Uninstalled by Kcloude")
 	default:
 		return nil, fmt.Errorf("不支持的 Helm 应用操作 %s", action)
 	}

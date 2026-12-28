@@ -66,6 +66,7 @@ export function Fleet() {
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false)
   const [clusterModalOpen, setClusterModalOpen] = useState(false)
   const [groupModalOpen, setGroupModalOpen] = useState(false)
+  const [resourceModal, setResourceModal] = useState({ open: false, title: '', loading: false, lines: [], data: null })
   const [saving, setSaving] = useState(false)
   const [settingsForm] = Form.useForm()
   const [gitRepoForm] = Form.useForm()
@@ -282,7 +283,28 @@ export function Fleet() {
       paths: 'apps',
       targetsText: workspace === 'fleet-local' ? '[\n  {"clusterName": "local"}\n]' : '[\n  {"clusterName": ""}\n]',
       pollingInterval: '30s',
+      disablePolling: false,
+      keepResources: false,
+      deleteNamespace: false,
+      serviceAccount: '',
+      targetNamespace: '',
+      clientSecretName: '',
+      helmSecretName: '',
+      helmSecretNameForPaths: '',
+      helmRepoURLRegex: '',
+      caBundle: '',
+      insecureSkipTLSVerify: false,
       correctDriftEnabled: false,
+      correctDriftForce: false,
+      correctDriftKeepFailHistory: false,
+      imageScanInterval: '',
+      imageScanAuthorName: '',
+      imageScanAuthorEmail: '',
+      imageScanMessageTemplate: '',
+      ociReference: '',
+      ociAuthSecretName: '',
+      ociBasicHTTP: false,
+      ociInsecureSkipTLS: false,
       paused: false,
       username: '',
       password: '',
@@ -303,7 +325,28 @@ export function Fleet() {
       paths: Array.isArray(spec.paths) ? spec.paths.join('\n') : '',
       targetsText: JSON.stringify(Array.isArray(spec.targets) ? spec.targets : [], null, 2),
       pollingInterval: spec.pollingInterval || '',
+      disablePolling: Boolean(spec.disablePolling),
+      keepResources: Boolean(spec.keepResources),
+      deleteNamespace: Boolean(spec.deleteNamespace),
+      serviceAccount: spec.serviceAccount || '',
+      targetNamespace: spec.targetNamespace || '',
+      clientSecretName: spec.clientSecretName || '',
+      helmSecretName: spec.helmSecretName || '',
+      helmSecretNameForPaths: spec.helmSecretNameForPaths || '',
+      helmRepoURLRegex: spec.helmRepoURLRegex || '',
+      caBundle: spec.caBundle || '',
+      insecureSkipTLSVerify: Boolean(spec.insecureSkipTLSVerify),
       correctDriftEnabled: Boolean(spec.correctDrift?.enabled),
+      correctDriftForce: Boolean(spec.correctDrift?.force),
+      correctDriftKeepFailHistory: Boolean(spec.correctDrift?.keepFailHistory),
+      imageScanInterval: spec.imageScanInterval || '',
+      imageScanAuthorName: spec.imageScanCommit?.authorName || '',
+      imageScanAuthorEmail: spec.imageScanCommit?.authorEmail || '',
+      imageScanMessageTemplate: spec.imageScanCommit?.messageTemplate || '',
+      ociReference: spec.ociRegistry?.reference || '',
+      ociAuthSecretName: spec.ociRegistry?.authSecretName || '',
+      ociBasicHTTP: Boolean(spec.ociRegistry?.basicHTTP),
+      ociInsecureSkipTLS: Boolean(spec.ociRegistry?.insecureSkipTLS),
       paused: Boolean(spec.paused),
       username: '',
       password: '',
@@ -332,8 +375,51 @@ export function Fleet() {
       paths: splitPaths(values.paths),
       targets,
       pollingInterval: (values.pollingInterval || '').trim(),
-      correctDriftEnabled: Boolean(values.correctDriftEnabled),
+      disablePolling: Boolean(values.disablePolling),
+      keepResources: Boolean(values.keepResources),
+      deleteNamespace: Boolean(values.deleteNamespace),
+      insecureSkipTLSVerify: Boolean(values.insecureSkipTLSVerify),
       paused: Boolean(values.paused),
+    }
+    for (const [key, value] of Object.entries({
+      serviceAccount: values.serviceAccount,
+      targetNamespace: values.targetNamespace,
+      helmSecretName: values.helmSecretName,
+      helmSecretNameForPaths: values.helmSecretNameForPaths,
+      helmRepoURLRegex: values.helmRepoURLRegex,
+      caBundle: values.caBundle,
+      imageScanInterval: values.imageScanInterval,
+    })) {
+      if (String(value || '').trim()) payload[key] = String(value).trim()
+    }
+    payload.clientSecretName = String(values.clientSecretName || '').trim()
+    if (values.correctDriftEnabled || values.correctDriftForce || values.correctDriftKeepFailHistory) {
+      payload.correctDrift = {
+        enabled: Boolean(values.correctDriftEnabled),
+        force: Boolean(values.correctDriftForce),
+        keepFailHistory: Boolean(values.correctDriftKeepFailHistory),
+      }
+    } else if (editingGitRepo) {
+      payload.correctDrift = null
+    }
+    if (String(values.imageScanAuthorName || '').trim() || String(values.imageScanAuthorEmail || '').trim() || String(values.imageScanMessageTemplate || '').trim()) {
+      payload.imageScanCommit = {
+        authorName: String(values.imageScanAuthorName || '').trim(),
+        authorEmail: String(values.imageScanAuthorEmail || '').trim(),
+        messageTemplate: String(values.imageScanMessageTemplate || '').trim(),
+      }
+    } else if (editingGitRepo) {
+      payload.imageScanCommit = null
+    }
+    if (String(values.ociReference || '').trim()) {
+      payload.ociRegistry = {
+        reference: String(values.ociReference).trim(),
+        authSecretName: String(values.ociAuthSecretName || '').trim(),
+        basicHTTP: Boolean(values.ociBasicHTTP),
+        insecureSkipTLS: Boolean(values.ociInsecureSkipTLS),
+      }
+    } else if (editingGitRepo) {
+      payload.ociRegistry = null
     }
     if (values.username) payload.username = values.username
     if (values.password) payload.password = values.password
@@ -377,7 +463,7 @@ export function Fleet() {
   const deleteGitRepo = (row) => {
     Modal.confirm({
       title: `删除 GitRepo · ${row.namespace}/${row.name}`,
-      content: '删除 GitRepo 会停止后续同步，并让 Fleet 清理其管理的 Bundle 与部署资源（取决于 keepResources 设置）。',
+      content: '删除 GitRepo 会停止后续同步，并由 Fleet finalizer 清理其 Bundle；keepResources=true 会保留已部署资源，只有 deleteNamespace=true 才会删除目标命名空间。',
       okText: '删除',
       okButtonProps: { danger: true },
       onOk: async () => {
@@ -396,33 +482,118 @@ export function Fleet() {
     })
   }
 
-  const toggleDrift = async (row, enabled) => {
+  const toggleDrift = (row, enabled) => {
+    Modal.confirm({
+      title: enabled ? '启用自动纠正漂移' : '关闭自动纠正漂移',
+      content: `影响范围是整个 GitRepo（父 GitRepo 的所有 BundleDeployment），不只是当前 ${row.namespace}/${row.name}。确定继续吗？`,
+      okText: enabled ? '启用' : '关闭',
+      onOk: async () => {
+        try {
+          await request(`/fleet/bundle-deployments/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.name)}/correct-drift`, {
+            method: 'POST',
+            params: { workspace },
+            body: { enabled },
+          })
+          message.success(enabled ? '已启用自动纠正漂移（整个 GitRepo）' : '已关闭自动纠正漂移（整个 GitRepo）')
+          await loadWorkspaceData(workspace)
+        } catch (err) {
+          message.error(err.message || '更新漂移策略失败')
+          throw err
+        }
+      },
+    })
+  }
+
+  const forceSyncDeployment = async (row) => {
     try {
-      await request(`/fleet/bundle-deployments/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.name)}/correct-drift`, {
+      await request(`/fleet/bundle-deployments/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.name)}/force-sync`, {
         method: 'POST',
         params: { workspace },
-        body: { enabled },
+        body: {},
       })
-      message.success(enabled ? '已启用自动纠正漂移' : '已关闭自动纠正漂移')
+      message.success('已触发 BundleDeployment 强制同步')
       await loadWorkspaceData(workspace)
     } catch (err) {
-      message.error(err.message || '更新漂移策略失败')
+      message.error(err.message || '强制同步失败')
+    }
+  }
+
+  const showGitRepoLogs = async (row) => {
+    setResourceModal({ open: true, title: `GitRepo 日志 · ${row.namespace}/${row.name}`, loading: true, lines: [], data: null })
+    try {
+      const res = await request(`/fleet/git-repos/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.name)}/logs`, { params: { workspace } })
+      const data = res.data || {}
+      setResourceModal({ open: true, title: `GitRepo 日志 · ${row.namespace}/${row.name}`, loading: false, lines: data.lines || [], data })
+    } catch (err) {
+      setResourceModal({ open: false, title: '', loading: false, lines: [], data: null })
+      message.error(err.message || '读取 GitRepo 日志失败')
+    }
+  }
+
+  const showGitRepoResources = async (row) => {
+    setResourceModal({ open: true, title: `GitRepo 资源 · ${row.namespace}/${row.name}`, loading: true, lines: [], data: null })
+    try {
+      const res = await request(`/fleet/git-repos/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.name)}/resources`, { params: { workspace } })
+      setResourceModal({ open: true, title: `GitRepo 资源 · ${row.namespace}/${row.name}`, loading: false, lines: [], data: res.data || {} })
+    } catch (err) {
+      setResourceModal({ open: false, title: '', loading: false, lines: [], data: null })
+      message.error(err.message || '读取 GitRepo 资源失败')
+    }
+  }
+
+  const showDeploymentResources = async (row) => {
+    setResourceModal({ open: true, title: `BundleDeployment 资源 · ${row.namespace}/${row.name}`, loading: true, lines: [], data: null })
+    try {
+      const res = await request(`/fleet/bundle-deployments/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.name)}/resources`, { params: { workspace } })
+      setResourceModal({ open: true, title: `BundleDeployment 资源 · ${row.namespace}/${row.name}`, loading: false, lines: [], data: res.data || {} })
+    } catch (err) {
+      setResourceModal({ open: false, title: '', loading: false, lines: [], data: null })
+      message.error(err.message || '读取 BundleDeployment 资源失败')
     }
   }
 
   const registerCluster = async () => {
     let values
     try { values = await clusterForm.validateFields() } catch { return }
+    const targetWorkspace = values.workspace || workspace
+    const body = {
+      cluster: values.cluster,
+      workspace: targetWorkspace,
+      name: values.name || values.cluster,
+      hostNetwork: Boolean(values.hostNetwork),
+    }
+    for (const [key, value] of Object.entries({
+      agentNamespace: values.agentNamespace,
+      privateRepoURL: values.privateRepoURL,
+    })) {
+      if (String(value || '').trim()) body[key] = String(value).trim()
+    }
+    for (const [key, raw] of Object.entries({
+      agentEnvVars: values.agentEnvVarsText,
+      templateValues: values.templateValuesText,
+      agentTolerations: values.agentTolerationsText,
+      agentAffinity: values.agentAffinityText,
+      agentResources: values.agentResourcesText,
+    })) {
+      if (!String(raw || '').trim()) continue
+      try {
+        body[key] = JSON.parse(raw)
+      } catch {
+        message.error(`${key} 必须是合法 JSON`)
+        return
+      }
+    }
     setSaving(true)
     try {
       await request('/fleet/clusters', {
         method: 'POST',
-        params: { workspace },
-        body: { cluster: values.cluster, workspace, name: values.name || values.cluster },
+        params: { workspace: targetWorkspace },
+        body,
       })
       message.success('目标集群已注册到 Fleet Workspace')
       setClusterModalOpen(false)
-      await loadWorkspaceData(workspace)
+      await loadWorkspaces(targetWorkspace)
+      await loadWorkspaceData(targetWorkspace)
     } catch (err) {
       message.error(err.message || '注册 Fleet 目标集群失败')
     } finally {
@@ -544,6 +715,8 @@ export function Fleet() {
       render: (_, row) => (
         <Space size={2} wrap>
           <Button type="link" size="small" icon={<SyncOutlined />} onClick={() => gitRepoAction(row, 'sync', '已触发强制同步')}>同步</Button>
+          <Button type="link" size="small" onClick={() => showGitRepoLogs(row)}>日志</Button>
+          <Button type="link" size="small" onClick={() => showGitRepoResources(row)}>资源</Button>
           {row.spec?.paused
             ? <Button type="link" size="small" onClick={() => gitRepoAction(row, 'resume', 'GitRepo 已恢复')}>恢复</Button>
             : <Button type="link" size="small" onClick={() => gitRepoAction(row, 'pause', 'GitRepo 已暂停')}>暂停</Button>}
@@ -595,6 +768,8 @@ export function Fleet() {
             onChange={(checked) => toggleDrift(row, checked)}
           />
           {row.drift && <Button type="link" size="small" icon={<WarningOutlined />} onClick={() => toggleDrift(row, true)}>立即纠正</Button>}
+          <Button type="link" size="small" icon={<SyncOutlined />} onClick={() => forceSyncDeployment(row)}>强制同步</Button>
+          <Button type="link" size="small" onClick={() => showDeploymentResources(row)}>资源</Button>
         </Space>
       ),
     },
@@ -603,6 +778,21 @@ export function Fleet() {
   const clusterColumns = [
     { title: 'Fleet Cluster', dataIndex: 'name', render: (value, row) => <div><div style={{ fontWeight: 600 }}>{value}</div><div className="muted" style={{ fontSize: 12 }}>{row.namespace}</div></div> },
     { title: '状态', dataIndex: 'state', render: (value, row) => <StatusTag value={(value || (row.ready ? 'Ready' : 'Unknown'))} /> },
+    {
+      title: 'Kcloude 集群', key: 'kcloude',
+      render: (_, row) => {
+        const clusterName = row.labels?.['kcloude.io/cluster-name'] || row.name
+        const imported = importedClusters.find((item) => item.name === clusterName)
+        return (
+          <div>
+            <div className="mono" style={{ fontSize: 12 }}>{clusterName}</div>
+            <div className="muted" style={{ fontSize: 12 }}>
+              {imported?.fleetWorkspaceName || row.namespace} · {imported?.fleetRegistrationStatus || '-'}
+            </div>
+          </div>
+        )
+      },
+    },
     { title: 'Agent', dataIndex: 'agent', render: (agent) => <span className="mono" style={{ fontSize: 12 }}>{agent?.lastSeen || agent?.namespace || '-'}</span> },
     { title: 'GitRepo', dataIndex: 'readyGitRepos', render: (value, row) => <span className="mono">{value ?? 0}/{row.desiredReadyGitRepos ?? 0}</span> },
     { title: '条件', dataIndex: 'conditions', render: (_, row) => <span className="muted" style={{ fontSize: 12 }}>{conditionText(row)}</span> },
@@ -795,9 +985,36 @@ export function Fleet() {
             <Input.TextArea rows={4} className="mono" />
           </Form.Item>
           <Space size={24} wrap>
-            <Form.Item label="自动纠正漂移" name="correctDriftEnabled" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
+            <Form.Item label="自动纠正漂移（整个 GitRepo）" name="correctDriftEnabled" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
+            <Form.Item label="correctDrift.force" name="correctDriftForce" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
+            <Form.Item label="correctDrift.keepFailHistory" name="correctDriftKeepFailHistory" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
             <Form.Item label="暂停同步" name="paused" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
+            <Form.Item label="disablePolling" name="disablePolling" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
+            <Form.Item label="keepResources" name="keepResources" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
+            <Form.Item label="deleteNamespace" name="deleteNamespace" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
+            <Form.Item label="insecureSkipTLSVerify" name="insecureSkipTLSVerify" valuePropName="checked" style={{ marginBottom: 8 }}><Switch /></Form.Item>
           </Space>
+          <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr 1fr' }}>
+            <Form.Item label="serviceAccount" name="serviceAccount"><Input className="mono" /></Form.Item>
+            <Form.Item label="targetNamespace" name="targetNamespace"><Input className="mono" /></Form.Item>
+            <Form.Item label="helmRepoURLRegex" name="helmRepoURLRegex"><Input className="mono" /></Form.Item>
+            <Form.Item label="clientSecretName" name="clientSecretName"><Input className="mono" /></Form.Item>
+            <Form.Item label="helmSecretName" name="helmSecretName"><Input className="mono" /></Form.Item>
+            <Form.Item label="helmSecretNameForPaths" name="helmSecretNameForPaths"><Input className="mono" /></Form.Item>
+            <Form.Item label="imageScanInterval" name="imageScanInterval"><Input className="mono" placeholder="例如 1h" /></Form.Item>
+            <Form.Item label="imageScanCommit.authorName" name="imageScanAuthorName"><Input /></Form.Item>
+            <Form.Item label="imageScanCommit.authorEmail" name="imageScanAuthorEmail"><Input /></Form.Item>
+          </div>
+          <Form.Item label="imageScanCommit.messageTemplate" name="imageScanMessageTemplate"><Input /></Form.Item>
+          <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr 1fr' }}>
+            <Form.Item label="ociRegistry.reference" name="ociReference"><Input className="mono" placeholder="oci://registry/repo" /></Form.Item>
+            <Form.Item label="ociRegistry.authSecretName" name="ociAuthSecretName"><Input className="mono" /></Form.Item>
+            <Space size={20}>
+              <Form.Item label="ociRegistry.basicHTTP" name="ociBasicHTTP" valuePropName="checked"><Switch /></Form.Item>
+              <Form.Item label="ociRegistry.insecureSkipTLS" name="ociInsecureSkipTLS" valuePropName="checked"><Switch /></Form.Item>
+            </Space>
+          </div>
+          <Form.Item label="CA Bundle（PEM 或 base64，可选）" name="caBundle"><Input.TextArea rows={2} className="mono" /></Form.Item>
           <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr' }}>
             <Form.Item label="Git 用户名（可选）" name="username"><Input autoComplete="off" /></Form.Item>
             <Form.Item label={editingGitRepo ? '密码（留空保留现有凭据）' : 'Git 密码（可选）'} name="password"><Input.Password autoComplete="new-password" /></Form.Item>
@@ -808,14 +1025,47 @@ export function Fleet() {
         </Form>
       </Modal>
 
-      <Modal title={`注册现有 Kcloude 集群 · ${workspace}`} open={clusterModalOpen} onCancel={() => setClusterModalOpen(false)} onOk={registerCluster} confirmLoading={saving} okText="注册" cancelText="取消" destroyOnClose>
-        <Alert type="info" showIcon message="Fleet 管理集群自身已由 bootstrap 自动注册到 fleet-local；其他 Workspace 只能绑定其他已导入集群。" style={{ margin: '12px 0' }} />
+      <Modal title={`注册现有 Kcloude 集群 · ${workspace}`} open={clusterModalOpen} onCancel={() => setClusterModalOpen(false)} onOk={registerCluster} confirmLoading={saving} okText="注册" cancelText="取消" width={760} destroyOnClose>
+        <Alert type="info" showIcon message="Fleet 管理集群自身已由 bootstrap 自动注册到 fleet-local；其他 Workspace 只能绑定其他已导入集群。同一集群重复注册会返回 409。" style={{ margin: '12px 0' }} />
         <Form form={clusterForm} layout="vertical">
-          <Form.Item label="Kcloude 集群" name="cluster" rules={[{ required: true, message: '请选择集群' }]}>
-            <Select options={importedClusters.filter((item) => item.name !== settings?.managementCluster).map((item) => ({ label: item.name, value: item.name }))} />
-          </Form.Item>
-          <Form.Item label="Fleet Cluster 名称（可选，默认同 Kcloude 名称）" name="name"><Input className="mono" /></Form.Item>
+          <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr' }}>
+            <Form.Item label="Kcloude 集群" name="cluster" rules={[{ required: true, message: '请选择集群' }]}>
+              <Select options={importedClusters.filter((item) => item.name !== settings?.managementCluster).map((item) => ({ label: item.name, value: item.name }))} />
+            </Form.Item>
+            <Form.Item label="目标 Workspace" name="workspace" initialValue={workspace} rules={[{ required: true, message: '请选择 Workspace' }]}>
+              <Select options={workspaceOptions.filter((item) => item.value !== 'fleet-local')} />
+            </Form.Item>
+            <Form.Item label="Fleet Cluster 名称（可选，默认同 Kcloude 名称）" name="name"><Input className="mono" /></Form.Item>
+            <Form.Item label="agentNamespace" name="agentNamespace"><Input className="mono" placeholder="cattle-fleet-system" /></Form.Item>
+            <Form.Item label="privateRepoURL" name="privateRepoURL"><Input className="mono" /></Form.Item>
+            <Form.Item label="hostNetwork" name="hostNetwork" valuePropName="checked"><Switch /></Form.Item>
+          </div>
+          <Form.Item label="agentEnvVars（JSON 数组）" name="agentEnvVarsText"><Input.TextArea rows={2} className="mono" placeholder='[{"name":"HTTP_PROXY","value":"..."}]' /></Form.Item>
+          <Form.Item label="templateValues（JSON 对象）" name="templateValuesText"><Input.TextArea rows={2} className="mono" /></Form.Item>
+          <Form.Item label="agentTolerations（JSON 数组）" name="agentTolerationsText"><Input.TextArea rows={2} className="mono" /></Form.Item>
+          <Form.Item label="agentAffinity（JSON 对象）" name="agentAffinityText"><Input.TextArea rows={2} className="mono" /></Form.Item>
+          <Form.Item label="agentResources（JSON 对象）" name="agentResourcesText"><Input.TextArea rows={2} className="mono" /></Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title={resourceModal.title}
+        open={resourceModal.open}
+        onCancel={() => setResourceModal({ open: false, title: '', loading: false, lines: [], data: null })}
+        footer={<Button onClick={() => setResourceModal({ open: false, title: '', loading: false, lines: [], data: null })}>关闭</Button>}
+        width={860}
+      >
+        {resourceModal.loading ? (
+          <div className="muted" style={{ padding: 20 }}>正在读取…</div>
+        ) : resourceModal.lines.length > 0 ? (
+          <pre className="mono" style={{ margin: 0, padding: 12, borderRadius: 8, background: '#f7f9fb', whiteSpace: 'pre-wrap', maxHeight: 520, overflow: 'auto' }}>
+            {resourceModal.lines.join('\n')}
+          </pre>
+        ) : (
+          <pre className="mono" style={{ margin: 0, padding: 12, borderRadius: 8, background: '#f7f9fb', whiteSpace: 'pre-wrap', maxHeight: 520, overflow: 'auto' }}>
+            {JSON.stringify(resourceModal.data || {}, null, 2)}
+          </pre>
+        )}
       </Modal>
 
       <Modal title={`创建 ClusterGroup · ${workspace}`} open={groupModalOpen} onCancel={() => setGroupModalOpen(false)} onOk={createClusterGroup} confirmLoading={saving} okText="创建" cancelText="取消" destroyOnClose>

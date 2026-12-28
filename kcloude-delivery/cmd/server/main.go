@@ -12,26 +12,8 @@ import (
 	"kcloude/kcloude-common/logger"
 )
 
-// 应用交付模块：GitOps 应用、发布记录。默认端口 9009。
+// 应用交付模块：发布记录。默认端口 9009。
 var resources = []*crud.Resource{
-	{
-		Name:          "gitops-apps",
-		Table:         "delivery_gitops_apps",
-		NameField:     "name",
-		Search:        []string{"name", "repo", "path", "cluster", "sync", "health"},
-		Filter:        []string{"cluster", "sync", "health"},
-		Sort:          []string{"name", "updated", "cluster"},
-		ClusterScoped: true,
-		// appliedResources 是同步流程的内部记账，不对界面展示。
-		Hidden:       []string{"appliedResources"},
-		BeforeCreate: gitopsBeforeCreate,
-		BeforeUpdate: gitopsBeforeUpdate,
-		Actions: map[string]crud.ActionFunc{
-			"diff":     gitopsDiffAction,
-			"sync":     gitopsSyncAction,
-			"rollback": gitopsRollbackAction,
-		},
-	},
 	{
 		Name:          "releases",
 		Table:         "delivery_releases",
@@ -59,7 +41,6 @@ var resources = []*crud.Resource{
 
 func start(_ *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	migrateReleaseIdentity(context.Background(), conn)
-	startGitOpsAutoSync(conn)
 	startReleaseReconcileLoop(conn)
 	return nil
 }

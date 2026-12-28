@@ -187,6 +187,7 @@ func deploymentState(d *appsv1.Deployment, cluster string) map[string]any {
 		"image":     image,
 		"cpu":       cpu,
 		"mem":       mem,
+		"revision":  deploymentRevisionNumber(d),
 		"updated":   updated,
 	}
 }
@@ -455,62 +456,43 @@ func kubectlRestartDeployment(ctx context.Context, a *crud.ActionContext) error 
 
 func kubectlRollbackDeployment(ctx context.Context, a *crud.ActionContext) error {
 	name, namespace, cluster := actionScope(a)
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
+	revision, _ := crudIntValue(a.Body["revision"])
+	result, err := deploymentRollbackInternal(ctx, cluster, namespace, name, revision, mapString(a.Body, "container", ""))
 	if err != nil {
 		return err
 	}
-	dep, err := clients.Kube.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("读取 Deployment 失败: %v", err)
+	if err := refreshDeploymentState(ctx, a); err != nil {
+		return err
 	}
-	rsList, err := clients.Kube.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("读取历史版本失败: %v", err)
+	if value, ok := result["image"]; ok {
+		a.Current["image"] = value
 	}
-	type revRS struct {
-		rev int
-		rs  *appsv1.ReplicaSet
+	if value, ok := result["revision"]; ok {
+		a.Current["revision"] = value
 	}
-	history := make([]revRS, 0)
-	for i := range rsList.Items {
-		rs := &rsList.Items[i]
-		owned := false
-		for _, ref := range rs.OwnerReferences {
-			if ref.Kind == "Deployment" && ref.UID == dep.UID {
-				owned = true
-				break
+	return nil
+}
+
+func deploymentPauseAction(paused bool) crud.ActionFunc {
+	return func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
+		name, namespace, cluster := actionScope(a)
+		value := paused
+		if raw, exists := a.Body["paused"]; exists {
+			parsed, ok := raw.(bool)
+			if !ok {
+				return nil, fmt.Errorf("字段 paused 必须是布尔值")
 			}
+			value = parsed
 		}
-		if !owned {
-			continue
+		if _, err := deploymentPauseInternal(ctx, cluster, namespace, name, value); err != nil {
+			return nil, err
 		}
-		rev, err := strconv.Atoi(rs.Annotations["deployment.kubernetes.io/revision"])
-		if err != nil {
-			continue
+		if err := refreshDeploymentState(ctx, a); err != nil {
+			return nil, err
 		}
-		history = append(history, revRS{rev: rev, rs: rs})
+		a.Current["paused"] = value
+		return a.Save(ctx)
 	}
-	curRev, _ := strconv.Atoi(dep.Annotations["deployment.kubernetes.io/revision"])
-	if curRev == 0 && len(history) > 0 {
-		sort.Slice(history, func(i, j int) bool { return history[i].rev > history[j].rev })
-		curRev = history[0].rev
-	}
-	sort.Slice(history, func(i, j int) bool { return history[i].rev > history[j].rev })
-	var target *appsv1.ReplicaSet
-	for _, h := range history {
-		if h.rev < curRev {
-			target = h.rs
-			break
-		}
-	}
-	if target == nil {
-		return fmt.Errorf("Deployment %s 没有可回滚的历史版本", name)
-	}
-	dep.Spec.Template = *target.Spec.Template.DeepCopy()
-	if _, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("回滚 Deployment 失败: %v", err)
-	}
-	return refreshDeploymentState(ctx, a)
 }
 
 func kubectlSetDeploymentImage(ctx context.Context, a *crud.ActionContext, image string) error {

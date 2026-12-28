@@ -40,7 +40,7 @@ var resourceAlias = map[string]string{
 	"groups": "groups", "group-members": "groupmembers",
 	"alert-events": "alerts", "logs": "logs",
 	"backups": "backups", "inspections": "inspections",
-	"gitops-apps": "gitrepos", "releases": "releases",
+	"releases":  "releases",
 	"cost-rows": "costrows", "invoices": "invoices", "tickets": "tickets",
 	"settings": "settings", "tokens": "tokens", "webhook-config": "notifications", "license": "license",
 }

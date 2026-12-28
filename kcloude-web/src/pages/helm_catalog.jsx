@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Drawer, Form, Input, Modal, Select, Space, Switch, Table, Tag, message } from 'antd'
+import { Alert, Button, Drawer, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, message } from 'antd'
 import { AppstoreOutlined, EditOutlined, InfoCircleOutlined, PlusOutlined, ReloadOutlined, SyncOutlined } from '@ant-design/icons'
 import { PageHead, Panel, StatusTag } from '../components/ui.jsx'
 import { createResource, fetchAll, fetchBlob, removeResource, runResourceAction, updateResource } from '../api/client'
@@ -63,6 +63,7 @@ export function HelmCatalog() {
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(false)
   const [refreshingId, setRefreshingId] = useState(null)
+  const [togglingId, setTogglingId] = useState(null)
   const [keyword, setKeyword] = useState('')
   const [editing, setEditing] = useState(null)
   const [modalOpen, setModalOpen] = useState(false)
@@ -97,6 +98,13 @@ export function HelmCatalog() {
     form.resetFields()
     form.setFieldsValue({
       type: 'helm',
+      enabled: true,
+      refreshInterval: 3600,
+      minWait: 300,
+      maxWait: 1200,
+      maxRetries: 3,
+      serviceAccount: '',
+      serviceAccountNamespace: '',
       insecurePlainHttp: false,
       insecureSkipTLSVerify: false,
       disableSameOriginCheck: false,
@@ -124,6 +132,13 @@ export function HelmCatalog() {
       sshPrivateKey: '',
       sshKnownHosts: row.sshKnownHosts || '',
       caBundle: row.caBundle || '',
+      enabled: row.enabled !== false,
+      refreshInterval: Number(row.refreshInterval) || (row.type === 'oci' ? 86400 : 3600),
+      minWait: Number(row.exponentialBackOffValues?.minWait) || (row.type === 'oci' ? 1 : 300),
+      maxWait: Number(row.exponentialBackOffValues?.maxWait) || (row.type === 'oci' ? 5 : 1200),
+      maxRetries: Number(row.exponentialBackOffValues?.maxRetries ?? (row.type === 'oci' ? 5 : 3)),
+      serviceAccount: row.serviceAccount || '',
+      serviceAccountNamespace: row.serviceAccountNamespace || '',
       insecurePlainHttp: Boolean(row.insecurePlainHttp),
       insecureSkipTLSVerify: Boolean(row.insecureSkipTLSVerify),
       disableSameOriginCheck: Boolean(row.disableSameOriginCheck),
@@ -142,6 +157,15 @@ export function HelmCatalog() {
       username: (values.username || '').trim(),
       caBundle: values.caBundle || '',
       insecureSkipTLSVerify: Boolean(values.insecureSkipTLSVerify),
+      enabled: values.enabled !== false,
+      refreshInterval: Number(values.refreshInterval) || 0,
+      exponentialBackOffValues: {
+        minWait: Number(values.minWait) || 1,
+        maxWait: Number(values.maxWait) || 1,
+        maxRetries: Number(values.maxRetries) || 0,
+      },
+      serviceAccount: (values.serviceAccount || '').trim(),
+      serviceAccountNamespace: (values.serviceAccountNamespace || '').trim(),
     }
     if (type === 'helm') {
       payload.url = values.url.trim()
@@ -192,6 +216,21 @@ export function HelmCatalog() {
       message.error(err.message || '刷新 Catalog 失败')
     } finally {
       setRefreshingId(null)
+    }
+  }
+
+  const toggleEnabled = async (row) => {
+    const action = row.enabled === false ? 'enable' : 'disable'
+    setTogglingId(row._id)
+    try {
+      const updated = await runResourceAction('workload', 'catalog-repos', row, action)
+      message.success(action === 'enable' ? 'Catalog 仓库已启用' : 'Catalog 仓库已停用')
+      await load()
+      if (detailRow?._id === row._id) setDetailRow(updated)
+    } catch (err) {
+      message.error(err.message || (action === 'enable' ? '启用失败' : '停用失败'))
+    } finally {
+      setTogglingId(null)
     }
   }
 
@@ -251,9 +290,36 @@ export function HelmCatalog() {
       ),
     },
     { title: '类型', dataIndex: 'type', render: (value) => <Tag bordered={false} color={value === 'oci' ? 'geekblue' : value === 'git' ? 'purple' : 'blue'}>{TYPE_LABELS[value] || value || 'HTTP Helm'}</Tag> },
-    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={value || 'Pending'} /> },
+    {
+      title: '启用', dataIndex: 'enabled',
+      render: (value, row) => (
+        <Switch
+          size="small"
+          checked={value !== false}
+          loading={togglingId === row._id}
+          onChange={() => toggleEnabled(row)}
+        />
+      ),
+    },
+    {
+      title: '状态', dataIndex: 'status',
+      render: (value, row) => (
+        <div>
+          <StatusTag value={value || 'Pending'} />
+          {value === 'Disabled' && <Tag bordered={false} style={{ marginLeft: 4 }}>已停用</Tag>}
+          {Number(row.numberOfRetries || 0) > 0 && <div className="muted" style={{ fontSize: 12 }}>重试 {row.numberOfRetries} 次</div>}
+          {row.nextRetryAt && <div className="muted" style={{ fontSize: 12 }}>下次重试 {row.nextRetryAt}</div>}
+          {Array.isArray(row.conditions) && row.conditions.length > 0 && (
+            <div className="muted" style={{ fontSize: 12 }}>
+              {row.conditions.map((condition) => `${condition.type}=${condition.status}${condition.reason ? `(${condition.reason})` : ''}`).join(' · ')}
+            </div>
+          )}
+        </div>
+      ),
+    },
     { title: 'Chart 数', dataIndex: 'chartCount', render: (value) => value ?? 0 },
     { title: '版本数', dataIndex: 'versionCount', render: (value) => value ?? 0 },
+    { title: '刷新间隔', dataIndex: 'refreshInterval', render: (value) => <span className="muted">{value ? `${value}s` : '-'}</span> },
     { title: '最近刷新', dataIndex: 'lastSyncAt', render: (value) => <span className="muted">{value || '-'}</span> },
     { title: '说明', dataIndex: 'description', render: (value) => value || <span className="muted">-</span> },
     {
@@ -265,7 +331,7 @@ export function HelmCatalog() {
       render: (_, row) => (
         <Space size={2}>
           <Button type="link" size="small" icon={<AppstoreOutlined />} onClick={() => setDetailRow(row)}>Charts</Button>
-          <Button type="link" size="small" icon={<SyncOutlined />} loading={refreshingId === row._id} onClick={() => refresh(row)}>刷新</Button>
+          <Button type="link" size="small" icon={<SyncOutlined />} loading={refreshingId === row._id} disabled={row.enabled === false} onClick={() => refresh(row)}>刷新</Button>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>编辑</Button>
           <Button type="link" size="small" danger onClick={() => remove(row)}>删除</Button>
         </Space>
@@ -383,7 +449,32 @@ export function HelmCatalog() {
             <Input.TextArea rows={3} className="mono" placeholder="-----BEGIN CERTIFICATE-----" />
           </Form.Item>
 
+          <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr 1fr' }}>
+            <Form.Item label="刷新间隔（秒）" name="refreshInterval" extra="≤0 使用默认值（HTTP/Git 3600，OCI 86400）。">
+              <InputNumber style={{ width: '100%' }} min={0} />
+            </Form.Item>
+            <Form.Item label="退避最小等待（秒）" name="minWait" rules={[{ required: true, message: 'minWait' }]}>
+              <InputNumber style={{ width: '100%' }} min={1} />
+            </Form.Item>
+            <Form.Item label="退避最大等待（秒）" name="maxWait" rules={[{ required: true, message: 'maxWait' }]}>
+              <InputNumber style={{ width: '100%' }} min={1} />
+            </Form.Item>
+          </div>
+          <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr 1fr' }}>
+            <Form.Item label="最大重试次数" name="maxRetries" rules={[{ required: true, message: 'maxRetries' }]}>
+              <InputNumber style={{ width: '100%' }} min={0} />
+            </Form.Item>
+            <Form.Item label="ServiceAccount（展示）" name="serviceAccount">
+              <Input placeholder="可选" />
+            </Form.Item>
+            <Form.Item label="ServiceAccount 命名空间" name="serviceAccountNamespace">
+              <Input placeholder="可选" />
+            </Form.Item>
+          </div>
           <Space size={24} wrap>
+            <Form.Item label="启用仓库" name="enabled" valuePropName="checked" style={{ marginBottom: 8 }}>
+              <Switch />
+            </Form.Item>
             {repoType === 'oci' && (
               <Form.Item label="允许 OCI Plain HTTP" name="insecurePlainHttp" valuePropName="checked" style={{ marginBottom: 8 }}>
                 <Switch />

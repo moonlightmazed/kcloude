@@ -298,29 +298,169 @@ export function Configs() {
   )
 }
 
-// 自动扩缩容统一指标：CPU占用率、内存占用率、IO读取占用（单位均为 %）。
-// IO 读取占用目前没有指标来源，评估时会被跳过；在选项里明确标注，避免误以为它会参与扩缩容。
-const METRIC_OPTIONS = [
-  { label: 'CPU占用率', value: 'CPU占用率' },
-  { label: '内存占用率', value: '内存占用率' },
-  { label: 'IO读取占用（暂无采集，评估时跳过）', value: 'IO读取占用' },
+// 原生 autoscaling/v2 HPA：指标与 behavior 直接映射 Kubernetes 字段。
+const HPA_METRIC_TYPES = [
+  { label: 'Resource（CPU/内存）', value: 'Resource' },
+  { label: 'ContainerResource（容器资源）', value: 'ContainerResource' },
+  { label: 'Pods（Pod 指标）', value: 'Pods' },
+  { label: 'Object（对象指标）', value: 'Object' },
+  { label: 'External（外部指标）', value: 'External' },
 ]
-const metricUnit = () => '%'
-const summarizeMetrics = (metrics = []) =>
-  metrics
-    .map((m) => `${m.type} ${m.current}${metricUnit(m.type)}/${m.threshold}${metricUnit(m.type)}→${m.target}副本`)
-    .join('；')
+const HPA_TARGET_TYPES = [
+  { label: 'Utilization（利用率 %）', value: 'Utilization' },
+  { label: 'AverageValue（平均值）', value: 'AverageValue' },
+  { label: 'Value（总量）', value: 'Value' },
+]
+const HPA_RESOURCE_NAMES = [
+  { label: 'CPU', value: 'cpu' },
+  { label: 'Memory', value: 'memory' },
+]
+const HPA_SELECT_POLICIES = [
+  { label: 'Max', value: 'Max' },
+  { label: 'Min', value: 'Min' },
+  { label: 'Disabled', value: 'Disabled' },
+]
 
-function defaultMetric() {
-  // current 是评估时由 metrics-server 回填的展示值，不是用户输入；初始为 0。
-  return { type: 'CPU占用率', current: 0, threshold: 70, target: 5, enabled: true }
+function defaultHpaMetric() {
+  return {
+    type: 'Resource',
+    resourceName: 'cpu',
+    container: '',
+    metricName: '',
+    describedAPIVersion: 'v1',
+    describedKind: '',
+    describedName: '',
+    targetType: 'Utilization',
+    targetValue: 70,
+  }
+}
+
+function defaultHpaBehavior() {
+  return {
+    scaleUp: { stabilizationWindowSeconds: 0, selectPolicy: 'Max', policies: [] },
+    scaleDown: { stabilizationWindowSeconds: 300, selectPolicy: 'Max', policies: [] },
+  }
+}
+
+function hpaMetricToForm(metric) {
+  const type = metric?.type || 'Resource'
+  const source = type === 'Resource' ? metric?.resource
+    : type === 'ContainerResource' ? metric?.containerResource
+      : type === 'Pods' ? metric?.pods
+        : type === 'Object' ? metric?.object
+          : metric?.external
+  const target = source?.target || {}
+  const targetType = target.type || (type === 'Resource' || type === 'ContainerResource' ? 'Utilization' : 'AverageValue')
+  const targetValue = targetType === 'Utilization'
+    ? (target.averageUtilization ?? 70)
+    : (target.averageValue ?? target.value ?? '')
+  return {
+    type,
+    resourceName: source?.name || 'cpu',
+    container: source?.container || '',
+    metricName: source?.metric?.name || '',
+    describedAPIVersion: source?.describedObject?.apiVersion || 'v1',
+    describedKind: source?.describedObject?.kind || '',
+    describedName: source?.describedObject?.name || '',
+    targetType,
+    targetValue,
+  }
+}
+
+function hpaMetricPayload(metric) {
+  const targetType = metric.targetType || 'Utilization'
+  const target = { type: targetType }
+  if (targetType === 'Utilization') {
+    target.averageUtilization = Number(metric.targetValue) || 1
+  } else if (targetType === 'AverageValue') {
+    target.averageValue = String(metric.targetValue ?? '')
+  } else {
+    target.value = String(metric.targetValue ?? '')
+  }
+  switch (metric.type) {
+    case 'ContainerResource':
+      return { type: 'ContainerResource', containerResource: { name: metric.resourceName || 'cpu', container: metric.container, target } }
+    case 'Pods':
+      return { type: 'Pods', pods: { metric: { name: metric.metricName }, target } }
+    case 'Object':
+      return {
+        type: 'Object',
+        object: {
+          describedObject: { apiVersion: metric.describedAPIVersion || 'v1', kind: metric.describedKind, name: metric.describedName },
+          metric: { name: metric.metricName },
+          target,
+        },
+      }
+    case 'External':
+      return { type: 'External', external: { metric: { name: metric.metricName }, target } }
+    default:
+      return { type: 'Resource', resource: { name: metric.resourceName || 'cpu', target } }
+  }
+}
+
+function hpaBehaviorRulePayload(rule) {
+  if (!rule) return undefined
+  const out = {}
+  if (rule.stabilizationWindowSeconds !== undefined && rule.stabilizationWindowSeconds !== null && rule.stabilizationWindowSeconds !== '') {
+    out.stabilizationWindowSeconds = Number(rule.stabilizationWindowSeconds)
+  }
+  if (rule.selectPolicy) out.selectPolicy = rule.selectPolicy
+  const policies = (rule.policies || [])
+    .filter((policy) => policy && policy.type)
+    .map((policy) => ({ type: policy.type, value: Number(policy.value) || 0, periodSeconds: Number(policy.periodSeconds) || 0 }))
+  if (policies.length) out.policies = policies
+  return Object.keys(out).length ? out : undefined
+}
+
+function hpaBehaviorPayload(behavior) {
+  if (!behavior) return undefined
+  const scaleUp = hpaBehaviorRulePayload(behavior.scaleUp)
+  const scaleDown = hpaBehaviorRulePayload(behavior.scaleDown)
+  if (!scaleUp && !scaleDown) return undefined
+  return { ...(scaleUp ? { scaleUp } : {}), ...(scaleDown ? { scaleDown } : {}) }
+}
+
+function HpaBehaviorRuleFields({ name, label }) {
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <b>{label}</b>
+      <div className="grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 12, marginTop: 6 }}>
+        <Form.Item label="稳定窗口（秒）" name={[name, 'stabilizationWindowSeconds']} style={{ marginBottom: 8 }}>
+          <InputNumber style={{ width: '100%' }} min={0} />
+        </Form.Item>
+        <Form.Item label="选择策略" name={[name, 'selectPolicy']} style={{ marginBottom: 8 }}>
+          <Select allowClear options={HPA_SELECT_POLICIES} />
+        </Form.Item>
+      </div>
+      <Form.List name={[name, 'policies']}>
+        {(fields, { add, remove }) => (
+          <div>
+            {fields.map((field) => (
+              <div key={field.key} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 6 }}>
+                <Form.Item name={[field.name, 'type']} rules={[{ required: true, message: '策略类型' }]} style={{ marginBottom: 0, width: 120 }}>
+                  <Select options={[{ label: 'Pods', value: 'Pods' }, { label: 'Percent', value: 'Percent' }]} />
+                </Form.Item>
+                <Form.Item name={[field.name, 'value']} rules={[{ required: true, message: '数值' }]} style={{ marginBottom: 0, width: 100 }}>
+                  <InputNumber style={{ width: '100%' }} min={1} placeholder="数值" />
+                </Form.Item>
+                <Form.Item name={[field.name, 'periodSeconds']} rules={[{ required: true, message: '周期' }]} style={{ marginBottom: 0, width: 120 }}>
+                  <InputNumber style={{ width: '100%' }} min={1} placeholder="周期秒" />
+                </Form.Item>
+                <Button type="text" danger onClick={() => remove(field.name)}>删除</Button>
+              </div>
+            ))}
+            <Button size="small" icon={<PlusOutlined />} onClick={() => add({ type: 'Pods', value: 4, periodSeconds: 60 })}>添加策略</Button>
+          </div>
+        )}
+      </Form.List>
+    </div>
+  )
 }
 
 export function Autoscaling() {
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState(null)
   const [submitting, setSubmitting] = useState(false)
-  const [evaluatingId, setEvaluatingId] = useState(null)
   const [stats, setStats] = useState({ count: 0, scaling: 0, clusters: 0 })
   const [form] = Form.useForm()
 
@@ -336,7 +476,7 @@ export function Autoscaling() {
     setEditing(null)
     form.setFieldsValue({
       name: '', namespace: 'default', cluster: useAppStore.getState().clusterId || '', target: 'Deployment/',
-      min: 2, max: 10, current: 2, metrics: [defaultMetric()],
+      min: 2, max: 10, metrics: [defaultHpaMetric()], behavior: defaultHpaBehavior(),
     })
     setOpen(true)
   }
@@ -344,14 +484,14 @@ export function Autoscaling() {
   const openEdit = (row) => {
     setEditing(row)
     const metrics = Array.isArray(row.metrics) && row.metrics.length
-      ? row.metrics.map((m) => ({
-          type: m.type || 'CPU占用率',
-          current: Number(m.current) || 0,
-          threshold: Number(m.threshold) || 0,
-          target: Number(m.target) || 1,
-          enabled: m.enabled !== false,
-        }))
-      : [defaultMetric()]
+      ? row.metrics.map(hpaMetricToForm)
+      : [defaultHpaMetric()]
+    const behavior = row.behavior && typeof row.behavior === 'object'
+      ? {
+          scaleUp: { ...defaultHpaBehavior().scaleUp, ...(row.behavior.scaleUp || {}) },
+          scaleDown: { ...defaultHpaBehavior().scaleDown, ...(row.behavior.scaleDown || {}) },
+        }
+      : defaultHpaBehavior()
     form.setFieldsValue({
       name: row.name || '',
       namespace: row.namespace || 'default',
@@ -359,44 +499,10 @@ export function Autoscaling() {
       target: row.target || '',
       min: Number(row.min) || 1,
       max: Number(row.max) || 10,
-      current: Number(row.current) || 1,
       metrics,
+      behavior,
     })
     setOpen(true)
-  }
-
-  const normalizeMetrics = (metrics) =>
-    (metrics || []).map((m) => ({
-      type: m.type || 'CPU占用率',
-      current: Number(m.current) || 0,
-      threshold: Number(m.threshold) || 0,
-      target: Number(m.target) || 1,
-      enabled: m.enabled !== false,
-    }))
-
-  const evaluateHpa = async (row, { silent = false } = {}) => {
-    try {
-      const res = await runResourceAction('config', 'hpas', row, 'evaluate')
-      if (!silent) {
-        if (res.scaled) {
-          message.success(`评估完成：已从 ${res.from} 副本扩缩至 ${res.to} 副本`)
-        } else if (res.skipped?.length) {
-          message.warning(`评估完成：${res.reason || '部分指标暂无采集数据'}`)
-        } else {
-          message.success(`评估完成：${res.reason || '所有指标未超过阈值'}`)
-        }
-      }
-      return res
-    } catch (err) {
-      if (!silent) message.error(err.message || '评估失败')
-      return null
-    }
-  }
-
-  const handleEvaluate = async (row) => {
-    setEvaluatingId(row._id)
-    await evaluateHpa(row)
-    setEvaluatingId(null)
   }
 
   const submit = async () => {
@@ -408,7 +514,8 @@ export function Autoscaling() {
     }
     setSubmitting(true)
     try {
-      const metrics = normalizeMetrics(v.metrics)
+      const metrics = (v.metrics || []).map(hpaMetricPayload)
+      const behavior = hpaBehaviorPayload(v.behavior)
       const payload = {
         name: v.name,
         namespace: v.namespace,
@@ -416,18 +523,15 @@ export function Autoscaling() {
         target: v.target,
         min: Number(v.min) || 1,
         max: Number(v.max) || 1,
-        current: Number(v.current) || 0,
         metrics,
-        metric: summarizeMetrics(metrics),
+        ...(behavior ? { behavior } : { behavior: null }),
       }
       if (editing) {
-        const updated = await updateResource('config', 'hpas', editing, payload)
+        await updateResource('config', 'hpas', editing, payload)
         message.success('HPA 策略已更新')
-        await evaluateHpa(updated, { silent: false })
       } else {
-        const created = await createResource('config', 'hpas', { ...payload, status: 'Stable' })
+        await createResource('config', 'hpas', payload)
         message.success('HPA 已创建')
-        await evaluateHpa(created, { silent: false })
       }
       setOpen(false)
       form.resetFields()
@@ -443,68 +547,42 @@ export function Autoscaling() {
     { title: 'HPA 名称', dataIndex: 'name', render: (v, r) => <div><div style={{ fontWeight: 600 }}>{v}</div><div className="muted" style={{ fontSize: 12 }}>{r.namespace} · {r.cluster}</div></div> },
     { title: '目标负载', dataIndex: 'target', render: (v) => <span className="mono">{v}</span> },
     { title: '副本范围', key: 'range', render: (_, r) => <span>{r.min} ~ {r.max}</span> },
-    { title: '当前副本', dataIndex: 'current', render: (v) => <b style={{ fontSize: 15 }}>{v}</b> },
+    { title: '当前副本', dataIndex: 'current', render: (v) => <b style={{ fontSize: 15 }}>{v ?? '-'}</b> },
     {
       title: '指标策略',
-      dataIndex: 'metrics',
+      dataIndex: 'metric',
       render: (v, r) => {
-        const metrics = Array.isArray(v) ? v : []
-        if (!metrics.length) return <span>{r.metric || '-'}</span>
+        const metrics = Array.isArray(r.metrics) ? r.metrics : []
+        if (!metrics.length) return <span>{v || '-'}</span>
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {metrics.map((m, idx) => {
-              const exceeded = Number(m.current) > Number(m.threshold)
-              return (
-                <span
-                  key={idx}
-                  className="tag-soft mono"
-                  style={{
-                    fontSize: 12,
-                    whiteSpace: 'nowrap',
-                    color: exceeded ? '#d9534f' : undefined,
-                    borderColor: exceeded ? '#f3c2c2' : undefined,
-                    background: exceeded ? '#fdf1f1' : undefined,
-                  }}
-                >
-                  {m.type} {m.current}{metricUnit(m.type)} / 阈值 {m.threshold}{metricUnit(m.type)} → {m.target} 副本
-                </span>
-              )
-            })}
+            {metrics.map((m, idx) => (
+              <span key={idx} className="tag-soft mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                {m.type}{m.resource?.name ? `/${m.resource.name}` : ''}{m.containerResource?.name ? `/${m.containerResource.name}` : ''}
+                {m.pods?.metric?.name || m.object?.metric?.name || m.external?.metric?.name ? ` ${m.pods?.metric?.name || m.object?.metric?.name || m.external?.metric?.name}` : ''}
+              </span>
+            ))}
           </div>
         )
       },
     },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
     {
-      title: '最近扩缩',
-      dataIndex: 'lastScaleReason',
-      width: 230,
-      render: (v, r) => (v ? (
-        <div>
-          <div style={{ fontSize: 12 }}>{v}</div>
-          <div className="muted" style={{ fontSize: 12 }}>{r.lastScaleAt || r.evaluatedAt || '-'}</div>
-        </div>
-      ) : <span className="muted">-</span>),
-    },
-    {
       title: '操作',
       key: 'op',
       fixed: 'right',
       render: (_, r) => (
-        <div style={{ display: 'flex' }}>
-          <Button type="link" size="small" loading={evaluatingId === r._id} onClick={() => handleEvaluate(r)}>立即评估</Button>
-          <RowActions
-            items={['查看 YAML', '编辑策略', '删除']}
-            resource={{ module: 'config', resource: 'hpas', row: r }}
-            onAction={(label) => {
-              if (label === '编辑策略') {
-                openEdit(r)
-                return true
-              }
-              return false
-            }}
-          />
-        </div>
+        <RowActions
+          items={['查看 YAML', '编辑策略', '删除']}
+          resource={{ module: 'config', resource: 'hpas', row: r }}
+          onAction={(label) => {
+            if (label === '编辑策略') {
+              openEdit(r)
+              return true
+            }
+            return false
+          }}
+        />
       ),
     },
   ]
@@ -512,7 +590,7 @@ export function Autoscaling() {
     <>
       <PageHead
         title="弹性伸缩"
-        desc="按 CPU / 内存使用率自动扩容：指标超过阈值时把目标 Deployment 调整到规则指定的副本数（只扩不缩，需安装 metrics-server）。"
+        desc="原生 autoscaling/v2 HorizontalPodAutoscaler：由 Kubernetes HPA 控制器按指标自动扩缩容（需安装 metrics-server）。"
         extra={<Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>创建 HPA</Button>}
       />
       <div className="grid stat-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', marginBottom: 14 }}>
@@ -524,64 +602,116 @@ export function Autoscaling() {
         <ServerTable module="config" resource="hpas" columns={columns} pagination={false} onData={computeStats} />
       </div>
       <Modal
-        title={editing ? '编辑扩缩容策略' : '创建 HPA'}
+        title={editing ? '编辑 HPA' : '创建 HPA'}
         open={open}
         onCancel={() => { setOpen(false); setEditing(null) }}
         onOk={submit}
         confirmLoading={submitting}
         okText={editing ? '保存' : '创建'}
         cancelText="取消"
-        width={720}
+        width={820}
         forceRender
       >
-        <Form form={form} layout="vertical" style={{ marginTop: 12, maxHeight: 560, overflow: 'auto', paddingRight: 6 }}>
+        <Form form={form} layout="vertical" style={{ marginTop: 12, maxHeight: 620, overflow: 'auto', paddingRight: 6 }}>
           <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr', marginBottom: 0 }}>
             <Form.Item label="HPA 名称" name="name" rules={[{ required: true, message: '请输入名称' }]}><Input /></Form.Item>
             <Form.Item label="目标负载" name="target" rules={[{ required: true, message: '请输入目标负载' }]}><Input placeholder="Deployment/app" /></Form.Item>
             <Form.Item label="命名空间" name="namespace" rules={[{ required: true, message: '请输入命名空间' }]}><Input /></Form.Item>
             <Form.Item label="集群" name="cluster" rules={[{ required: true, message: '请输入集群' }]}><Input /></Form.Item>
           </div>
-          <div className="grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
+          <div className="grid" style={{ gridTemplateColumns: 'repeat(2, 1fr)', gap: 12 }}>
             <Form.Item label="最小副本" name="min"><InputNumber style={{ width: '100%' }} min={1} /></Form.Item>
             <Form.Item label="最大副本" name="max"><InputNumber style={{ width: '100%' }} min={1} /></Form.Item>
-            <Form.Item label="当前副本" name="current"><InputNumber style={{ width: '100%' }} min={0} /></Form.Item>
           </div>
           <Form.List name="metrics">
             {(fields, { add, remove }) => (
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <b>扩缩容指标规则</b>
-                  <Button size="small" icon={<PlusOutlined />} onClick={() => add(defaultMetric())}>添加指标</Button>
-                </div>
-                <div style={{ display: 'flex', gap: 8, fontSize: 12, color: '#5b6875', marginBottom: 4 }}>
-                  <span style={{ width: 120 }}>指标</span>
-                  <span style={{ width: 95 }}>当前值(%)（评估回填）</span>
-                  <span style={{ width: 95 }}>阈值(%)</span>
-                  <span style={{ width: 105 }}>目标副本</span>
+                  <b>扩缩容指标（autoscaling/v2 metrics）</b>
+                  <Button size="small" icon={<PlusOutlined />} onClick={() => add(defaultHpaMetric())}>添加指标</Button>
                 </div>
                 {fields.map((field) => (
-                  <div key={field.key} className="hpa-metric-row" style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
-                    <Form.Item name={[field.name, 'type']} rules={[{ required: true, message: '选择指标' }]} style={{ marginBottom: 0, width: 120 }}>
-                      <Select options={METRIC_OPTIONS} />
-                    </Form.Item>
-                    <Form.Item name={[field.name, 'current']} style={{ marginBottom: 0, width: 95 }}>
-                      <InputNumber style={{ width: '100%' }} min={0} placeholder="评估后回填" disabled />
-                    </Form.Item>
-                    <Form.Item name={[field.name, 'threshold']} rules={[{ required: true, message: '阈值' }]} style={{ marginBottom: 0, width: 95 }}>
-                      <InputNumber style={{ width: '100%' }} min={0} placeholder="阈值" />
-                    </Form.Item>
-                    <Form.Item name={[field.name, 'target']} rules={[{ required: true, message: '目标副本' }]} style={{ marginBottom: 0, width: 105 }}>
-                      <InputNumber style={{ width: '100%' }} min={1} placeholder="目标副本" />
-                    </Form.Item>
-                    <Button type="text" danger disabled={fields.length <= 1} onClick={() => remove(field.name)}>删除</Button>
+                  <div key={field.key} style={{ border: '1px solid #e6ebf1', borderRadius: 8, padding: 10, marginBottom: 10 }}>
+                    <div className="grid" style={{ gridTemplateColumns: '1.2fr 1fr 1fr', gap: 8 }}>
+                      <Form.Item label="指标类型" name={[field.name, 'type']} rules={[{ required: true, message: '选择类型' }]} style={{ marginBottom: 8 }}>
+                        <Select options={HPA_METRIC_TYPES} />
+                      </Form.Item>
+                      <Form.Item label="目标类型" name={[field.name, 'targetType']} rules={[{ required: true, message: '选择目标类型' }]} style={{ marginBottom: 8 }}>
+                        <Select options={HPA_TARGET_TYPES} />
+                      </Form.Item>
+                      <Form.Item label="目标值" name={[field.name, 'targetValue']} rules={[{ required: true, message: '请输入目标值' }]} style={{ marginBottom: 8 }}>
+                        <Input placeholder="例如 70 或 500m" />
+                      </Form.Item>
+                    </div>
+                    <div className="grid" style={{ gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                      <Form.Item noStyle shouldUpdate={(prev, next) => prev.metrics?.[field.name]?.type !== next.metrics?.[field.name]?.type}>
+                        {({ getFieldValue }) => {
+                          const type = getFieldValue(['metrics', field.name, 'type'])
+                          if (type === 'Resource' || type === 'ContainerResource') {
+                            return (
+                              <Form.Item label="资源名称" name={[field.name, 'resourceName']} rules={[{ required: true, message: '选择资源' }]} style={{ marginBottom: 8 }}>
+                                <Select options={HPA_RESOURCE_NAMES} />
+                              </Form.Item>
+                            )
+                          }
+                          if (type === 'ContainerResource') {
+                            return (
+                              <Form.Item label="容器名称" name={[field.name, 'container']} rules={[{ required: true, message: '输入容器' }]} style={{ marginBottom: 8 }}>
+                                <Input />
+                              </Form.Item>
+                            )
+                          }
+                          return null
+                        }}
+                      </Form.Item>
+                      <Form.Item noStyle shouldUpdate={(prev, next) => prev.metrics?.[field.name]?.type !== next.metrics?.[field.name]?.type}>
+                        {({ getFieldValue }) => {
+                          const type = getFieldValue(['metrics', field.name, 'type'])
+                          if (type === 'ContainerResource') {
+                            return (
+                              <Form.Item label="容器名称" name={[field.name, 'container']} rules={[{ required: true, message: '输入容器' }]} style={{ marginBottom: 8 }}>
+                                <Input />
+                              </Form.Item>
+                            )
+                          }
+                          if (type === 'Pods' || type === 'Object' || type === 'External') {
+                            return (
+                              <Form.Item label="指标名称" name={[field.name, 'metricName']} rules={[{ required: true, message: '输入指标名称' }]} style={{ marginBottom: 8 }}>
+                                <Input placeholder="例如 http_requests_per_second" />
+                              </Form.Item>
+                            )
+                          }
+                          return null
+                        }}
+                      </Form.Item>
+                      <Form.Item noStyle shouldUpdate={(prev, next) => prev.metrics?.[field.name]?.type !== next.metrics?.[field.name]?.type}>
+                        {({ getFieldValue }) => {
+                          const type = getFieldValue(['metrics', field.name, 'type'])
+                          if (type !== 'Object') return null
+                          return (
+                            <div className="grid" style={{ gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                              <Form.Item label="对象 apiVersion" name={[field.name, 'describedAPIVersion']} style={{ marginBottom: 8 }}><Input placeholder="v1" /></Form.Item>
+                              <Form.Item label="对象 Kind" name={[field.name, 'describedKind']} rules={[{ required: true, message: 'Kind' }]} style={{ marginBottom: 8 }}><Input placeholder="Service" /></Form.Item>
+                              <Form.Item label="对象名称" name={[field.name, 'describedName']} rules={[{ required: true, message: '名称' }]} style={{ marginBottom: 8 }}><Input /></Form.Item>
+                            </div>
+                          )
+                        }}
+                      </Form.Item>
+                    </div>
+                    <Button type="text" danger disabled={fields.length <= 1} onClick={() => remove(field.name)}>删除指标</Button>
                   </div>
                 ))}
-                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                  指标当前值来自 metrics-server 的实时采集，每 30 秒自动评估；超过阈值时调整到该规则指定的目标副本数（只扩不缩），多条规则命中取最大目标并受最小/最大副本限制。没有采集数据的指标会被跳过。
-                </div>
               </div>
             )}
           </Form.List>
+          <div style={{ marginTop: 8 }}>
+            <b>扩缩容行为（behavior，可选）</b>
+            <HpaBehaviorRuleFields name="scaleUp" label="扩容 scaleUp" />
+            <HpaBehaviorRuleFields name="scaleDown" label="缩容 scaleDown" />
+          </div>
+          <div className="muted" style={{ fontSize: 12 }}>
+            指标与 behavior 直接写入原生 HorizontalPodAutoscaler；当前副本与状态由 Kubernetes HPA 控制器回填，不再由 Kcloude 本地评估。
+          </div>
         </Form>
       </Modal>
     </>

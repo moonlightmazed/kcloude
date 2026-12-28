@@ -15,12 +15,22 @@ import (
 // Fleet 模块：管理 Fleet 组件、GitRepo、Bundle、BundleDeployment 与 ClusterGroup。
 var resources = []*crud.Resource{
 	fleetSettingsResource(),
+	{
+		Name:           "cluster-cleanup",
+		InternalOnly:   true,
+		ClusterScoped:  true,
+		ClusterField:   "cluster",
+		ClusterCleanup: cleanupFleetCluster,
+	},
 }
 
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	fleetDB = conn
 	recoverInterruptedFleetJobs(context.Background(), conn)
 	registerFleetRoutes(h)
+	registerFleetClusterInternalRoutes(h)
+	startFleetTokenRenewLoop()
+	startFleetCleanupReconcileLoop(conn)
 	return nil
 }
 

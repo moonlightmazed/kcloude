@@ -82,6 +82,7 @@ var resources = []*crud.Resource{
 			"generateKubeconfig": generateKubeconfigAction,
 			"revokeKubeconfig":   revokeKubeconfigAction,
 			"shellTicket":        shellTicketAction,
+			"fleetWorkspace":     clusterFleetWorkspaceAction,
 		},
 	},
 	{
@@ -454,77 +455,77 @@ type kubeHPA struct {
 			Kind string `json:"kind"`
 			Name string `json:"name"`
 		} `json:"scaleTargetRef"`
-		MinReplicas *int `json:"minReplicas"`
-		MaxReplicas int  `json:"maxReplicas"`
-		Metrics     []struct {
-			Type     string `json:"type"`
-			Resource *struct {
-				Name   string `json:"name"`
-				Target struct {
-					AverageUtilization *int   `json:"averageUtilization"`
-					AverageValue       string `json:"averageValue"`
-					Value              string `json:"value"`
-				} `json:"target"`
-			} `json:"resource"`
-			Pods *struct {
-				Metric struct {
-					Name string `json:"name"`
-				} `json:"metric"`
-			} `json:"pods"`
-			External *struct {
-				Metric struct {
-					Name string `json:"name"`
-				} `json:"metric"`
-			} `json:"external"`
-		} `json:"metrics"`
+		MinReplicas *int             `json:"minReplicas"`
+		MaxReplicas int              `json:"maxReplicas"`
+		Metrics     []map[string]any `json:"metrics"`
+		Behavior    map[string]any   `json:"behavior"`
 	} `json:"spec"`
 	Status struct {
-		CurrentReplicas int `json:"currentReplicas"`
-		DesiredReplicas int `json:"desiredReplicas"`
+		CurrentReplicas int              `json:"currentReplicas"`
+		DesiredReplicas int              `json:"desiredReplicas"`
+		LastScaleTime   string           `json:"lastScaleTime"`
+		Conditions      []map[string]any `json:"conditions"`
 	} `json:"status"`
 }
 
-func hpaMetricText(item struct {
-	Type     string `json:"type"`
-	Resource *struct {
-		Name   string `json:"name"`
-		Target struct {
-			AverageUtilization *int   `json:"averageUtilization"`
-			AverageValue       string `json:"averageValue"`
-			Value              string `json:"value"`
-		} `json:"target"`
-	} `json:"resource"`
-	Pods *struct {
-		Metric struct {
-			Name string `json:"name"`
-		} `json:"metric"`
-	} `json:"pods"`
-	External *struct {
-		Metric struct {
-			Name string `json:"name"`
-		} `json:"metric"`
-	} `json:"external"`
-}) string {
-	if item.Resource != nil {
-		name := strings.ToUpper(item.Resource.Name)
-		if item.Resource.Target.AverageUtilization != nil {
-			return fmt.Sprintf("%s %d%%", name, *item.Resource.Target.AverageUtilization)
+func hpaMetricText(item map[string]any) string {
+	metricType := strings.TrimSpace(fmt.Sprint(item["type"]))
+	if metricType == "" || metricType == "<nil>" {
+		return ""
+	}
+	if resource, ok := item["resource"].(map[string]any); ok {
+		return hpaResourceMetricText(resource)
+	}
+	if container, ok := item["containerResource"].(map[string]any); ok {
+		text := hpaResourceMetricText(container)
+		if name := strings.TrimSpace(fmt.Sprint(container["container"])); name != "" && name != "<nil>" {
+			return name + "/" + text
 		}
-		if item.Resource.Target.AverageValue != "" {
-			return name + " " + item.Resource.Target.AverageValue
+		return text
+	}
+	if pods, ok := item["pods"].(map[string]any); ok {
+		if metric, ok := pods["metric"].(map[string]any); ok {
+			if name := strings.TrimSpace(fmt.Sprint(metric["name"])); name != "" && name != "<nil>" {
+				return name
+			}
 		}
-		if item.Resource.Target.Value != "" {
-			return name + " " + item.Resource.Target.Value
+	}
+	if object, ok := item["object"].(map[string]any); ok {
+		if metric, ok := object["metric"].(map[string]any); ok {
+			if name := strings.TrimSpace(fmt.Sprint(metric["name"])); name != "" && name != "<nil>" {
+				return name
+			}
 		}
+	}
+	if external, ok := item["external"].(map[string]any); ok {
+		if metric, ok := external["metric"].(map[string]any); ok {
+			if name := strings.TrimSpace(fmt.Sprint(metric["name"])); name != "" && name != "<nil>" {
+				return name
+			}
+		}
+	}
+	return metricType
+}
+
+func hpaResourceMetricText(resource map[string]any) string {
+	name := strings.ToUpper(strings.TrimSpace(fmt.Sprint(resource["name"])))
+	if name == "" || name == "<NIL>" {
+		name = "RESOURCE"
+	}
+	target, _ := resource["target"].(map[string]any)
+	if target == nil {
 		return name
 	}
-	if item.Pods != nil && item.Pods.Metric.Name != "" {
-		return item.Pods.Metric.Name
+	if value, ok := target["averageUtilization"]; ok && value != nil {
+		return fmt.Sprintf("%s %v%%", name, value)
 	}
-	if item.External != nil && item.External.Metric.Name != "" {
-		return item.External.Metric.Name
+	if value := strings.TrimSpace(fmt.Sprint(target["averageValue"])); value != "" && value != "<nil>" {
+		return name + " " + value
 	}
-	return item.Type
+	if value := strings.TrimSpace(fmt.Sprint(target["value"])); value != "" && value != "<nil>" {
+		return name + " " + value
+	}
+	return name
 }
 
 func formatKubeTime(raw string) string {
@@ -1454,11 +1455,20 @@ func syncKubeResources(ctx context.Context, conn sqlExecutor, dyn dynamic.Interf
 		if targetKind == "" {
 			targetKind = "Deployment"
 		}
+		metrics := hpa.Spec.Metrics
+		if metrics == nil {
+			metrics = []map[string]any{}
+		}
+		var behavior any
+		if len(hpa.Spec.Behavior) > 0 {
+			behavior = hpa.Spec.Behavior
+		}
 		hpaRows = append(hpaRows, map[string]any{
 			"name": hpa.Metadata.Name, "namespace": hpa.Metadata.Namespace, "cluster": cluster,
 			"target": targetKind + "/" + hpa.Spec.ScaleTargetRef.Name,
 			"min":    minReplicas, "max": hpa.Spec.MaxReplicas,
 			"current": hpa.Status.CurrentReplicas, "metric": metric, "status": status,
+			"metrics": metrics, "behavior": behavior,
 		})
 	}
 	if err := syncTable(ctx, conn, "config_hpas", cluster, hpaRows); err != nil {
@@ -1696,14 +1706,16 @@ func importKubeconfig(ctx context.Context, conn *sql.DB, body map[string]any) (m
 		return nil, fmt.Errorf("加密 kubeconfig 失败: %w", err)
 	}
 	return syncClusterNow(ctx, conn, name, clients, encryptedKubeconfig, map[string]any{
-		"env":               targetName(body["env"]),
-		"provider":          targetName(body["provider"]),
-		"region":            targetName(body["region"]),
-		"importMode":        "kubeconfig",
-		"driver":            "imported",
-		"kubeconfigContext": contextName,
-		"kubeconfigCluster": clusterName,
-		"apiServer":         server,
+		"env":                targetName(body["env"]),
+		"provider":           targetName(body["provider"]),
+		"region":             targetName(body["region"]),
+		"importMode":         "kubeconfig",
+		"driver":             "imported",
+		"kubeconfigContext":  contextName,
+		"kubeconfigCluster":  clusterName,
+		"apiServer":          server,
+		"fleetWorkspaceName": fleetDefaultWorkspace(ctx),
+		"annotations":        body["annotations"],
 	})
 }
 
@@ -1773,12 +1785,18 @@ func syncClusterNow(ctx context.Context, conn *sql.DB, name string, clients *k8s
 		cluster[k] = v
 	}
 	defaults := map[string]string{"env": "开发", "provider": "本地 kubeconfig", "region": "本地"}
-	for _, key := range []string{"env", "provider", "region", "importMode", "driver", "kubeconfigContext", "kubeconfigCluster", "apiServer"} {
+	for _, key := range []string{"env", "provider", "region", "importMode", "driver", "kubeconfigContext", "kubeconfigCluster", "apiServer", "fleetWorkspaceName"} {
 		if v := strings.TrimSpace(targetName(meta[key])); v != "" {
 			cluster[key] = v
 		} else if d, ok := defaults[key]; ok && strings.TrimSpace(targetName(cluster[key])) == "" {
 			cluster[key] = d
 		}
+	}
+	if annotations, ok := meta["annotations"].(map[string]any); ok && len(annotations) > 0 {
+		cluster["annotations"] = annotations
+	}
+	if strings.TrimSpace(targetName(cluster["fleetWorkspaceName"])) == "" {
+		cluster["fleetWorkspaceName"] = fleetDefaultWorkspace(ctx)
 	}
 	if strings.TrimSpace(targetName(cluster["importMode"])) == "" {
 		cluster["importMode"] = "kubeconfig"
@@ -1944,7 +1962,7 @@ func invalidateResourceCache(c *cache.Client) {
 		"storage_volumes", "storage_classes", "storage_snapshots",
 		"observability_alert_events", "observability_logs",
 		"ops_backups", "ops_inspections",
-		"delivery_gitops_apps", "delivery_releases",
+		"delivery_releases",
 		"operation_cost_rows", "operation_invoices", "operation_tickets",
 	}
 	for _, table := range tables {
@@ -1959,6 +1977,8 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	if err := ensureRegistrationSchema(context.Background(), conn); err != nil {
 		return err
 	}
+	registerClusterFleetInternalRoutes(h, conn)
+	startFleetRegistrationRetryLoop(conn)
 	cacheClient := cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0)
 	invalidateClusterCache := func() { invalidateResourceCache(cacheClient) }
 	runtime := &clusterRuntime{conn: conn, registry: clusterAgentRegistry}

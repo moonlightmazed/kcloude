@@ -123,7 +123,6 @@ export const menuGroups = [
     label: '应用交付',
     items: [
       { key: '/delivery/fleet', label: 'Fleet 多集群 GitOps', icon: <CloudServerOutlined /> },
-      { key: '/delivery/gitops', label: 'Kcloude GitOps（自有）', icon: <BranchesOutlined /> },
       { key: '/delivery/releases', label: 'Kcloude 发布（自有）', icon: <DeploymentUnitOutlined /> },
     ],
   },

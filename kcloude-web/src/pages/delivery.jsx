@@ -1,104 +1,9 @@
 import { useState } from 'react'
 import { Button, message, Progress, Modal, Form, Input, Select, Tooltip } from 'antd'
-import { SyncOutlined, BranchesOutlined, RocketOutlined } from '@ant-design/icons'
-import { DataTablePage, PageHead, StatusTag, RowActions, ServerTable, doAction, showActionOutput } from '../components/ui.jsx'
-import { createResource, listResource, resourceFetcher } from '../api/client'
+import { RocketOutlined } from '@ant-design/icons'
+import { PageHead, StatusTag, RowActions, ServerTable, doAction, showActionOutput } from '../components/ui.jsx'
+import { createResource } from '../api/client'
 import { useAppStore } from '../store/useAppStore'
-
-const fetchGitOps = resourceFetcher('delivery', 'gitops-apps')
-
-const GITOPS_EDIT_FIELDS = [
-  { name: 'repo', label: 'Git 仓库' },
-  { name: 'path', label: '清单路径' },
-  { name: 'revision', label: '跟踪的分支 / 标签 / 提交' },
-  { name: 'autoSync', label: '自动同步' },
-  { name: 'prune', label: '清理 Git 中已移除的资源' },
-]
-
-export function GitOps() {
-  const showRepos = async () => {
-    try {
-      const res = await listResource('delivery', 'gitops-apps', { page: 1, pageSize: 100 })
-      const repos = new Map()
-      res.data.forEach((r) => {
-        if (!repos.has(r.repo)) repos.set(r.repo, [])
-        repos.get(r.repo).push(`${r.name}（${r.path}）`)
-      })
-      Modal.info({
-        title: 'Git 仓库连接',
-        width: 600,
-        okText: '关闭',
-        content: (
-          <div style={{ marginTop: 8 }}>
-            {[...repos.entries()].map(([repo, apps]) => (
-              <div key={repo} style={{ padding: '6px 0', borderBottom: '1px solid #f0f2f5' }}>
-                <div className="mono" style={{ fontSize: 12 }}>{repo}</div>
-                <div className="muted" style={{ fontSize: 12 }}>{apps.join('、')}</div>
-              </div>
-            ))}
-          </div>
-        ),
-      })
-    } catch (err) {
-      message.error(err.message || '加载仓库连接失败')
-    }
-  }
-  const columns = [
-    { title: '应用', dataIndex: 'name', render: (v, r) => <div><div style={{ fontWeight: 600 }}>{v}</div><div className="muted" style={{ fontSize: 12 }}>{r.cluster}</div></div> },
-    { title: 'Git 仓库', dataIndex: 'repo', render: (v, r) => <div><div className="mono" style={{ fontSize: 12 }}>{v}</div><div className="muted" style={{ fontSize: 12 }}>路径 {r.path}</div></div> },
-    {
-      title: '跟踪分支 / 已同步提交',
-      dataIndex: 'revision',
-      // revision 是用户配置的分支/标签；syncedCommit 才是最近一次实际同步到的提交。
-      render: (v, r) => (
-        <span>
-          <span className="tag-soft mono">{v || 'HEAD'}</span>
-          {r.syncedCommit && <span className="muted mono" style={{ fontSize: 12, marginLeft: 6 }}>{String(r.syncedCommit).slice(0, 8)}</span>}
-          {r.autoSync === false && <span className="muted" style={{ fontSize: 12, marginLeft: 6 }}>手动同步</span>}
-        </span>
-      ),
-    },
-    { title: '同步状态', dataIndex: 'sync', render: (v) => <StatusTag value={v} /> },
-    { title: '健康状态', dataIndex: 'health', render: (v) => <StatusTag value={v} /> },
-    { title: '最近同步', dataIndex: 'updated', render: (v) => <span className="muted">{v}</span> },
-    {
-      title: '操作',
-      key: 'op',
-      fixed: 'right',
-      render: (_, r) => (
-        <RowActions
-          items={['查看差异对比', '编辑', '同步', '回滚到上一提交', '查看 YAML', '删除']}
-          resource={{ module: 'delivery', resource: 'gitops-apps', row: r, editFields: GITOPS_EDIT_FIELDS }}
-          actionMap={{ 同步: 'sync', 回滚到上一提交: 'rollback' }}
-        />
-      ),
-    },
-  ]
-  return (
-    <DataTablePage
-      title="Kcloude GitOps（自有模式）"
-      desc="Kcloude 自有单集群 GitOps：以 Git 仓库 YAML 为准同步到目标集群，支持差异对比、自动同步与回滚；此页面不是 Rancher Fleet，多集群 Fleet 请使用「Fleet 多集群 GitOps」。"
-      fetchData={fetchGitOps}
-      module="delivery"
-      resource="gitops-apps"
-      columns={columns}
-      searchPlaceholder="搜索应用 / 仓库"
-      filters={[{ key: 'sync', label: '同步状态' }, { key: 'health', label: '健康状态' }]}
-      extra={<Button icon={<BranchesOutlined />} onClick={showRepos}>仓库连接</Button>}
-      createText="接入 Git 应用"
-      createFields={[
-        { name: 'name', label: '应用名称', required: true },
-        { name: 'repo', label: 'Git 仓库', required: true, placeholder: 'git@git.example.com:team/deploy.git' },
-        { name: 'path', label: '路径', initialValue: 'k8s/prod' },
-        { name: 'cluster', label: '集群', required: true, initialValue: useAppStore.getState().clusterId || '' },
-        // 同步状态、健康状态与同步时间由同步流程维护，不能在创建时填写。
-        { name: 'revision', label: '跟踪的分支 / 标签 / 提交', initialValue: 'main' },
-        { name: 'autoSync', label: '自动同步', type: 'select', options: [true, false], initialValue: true },
-        { name: 'prune', label: '清理 Git 中已移除的资源', type: 'select', options: [true, false], initialValue: true },
-      ]}
-    />
-  )
-}
 
 export function Releases() {
   const [createOpen, setCreateOpen] = useState(false)
@@ -166,13 +71,13 @@ export function Releases() {
     const canRollback = Boolean(r.image) && (r.status === '已被取代' || r.status === '已被回滚')
     return (
       <div style={{ display: 'flex' }}>
-        <Tooltip title={r.image && !canRollback ? '该版本就是集群当前运行的镜像，无需回滚' : ''}>
+        <Tooltip title={r.image && !canRollback ? '该版本就是集群当前运行的镜像，无需回滚' : '按发布单记录的 deploymentRevision / 镜像回滚 Deployment'}>
           <Button type="link" size="small" disabled={!canRollback} onClick={() => doAction('delivery', 'releases', r, 'rollback', undefined, '已将该应用镜像回滚到此版本')}>回滚到此版本</Button>
         </Tooltip>
         <RowActions
           items={items}
           resource={{ module: 'delivery', resource: 'releases', row: r }}
-          actionMap={{ [pauseLabel]: 'pause' }}
+          actionMap={{ [pauseLabel]: { name: 'pause', body: { paused: r.status !== '已暂停' } } }}
           onAction={async (label) => {
             if (label === '查看日志') {
               await showActionOutput('delivery', 'releases', r, 'logs', '发布日志')
@@ -188,6 +93,7 @@ export function Releases() {
     { title: '应用', dataIndex: 'app', render: (v, r) => <div><div style={{ fontWeight: 600 }}>{v}</div><div className="muted" style={{ fontSize: 12 }}>{r.namespace} · {r.cluster}</div></div> },
     { title: '发布策略', dataIndex: 'strategy', render: (v) => <span className="tag-soft">{v}</span> },
     { title: '版本', dataIndex: 'revision', render: (v) => <span className="mono">{v}</span> },
+    { title: 'Deployment Revision', dataIndex: 'deploymentRevision', render: (v) => <span className="mono">{v || '-'}</span> },
     { title: '进度', dataIndex: 'progress', render: (v) => <Progress percent={parseInt(v, 10)} size="small" style={{ minWidth: 120 }} strokeColor="#1f8a5b" /> },
     { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
     { title: '操作人', dataIndex: 'operator' },

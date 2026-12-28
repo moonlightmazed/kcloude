@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,15 +12,11 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
 )
-
-var podMetricsGVR = schema.GroupVersionResource{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods"}
 
 func parseHPATarget(current map[string]any) (kind, name string) {
 	raw := strings.TrimSpace(fmt.Sprint(current["target"]))
@@ -31,156 +28,6 @@ func parseHPATarget(current map[string]any) (kind, name string) {
 		return "", ""
 	}
 	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-}
-
-func selectorString(selector *metav1.LabelSelector) string {
-	if selector == nil || len(selector.MatchLabels) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(selector.MatchLabels))
-	for k, v := range selector.MatchLabels {
-		parts = append(parts, k+"="+v)
-	}
-	return strings.Join(parts, ",")
-}
-
-// collectHPAMetric 通过 metrics-server 读取目标 Deployment 的 CPU/内存平均使用率。
-// IO 指标暂无标准来源，返回 false 时调用方沿用策略中保存的值。
-func collectHPAMetric(ctx context.Context, current map[string]any, metricType string) (float64, bool) {
-	var wantCPU bool
-	switch {
-	case strings.Contains(metricType, "CPU"):
-		wantCPU = true
-	case strings.Contains(metricType, "内存") || strings.Contains(strings.ToLower(metricType), "mem"):
-		wantCPU = false
-	default:
-		return 0, false
-	}
-	kind, targetName := parseHPATarget(current)
-	if !strings.EqualFold(kind, "Deployment") || targetName == "" {
-		return 0, false
-	}
-	namespace := strings.TrimSpace(fmt.Sprint(current["namespace"]))
-	if namespace == "" || namespace == "<nil>" {
-		namespace = "default"
-	}
-	cluster := strings.TrimSpace(fmt.Sprint(current["cluster"]))
-	if cluster == "<nil>" {
-		cluster = ""
-	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-	if err != nil {
-		return 0, false
-	}
-	dep, err := clients.Kube.AppsV1().Deployments(namespace).Get(ctx, targetName, metav1.GetOptions{})
-	if err != nil {
-		return 0, false
-	}
-	selector := selectorString(dep.Spec.Selector)
-	if selector == "" {
-		return 0, false
-	}
-	pods, err := clients.Kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-	if err != nil || len(pods.Items) == 0 {
-		return 0, false
-	}
-	metricsList, err := clients.Dynamic.Resource(podMetricsGVR).Namespace(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-	if err != nil || len(metricsList.Items) == 0 {
-		return 0, false
-	}
-
-	var totalUsage, podRequest, podLimit float64
-	// 每个 Pod 的平均请求/限制（按 deployment 模板容器合计）。
-	reqRes := corev1.ResourceCPU
-	if !wantCPU {
-		reqRes = corev1.ResourceMemory
-	}
-	for _, c := range dep.Spec.Template.Spec.Containers {
-		if q, ok := c.Resources.Requests[reqRes]; ok {
-			podRequest += float64(q.MilliValue())
-		}
-		if q, ok := c.Resources.Limits[reqRes]; ok {
-			podLimit += float64(q.MilliValue())
-		}
-	}
-	if podRequest <= 0 {
-		podRequest = podLimit
-	}
-	if podRequest <= 0 {
-		return 0, false
-	}
-	podCount := 0
-	for _, item := range metricsList.Items {
-		containers, ok := item.Object["containers"].([]any)
-		if !ok {
-			continue
-		}
-		podCount++
-		for _, raw := range containers {
-			c, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			usage, ok := c["usage"].(map[string]any)
-			if !ok {
-				continue
-			}
-			key := "cpu"
-			if !wantCPU {
-				key = "memory"
-			}
-			if rawQty, ok := usage[key].(string); ok {
-				if q, err := resource.ParseQuantity(rawQty); err == nil {
-					totalUsage += float64(q.MilliValue())
-				}
-			}
-		}
-	}
-	if podCount == 0 {
-		return 0, false
-	}
-	totalRequest := podRequest * float64(podCount)
-	if totalRequest <= 0 {
-		return 0, false
-	}
-	percent := totalUsage / totalRequest * 100
-	if percent < 0 {
-		percent = 0
-	}
-	if percent > 1000 {
-		percent = 1000
-	}
-	// 保留一位小数。
-	return float64(int(percent*10+0.5)) / 10, true
-}
-
-func applyHPAScale(ctx context.Context, current map[string]any, replicas int) error {
-	kind, targetName := parseHPATarget(current)
-	if !strings.EqualFold(kind, "Deployment") || targetName == "" {
-		return nil
-	}
-	namespace := strings.TrimSpace(fmt.Sprint(current["namespace"]))
-	if namespace == "" || namespace == "<nil>" {
-		namespace = "default"
-	}
-	cluster := strings.TrimSpace(fmt.Sprint(current["cluster"]))
-	if cluster == "<nil>" {
-		cluster = ""
-	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-	if err != nil {
-		return err
-	}
-	dep, err := clients.Kube.AppsV1().Deployments(namespace).Get(ctx, targetName, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	rep := int32(replicas)
-	dep.Spec.Replicas = &rep
-	if _, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
-		return err
-	}
-	return nil
 }
 
 // ---------- ConfigMap / Secret ----------
@@ -591,9 +438,8 @@ func hpaBeforeUpdate(ctx context.Context, id uint64, current, body map[string]an
 	merged := mergeConfigFields(current, body)
 	minV, _ := crudInt(merged["min"])
 	maxV, _ := crudInt(merged["max"])
-	currentV, _ := crudInt(merged["current"])
-	if minV < 1 || maxV < minV || currentV < 0 || currentV > maxV {
-		return fmt.Errorf("HPA 副本范围无效：要求 1 <= min <= current <= max")
+	if minV < 1 || maxV < minV {
+		return fmt.Errorf("HPA 副本范围无效：要求 1 <= min <= max")
 	}
 	target := fieldText(merged, "target", "")
 	parts := strings.SplitN(target, "/", 2)
@@ -610,56 +456,250 @@ func hpaBeforeUpdate(ctx context.Context, id uint64, current, body map[string]an
 			}
 		}
 	}
-	if rawMetrics, ok := merged["metrics"].([]any); ok {
-		// 指标是 HPA 策略的核心内容：此前这里直接丢弃 metrics，导致保存后策略永远没有指标。
-		normalized := make([]any, 0, len(rawMetrics))
-		for _, item := range rawMetrics {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			metricType := strings.TrimSpace(fieldText(m, "type", ""))
-			if metricType == "" {
-				continue
-			}
-			threshold := floatOf(m["threshold"])
-			if threshold <= 0 || threshold > 100 {
-				return fmt.Errorf("指标 %s 的阈值必须在 1 ~ 100 之间", metricType)
-			}
-			target := intOf(m["target"])
-			if target < minV || target > maxV {
-				return fmt.Errorf("指标 %s 的目标副本 %d 必须在 %d ~ %d 之间", metricType, target, minV, maxV)
-			}
-			normalized = append(normalized, m)
-		}
-		if len(normalized) == 0 {
-			return fmt.Errorf("至少配置一个扩缩容指标")
-		}
-		body["metrics"] = normalized
-	}
-	if err := applyNativeHPA(ctx, merged, fieldText(body, "name", fieldText(current, "name", ""))); err != nil {
+	metrics, err := parseHPAMetrics(merged["metrics"])
+	if err != nil {
 		return err
+	}
+	if len(metrics) == 0 {
+		return fmt.Errorf("至少配置一个扩缩容指标")
+	}
+	behavior, err := parseHPABehavior(merged["behavior"])
+	if err != nil {
+		return err
+	}
+	normalizedMetrics := metricSpecsToAny(metrics)
+	body["metrics"] = normalizedMetrics
+	merged["metrics"] = normalizedMetrics
+	if behavior != nil {
+		normalizedBehavior := behaviorToMap(behavior)
+		body["behavior"] = normalizedBehavior
+		merged["behavior"] = normalizedBehavior
+	} else {
+		body["behavior"] = nil
+		delete(merged, "behavior")
+	}
+	live, err := applyNativeHPA(ctx, merged, fieldText(body, "name", fieldText(current, "name", "")))
+	if err != nil {
+		return err
+	}
+	for key, value := range live {
+		body[key] = value
 	}
 	return nil
 }
 
+func parseHPAMetrics(value any) ([]autoscalingv2.MetricSpec, error) {
+	if value == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("metrics 无法序列化: %w", err)
+	}
+	metrics := []autoscalingv2.MetricSpec{}
+	if err := json.Unmarshal(raw, &metrics); err != nil {
+		return nil, fmt.Errorf("metrics 格式无效: %w", err)
+	}
+	for i, metric := range metrics {
+		switch metric.Type {
+		case autoscalingv2.ResourceMetricSourceType:
+			if metric.Resource == nil || strings.TrimSpace(string(metric.Resource.Name)) == "" {
+				return nil, fmt.Errorf("metrics[%d] Resource 指标缺少 resource.name", i)
+			}
+			if err := validateHPAMetricTarget(metric.Resource.Target, true); err != nil {
+				return nil, fmt.Errorf("metrics[%d] %w", i, err)
+			}
+		case autoscalingv2.ContainerResourceMetricSourceType:
+			if metric.ContainerResource == nil || strings.TrimSpace(metric.ContainerResource.Container) == "" || strings.TrimSpace(string(metric.ContainerResource.Name)) == "" {
+				return nil, fmt.Errorf("metrics[%d] ContainerResource 指标缺少 container 或 resource.name", i)
+			}
+			if err := validateHPAMetricTarget(metric.ContainerResource.Target, true); err != nil {
+				return nil, fmt.Errorf("metrics[%d] %w", i, err)
+			}
+		case autoscalingv2.PodsMetricSourceType:
+			if metric.Pods == nil || strings.TrimSpace(metric.Pods.Metric.Name) == "" {
+				return nil, fmt.Errorf("metrics[%d] Pods 指标缺少 metric.name", i)
+			}
+			if err := validateHPAMetricTarget(metric.Pods.Target, false); err != nil {
+				return nil, fmt.Errorf("metrics[%d] %w", i, err)
+			}
+		case autoscalingv2.ObjectMetricSourceType:
+			if metric.Object == nil || strings.TrimSpace(metric.Object.DescribedObject.Kind) == "" ||
+				strings.TrimSpace(metric.Object.DescribedObject.Name) == "" || strings.TrimSpace(metric.Object.Metric.Name) == "" {
+				return nil, fmt.Errorf("metrics[%d] Object 指标缺少 describedObject 或 metric.name", i)
+			}
+			if err := validateHPAMetricTarget(metric.Object.Target, false); err != nil {
+				return nil, fmt.Errorf("metrics[%d] %w", i, err)
+			}
+		case autoscalingv2.ExternalMetricSourceType:
+			if metric.External == nil || strings.TrimSpace(metric.External.Metric.Name) == "" {
+				return nil, fmt.Errorf("metrics[%d] External 指标缺少 metric.name", i)
+			}
+			if err := validateHPAMetricTarget(metric.External.Target, false); err != nil {
+				return nil, fmt.Errorf("metrics[%d] %w", i, err)
+			}
+		default:
+			return nil, fmt.Errorf("metrics[%d] 不支持的指标类型 %q", i, metric.Type)
+		}
+	}
+	return metrics, nil
+}
+
+func validateHPAMetricTarget(target autoscalingv2.MetricTarget, allowUtilization bool) error {
+	switch target.Type {
+	case autoscalingv2.UtilizationMetricType:
+		if !allowUtilization {
+			return fmt.Errorf("该指标类型不支持 Utilization target")
+		}
+		if target.AverageUtilization == nil || *target.AverageUtilization < 1 || *target.AverageUtilization > 100 {
+			return fmt.Errorf("averageUtilization 必须在 1 ~ 100 之间")
+		}
+	case autoscalingv2.ValueMetricType:
+		if target.Value == nil || target.Value.Sign() <= 0 {
+			return fmt.Errorf("target.value 必须为正数")
+		}
+	case autoscalingv2.AverageValueMetricType:
+		if target.AverageValue == nil || target.AverageValue.Sign() <= 0 {
+			return fmt.Errorf("target.averageValue 必须为正数")
+		}
+	default:
+		return fmt.Errorf("target.type 必须为 Utilization、Value 或 AverageValue")
+	}
+	return nil
+}
+
+func parseHPABehavior(value any) (*autoscalingv2.HorizontalPodAutoscalerBehavior, error) {
+	if value == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("behavior 无法序列化: %w", err)
+	}
+	behavior := &autoscalingv2.HorizontalPodAutoscalerBehavior{}
+	if err := json.Unmarshal(raw, behavior); err != nil {
+		return nil, fmt.Errorf("behavior 格式无效: %w", err)
+	}
+	if behavior.ScaleUp == nil && behavior.ScaleDown == nil {
+		return nil, nil
+	}
+	for name, rule := range map[string]*autoscalingv2.HPAScalingRules{"scaleUp": behavior.ScaleUp, "scaleDown": behavior.ScaleDown} {
+		if rule == nil {
+			continue
+		}
+		if rule.StabilizationWindowSeconds != nil && *rule.StabilizationWindowSeconds < 0 {
+			return nil, fmt.Errorf("behavior.%s.stabilizationWindowSeconds 不能为负数", name)
+		}
+		if rule.SelectPolicy != nil {
+			switch *rule.SelectPolicy {
+			case autoscalingv2.MaxChangePolicySelect, autoscalingv2.MinChangePolicySelect, autoscalingv2.DisabledPolicySelect:
+			default:
+				return nil, fmt.Errorf("behavior.%s.selectPolicy 无效", name)
+			}
+		}
+		for i, policy := range rule.Policies {
+			if policy.Type != autoscalingv2.PodsScalingPolicy && policy.Type != autoscalingv2.PercentScalingPolicy {
+				return nil, fmt.Errorf("behavior.%s.policies[%d].type 必须为 Pods 或 Percent", name, i)
+			}
+			if policy.Value <= 0 || policy.PeriodSeconds <= 0 {
+				return nil, fmt.Errorf("behavior.%s.policies[%d] 的 value 与 periodSeconds 必须为正数", name, i)
+			}
+		}
+	}
+	return behavior, nil
+}
+
+func metricSpecsToAny(metrics []autoscalingv2.MetricSpec) []any {
+	raw, _ := json.Marshal(metrics)
+	out := []any{}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func behaviorToMap(behavior *autoscalingv2.HorizontalPodAutoscalerBehavior) map[string]any {
+	raw, _ := json.Marshal(behavior)
+	out := map[string]any{}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func hpaMetricSummary(metrics []autoscalingv2.MetricSpec) string {
+	parts := make([]string, 0, len(metrics))
+	for _, metric := range metrics {
+		switch metric.Type {
+		case autoscalingv2.ResourceMetricSourceType:
+			if metric.Resource != nil {
+				parts = append(parts, hpaResourceMetricText(string(metric.Resource.Name), metric.Resource.Target))
+			}
+		case autoscalingv2.ContainerResourceMetricSourceType:
+			if metric.ContainerResource != nil {
+				parts = append(parts, hpaResourceMetricText(string(metric.ContainerResource.Name), metric.ContainerResource.Target))
+			}
+		case autoscalingv2.PodsMetricSourceType:
+			if metric.Pods != nil {
+				parts = append(parts, metric.Pods.Metric.Name)
+			}
+		case autoscalingv2.ObjectMetricSourceType:
+			if metric.Object != nil {
+				parts = append(parts, metric.Object.Metric.Name)
+			}
+		case autoscalingv2.ExternalMetricSourceType:
+			if metric.External != nil {
+				parts = append(parts, metric.External.Metric.Name)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func hpaResourceMetricText(name string, target autoscalingv2.MetricTarget) string {
+	label := strings.ToUpper(name)
+	if target.AverageUtilization != nil {
+		return fmt.Sprintf("%s %d%%", label, *target.AverageUtilization)
+	}
+	if target.AverageValue != nil {
+		return label + " " + target.AverageValue.String()
+	}
+	if target.Value != nil {
+		return label + " " + target.Value.String()
+	}
+	return label
+}
+
+func hpaStatus(hpa *autoscalingv2.HorizontalPodAutoscaler) string {
+	if hpa != nil && hpa.Status.DesiredReplicas > hpa.Status.CurrentReplicas {
+		return "Scaling"
+	}
+	return "Stable"
+}
+
 // applyNativeHPA keeps an autoscaling/v2 HorizontalPodAutoscaler as the
-// Kubernetes source of truth. Kcloude's custom evaluate action remains an
-// explicit enhancement and does not replace Kubernetes controller status.
-func applyNativeHPA(ctx context.Context, merged map[string]any, name string) error {
+// Kubernetes source of truth and returns read-only display fields.
+func applyNativeHPA(ctx context.Context, merged map[string]any, name string) (map[string]any, error) {
 	cluster := fieldText(merged, "cluster", "")
 	namespace := fieldText(merged, "namespace", "default")
 	if cluster == "" || name == "" {
-		return nil
+		return map[string]any{}, nil
 	}
 	minV, _ := crudInt(merged["min"])
 	maxV, _ := crudInt(merged["max"])
 	if minV < 1 || maxV < minV {
-		return fmt.Errorf("HPA 副本范围无效")
+		return nil, fmt.Errorf("HPA 副本范围无效")
 	}
 	kind, targetName := parseHPATarget(merged)
 	if kind == "" || targetName == "" {
-		return fmt.Errorf("目标负载格式应为 Kind/Name")
+		return nil, fmt.Errorf("目标负载格式应为 Kind/Name")
+	}
+	metrics, err := parseHPAMetrics(merged["metrics"])
+	if err != nil {
+		return nil, err
+	}
+	behavior, err := parseHPABehavior(merged["behavior"])
+	if err != nil {
+		return nil, err
 	}
 	minReplicas := int32(minV)
 	maxReplicas := int32(maxV)
@@ -671,67 +711,36 @@ func applyNativeHPA(ctx context.Context, merged map[string]any, name string) err
 		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
 			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: kind, Name: targetName, APIVersion: hpaTargetAPIVersion(kind)},
 			MinReplicas:    &minReplicas, MaxReplicas: maxReplicas,
+			Metrics: metrics, Behavior: behavior,
 		},
-	}
-	metrics := make([]autoscalingv2.MetricSpec, 0)
-	for _, raw := range toAnySlice(merged["metrics"]) {
-		metric, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		metricType := strings.TrimSpace(fieldText(metric, "type", ""))
-		threshold := int32(floatOf(metric["threshold"]))
-		if threshold <= 0 || threshold > 100 {
-			continue
-		}
-		switch {
-		case strings.Contains(strings.ToLower(metricType), "cpu"):
-			metrics = append(metrics, autoscalingv2.MetricSpec{
-				Type: autoscalingv2.ResourceMetricSourceType,
-				Resource: &autoscalingv2.ResourceMetricSource{
-					Name: corev1.ResourceCPU,
-					Target: autoscalingv2.MetricTarget{
-						Type: autoscalingv2.UtilizationMetricType, AverageUtilization: &threshold,
-					},
-				},
-			})
-		case strings.Contains(strings.ToLower(metricType), "mem") || strings.Contains(metricType, "内存"):
-			metrics = append(metrics, autoscalingv2.MetricSpec{
-				Type: autoscalingv2.ResourceMetricSourceType,
-				Resource: &autoscalingv2.ResourceMetricSource{
-					Name: corev1.ResourceMemory,
-					Target: autoscalingv2.MetricTarget{
-						Type: autoscalingv2.UtilizationMetricType, AverageUtilization: &threshold,
-					},
-				},
-			})
-		}
-	}
-	if len(metrics) > 0 {
-		desired.Spec.Metrics = metrics
 	}
 	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	client := clients.Kube.AutoscalingV2().HorizontalPodAutoscalers(namespace)
 	existing, err := client.Get(ctx, name, metav1.GetOptions{})
+	var live *autoscalingv2.HorizontalPodAutoscaler
 	if apierrors.IsNotFound(err) {
-		_, err = client.Create(ctx, desired, metav1.CreateOptions{})
+		live, err = client.Create(ctx, desired, metav1.CreateOptions{})
 		if err != nil {
-			return fmt.Errorf("创建原生 HPA 失败: %v", err)
+			return nil, fmt.Errorf("创建原生 HPA 失败: %v", err)
 		}
-		return nil
+	} else if err != nil {
+		return nil, fmt.Errorf("读取原生 HPA 失败: %v", err)
+	} else {
+		existing.Spec = desired.Spec
+		existing.Labels = desired.Labels
+		live, err = client.Update(ctx, existing, metav1.UpdateOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("更新原生 HPA 失败: %v", err)
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("读取原生 HPA 失败: %v", err)
-	}
-	existing.Spec = desired.Spec
-	existing.Labels = desired.Labels
-	if _, err := client.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("更新原生 HPA 失败: %v", err)
-	}
-	return nil
+	return map[string]any{
+		"current": live.Status.CurrentReplicas,
+		"status":  hpaStatus(live),
+		"metric":  hpaMetricSummary(metrics),
+	}, nil
 }
 
 func hpaTargetAPIVersion(kind string) string {
@@ -758,27 +767,6 @@ func toAnySlice(value any) []any {
 	default:
 		return nil
 	}
-}
-
-// liveTargetReplicas 返回 HPA 目标 Deployment 在集群中的当前期望副本数。
-func liveTargetReplicas(ctx context.Context, current map[string]any) (int, bool) {
-	kind, targetName := parseHPATarget(current)
-	if !strings.EqualFold(kind, "Deployment") || targetName == "" {
-		return 0, false
-	}
-	namespace := fieldText(current, "namespace", "default")
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, fieldText(current, "cluster", ""))
-	if err != nil {
-		return 0, false
-	}
-	dep, err := clients.Kube.AppsV1().Deployments(namespace).Get(ctx, targetName, metav1.GetOptions{})
-	if err != nil {
-		return 0, false
-	}
-	if dep.Spec.Replicas == nil {
-		return 1, true
-	}
-	return int(*dep.Spec.Replicas), true
 }
 
 // deleteKubeHPA 删除从集群同步而来的 HPA 对象；平台自定义策略没有对应对象时直接返回。

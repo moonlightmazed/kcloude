@@ -82,6 +82,10 @@ type Resource struct {
 	AfterDelete func(ctx context.Context, conn *sql.DB, current map[string]any) error
 	// ExternalList 可用于外置检索（如 ES）；handled=false 时回退到 MySQL。
 	ExternalList func(ctx context.Context, q ListQuery) (ListResult, bool, error)
+	// ListWhere 在通用列表查询上追加条件（例如按 Project 命名空间过滤）。
+	ListWhere func(ctx context.Context, c *app.RequestContext, q ListQuery) ([]string, []any, error)
+	// InternalOnly 表示该资源只参与集群清理等内部钩子，不建表、不注册路由。
+	InternalOnly bool
 	// Actions 定义资源动作，路由为 POST /api/<module>/<resource>/:id/:action。
 	Actions map[string]ActionFunc
 	// ClusterScoped 表示资源记录归属于某个 Kubernetes 集群。
@@ -281,6 +285,9 @@ func (rg *Registry) cleanupCluster(ctx context.Context, c *app.RequestContext) {
 // AutoMigrate 为每个资源建表（幂等）。
 func (rg *Registry) AutoMigrate(ctx context.Context) error {
 	for _, r := range rg.resources {
+		if r.InternalOnly {
+			continue
+		}
 		identityDDL, identityIndexDDL := identitySchema(r)
 		ddl := fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` ("+
 			"id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,"+
@@ -424,7 +431,7 @@ func (rg *Registry) Register(h *server.Hertz) {
 
 func (rg *Registry) resourceOf(c *app.RequestContext) *Resource {
 	r, ok := rg.resources[string(c.Param("resource"))]
-	if !ok {
+	if !ok || r.InternalOnly {
 		return nil
 	}
 	return r
@@ -543,7 +550,7 @@ func resourceNamespaced(r *Resource) bool {
 	switch r.Name {
 	case "deployments", "pods", "statefulsets", "daemonsets", "jobs", "cronjobs",
 		"helm-apps", "services", "ingresses", "policies", "volumes", "snapshots",
-		"configmaps", "secrets", "hpas", "backups", "releases", "gitops-apps",
+		"configmaps", "secrets", "hpas", "backups", "releases",
 		"alert-events", "logs", "cost-rows":
 		return true
 	default:
@@ -667,6 +674,15 @@ func (rg *Registry) List(ctx context.Context, c *app.RequestContext) {
 			where = append(where, fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s')) = ?", f))
 			args = append(args, v)
 		}
+	}
+	if r.ListWhere != nil {
+		extraWhere, extraArgs, err := r.ListWhere(ctx, c, q)
+		if err != nil {
+			response.Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		where = append(where, extraWhere...)
+		args = append(args, extraArgs...)
 	}
 	where, args = appendListTimeRangeConditions(where, args, r, q)
 	whereSQL := strings.Join(where, " AND ")

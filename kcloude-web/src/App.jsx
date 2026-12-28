@@ -37,7 +37,7 @@ import {
   EventsCenter,
 } from './pages/observability.jsx'
 import { Backup, Inspection } from './pages/ops.jsx'
-import { GitOps, Releases } from './pages/delivery.jsx'
+import { Releases } from './pages/delivery.jsx'
 import { Fleet } from './pages/fleet.jsx'
 import { Billing, Tickets } from './pages/operation.jsx'
 import Settings from './pages/Settings.jsx'
@@ -109,7 +109,6 @@ export default function App() {
         <Route path="/ops/backup" element={<Backup />} />
         <Route path="/ops/inspection" element={<Inspection />} />
         <Route path="/delivery/fleet" element={<Fleet />} />
-        <Route path="/delivery/gitops" element={<GitOps />} />
         <Route path="/delivery/releases" element={<Releases />} />
         <Route path="/billing" element={<Billing />} />
         <Route path="/tickets" element={<Tickets />} />

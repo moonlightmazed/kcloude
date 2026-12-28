@@ -159,6 +159,8 @@ var resources = []*crud.Resource{
 			"scale":    scaleAction(0),
 			"restart":  restartAction,
 			"rollback": rollbackAction,
+			"pause":    deploymentPauseAction(true),
+			"resume":   deploymentPauseAction(false),
 			"image": func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 				img, ok := a.Body["image"].(string)
 				if !ok || img == "" {
@@ -270,6 +272,7 @@ var resources = []*crud.Resource{
 		Filter:        []string{"namespace", "cluster", "status"},
 		Sort:          []string{"name", "updated", "namespace"},
 		ClusterScoped: true,
+		ListWhere:     helmAppsListWhere,
 		BeforeCreate:  helmBeforeCreate,
 		BeforeUpdate:  helmBeforeUpdate,
 		BeforeDelete:  helmBeforeDelete,
@@ -286,7 +289,9 @@ var resources = []*crud.Resource{
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	workloadDB = conn
 	startHelmOperationQueue(conn)
+	startCatalogRepoRefreshLoop(conn)
 	registerLiveResources(h)
+	registerDeploymentInternalRoutes(h)
 	h.GET("/api/workload/catalog-repos/:id/icon", catalogRepoIconHandler())
 	h.GET("/v1/pod-terminal", podTerminalWSHandler())
 	h.GET("/api/workload/namespaces", func(ctx context.Context, c *app.RequestContext) {

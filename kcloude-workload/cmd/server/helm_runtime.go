@@ -201,8 +201,14 @@ func resolveHelmChartSource(ctx context.Context, body map[string]any) (*chart.Ch
 		if loadErr != nil {
 			return nil, "", "", "", loadErr
 		}
+		if !catalogRepoEnabled(repo) {
+			return nil, "", "", "", fmt.Errorf("Catalog 仓库已停用: %s", repoName)
+		}
 		if mapString(repo, "status", "") != "Active" {
-			return nil, "", "", "", fmt.Errorf("Catalog 仓库 %s 尚未成功刷新，请先执行刷新", repoName)
+			charts, _ := repo["charts"].([]any)
+			if len(charts) == 0 {
+				return nil, "", "", "", fmt.Errorf("Catalog 仓库 %s 尚未成功刷新，请先执行刷新", repoName)
+			}
 		}
 		entry, findErr := findCatalogChartEntry(repo, chartName, version)
 		if findErr != nil {

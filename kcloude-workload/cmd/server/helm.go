@@ -13,6 +13,7 @@ import (
 
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
+	"kcloude/kcloude-common/middleware"
 )
 
 func helmReleaseHistory(ctx context.Context, cluster, namespace, name string) ([]*kubeclient.HelmRelease, error) {
@@ -137,97 +138,290 @@ func helmHistoryAction(ctx context.Context, a *crud.ActionContext) (map[string]a
 	return map[string]any{"name": name, "revisions": revisions, "lines": lines}, nil
 }
 
+type helmInstallOptions struct {
+	Timeout                  time.Duration
+	Wait                     bool
+	NoHooks                  bool
+	DisableOpenAPIValidation bool
+}
+
+func helmInstallOptionsFromBody(body map[string]any) (helmInstallOptions, error) {
+	timeout, err := helmTimeoutFromBody(body)
+	if err != nil {
+		return helmInstallOptions{}, err
+	}
+	wait, err := helmBoolOption(body, "wait", false)
+	if err != nil {
+		return helmInstallOptions{}, err
+	}
+	noHooks, err := helmBoolOption(body, "noHooks", false)
+	if err != nil {
+		return helmInstallOptions{}, err
+	}
+	disableOpenAPI, err := helmBoolOption(body, "disableOpenAPIValidation", false)
+	if err != nil {
+		return helmInstallOptions{}, err
+	}
+	return helmInstallOptions{Timeout: timeout, Wait: wait, NoHooks: noHooks, DisableOpenAPIValidation: disableOpenAPI}, nil
+}
+
+func helmChartAnnotations(chartReq map[string]any) map[string]string {
+	switch value := chartReq["annotations"].(type) {
+	case map[string]string:
+		return value
+	case map[string]any:
+		out := map[string]string{}
+		for key, item := range value {
+			out[key] = fmt.Sprint(item)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func helmChartValues(chartReq map[string]any) (map[string]any, error) {
+	values, _, err := helmValuesFromBody(chartReq)
+	return values, err
+}
+
 func performHelmInstall(ctx context.Context, body map[string]any) (map[string]any, error) {
-	name := mapString(body, "name", "")
-	namespace := mapString(body, "namespace", "default")
 	cluster := mapString(body, "cluster", "")
-	if name == "" || cluster == "" {
+	namespace := mapString(body, "namespace", "default")
+	if namespace == "" {
+		namespace = "default"
+	}
+	if cluster == "" {
 		return nil, fmt.Errorf("Helm 应用名称和集群不能为空")
 	}
-	values, _, err := helmValuesFromBody(body)
+	if err := validateHelmNamespace(namespace); err != nil {
+		return nil, err
+	}
+	projectID, err := helmProjectIDFromBody(body)
 	if err != nil {
 		return nil, err
 	}
-	chart, repo, chartName, chartVersion, err := resolveHelmChartSource(ctx, body)
+	charts, err := helmChartsFromBody(body, "")
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := newHelmConfiguration(ctx, cluster, namespace)
+	for _, chartReq := range charts {
+		if err := validateHelmChartRequest(chartReq); err != nil {
+			return nil, err
+		}
+	}
+	options, err := helmInstallOptionsFromBody(body)
 	if err != nil {
 		return nil, err
 	}
-	install := action.NewInstall(cfg)
-	install.ReleaseName = name
-	install.Namespace = namespace
-	install.Wait = true
-	install.WaitForJobs = false
-	install.Timeout = 3 * time.Minute
-	install.CreateNamespace = false
-	install.Description = mapString(body, "description", "Installed by Kcloude")
-	rel, err := install.RunWithContext(ctx, chart, values)
-	if err != nil {
-		return nil, fmt.Errorf("安装 Helm 应用失败: %w", err)
+	if err := ensureHelmNamespace(ctx, cluster, namespace, projectID, middleware.ActorFromContext(ctx)); err != nil {
+		return nil, err
 	}
-	summary := helmReleaseSummary(rel, repo)
-	summary["name"] = name
-	summary["namespace"] = namespace
-	summary["cluster"] = cluster
-	summary["chart"] = chartName
-	summary["version"] = chartVersion
-	summary["chartSource"] = mapString(body, "chartSource", "")
-	return summary, nil
+	releases := make([]map[string]any, 0, len(charts))
+	completed := make([]string, 0, len(charts))
+	for _, chartReq := range charts {
+		request := cloneMap(chartReq)
+		loaded, repo, chartName, chartVersion, resolveErr := resolveHelmChartSource(ctx, request)
+		if resolveErr != nil {
+			return map[string]any{"releases": releases, "completed": completed}, fmt.Errorf("解析 Helm Chart 失败: %w", resolveErr)
+		}
+		values, valuesErr := helmChartValues(request)
+		if valuesErr != nil {
+			return map[string]any{"releases": releases, "completed": completed}, valuesErr
+		}
+		helmApplyChartAnnotations(loaded, helmChartAnnotations(chartReq))
+		cfg, cfgErr := newHelmConfiguration(ctx, cluster, namespace)
+		if cfgErr != nil {
+			return map[string]any{"releases": releases, "completed": completed}, cfgErr
+		}
+		releaseName := mapString(chartReq, "releaseName", "")
+		install := action.NewInstall(cfg)
+		install.Namespace = namespace
+		install.Wait = options.Wait
+		install.WaitForJobs = false
+		install.Timeout = options.Timeout
+		install.CreateNamespace = false
+		install.DisableHooks = options.NoHooks
+		install.DisableOpenAPIValidation = options.DisableOpenAPIValidation
+		install.Description = mapString(chartReq, "description", mapString(body, "description", "Installed by Kcloude"))
+		install.Labels = helmReleaseLabels(repo)
+		force, _ := helmBoolOption(chartReq, "force", false)
+		install.Force = force
+		if releaseName == "" {
+			if len(charts) == 1 {
+				install.GenerateName = true
+			} else {
+				releaseName = helmGenerateReleaseName(chartName)
+				install.ReleaseName = releaseName
+			}
+		} else {
+			install.ReleaseName = releaseName
+		}
+		rel, runErr := install.RunWithContext(ctx, loaded, values)
+		if runErr != nil {
+			return map[string]any{"releases": releases, "completed": completed}, fmt.Errorf("安装 Helm 应用 %s 失败: %w", releaseName, runErr)
+		}
+		summary := helmReleaseSummary(rel, repo)
+		summary["name"] = rel.Name
+		summary["namespace"] = namespace
+		summary["cluster"] = cluster
+		summary["chart"] = chartName
+		summary["version"] = chartVersion
+		summary["chartSource"] = mapString(request, "chartSource", "")
+		summary["projectId"] = projectID
+		releases = append(releases, summary)
+		completed = append(completed, rel.Name)
+	}
+	return map[string]any{"releases": releases, "completed": completed}, nil
 }
 
 func helmBeforeCreate(_ context.Context, _ map[string]any) error {
 	return fmt.Errorf("Helm 应用必须通过 Helm 操作安装，请先创建 helm-operations 任务")
 }
 
+func helmReleaseExists(cfg *action.Configuration, name string) bool {
+	history, err := action.NewHistory(cfg).Run(name)
+	return err == nil && len(history) > 0
+}
+
 func performHelmUpgrade(ctx context.Context, current, body map[string]any) (map[string]any, error) {
 	merged := mergeWorkloadFields(current, body)
-	name := mapString(merged, "name", "")
-	namespace := mapString(merged, "namespace", "default")
 	cluster := mapString(merged, "cluster", "")
-	if name == "" || cluster == "" {
+	namespace := mapString(body, "namespace", mapString(current, "namespace", "default"))
+	if namespace == "" {
+		namespace = "default"
+	}
+	if cluster == "" {
 		return nil, fmt.Errorf("Helm 应用名称和集群不能为空")
 	}
-	values, valuesPresent, err := helmValuesFromBody(body)
+	if err := validateHelmNamespace(namespace); err != nil {
+		return nil, err
+	}
+	projectID, err := helmProjectIDFromBody(body)
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"repo", "chart", "version", "chartUrl", "chartName"} {
-		if _, changed := body[key]; changed {
-			delete(merged, "chartSource")
-			break
+	if projectID == 0 {
+		projectID, _ = helmProjectIDFromBody(current)
+	}
+	charts, err := helmChartsFromBody(body, mapString(current, "name", ""))
+	if err != nil {
+		return nil, err
+	}
+	for _, chartReq := range charts {
+		if mapString(chartReq, "releaseName", "") == "" {
+			return nil, fmt.Errorf("升级操作每个 chart 都必须提供 releaseName")
+		}
+		if err := validateHelmChartRequest(chartReq); err != nil {
+			return nil, err
 		}
 	}
-	chart, repo, chartName, chartVersion, err := resolveHelmChartSource(ctx, merged)
+	options, err := helmInstallOptionsFromBody(body)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := newHelmConfiguration(ctx, cluster, namespace)
+	actionForce, err := helmBoolOption(body, "force", false)
 	if err != nil {
 		return nil, err
 	}
-	upgrade := action.NewUpgrade(cfg)
-	upgrade.Namespace = namespace
-	upgrade.Wait = true
-	upgrade.Timeout = 3 * time.Minute
-	upgrade.ReuseValues = !valuesPresent
-	upgrade.Description = mapString(body, "description", "Upgraded by Kcloude")
-	rel, err := upgrade.RunWithContext(ctx, name, chart, values)
+	takeOwnership, err := helmBoolOption(body, "takeOwnership", false)
 	if err != nil {
-		return nil, fmt.Errorf("升级 Helm 应用失败: %w", err)
+		return nil, err
 	}
-	summary := helmReleaseSummary(rel, repo)
-	summary["name"] = name
-	summary["namespace"] = namespace
-	summary["cluster"] = cluster
-	summary["chart"] = chartName
-	summary["version"] = chartVersion
-	summary["chartSource"] = mapString(merged, "chartSource", "")
-	delete(body, "values")
-	delete(body, "chartUrl")
-	return summary, nil
+	cleanupOnFail, err := helmBoolOption(body, "cleanupOnFail", false)
+	if err != nil {
+		return nil, err
+	}
+	historyMax := 5
+	if raw, exists := body["historyMax"]; exists && raw != nil {
+		value, ok := crud.Int(body, "historyMax")
+		if !ok || value < 0 {
+			return nil, fmt.Errorf("historyMax 必须是非负整数")
+		}
+		if value > 0 {
+			historyMax = value
+		}
+	}
+	if err := ensureHelmNamespace(ctx, cluster, namespace, projectID, middleware.ActorFromContext(ctx)); err != nil {
+		return nil, err
+	}
+	releases := make([]map[string]any, 0, len(charts))
+	completed := make([]string, 0, len(charts))
+	for _, chartReq := range charts {
+		request := cloneMap(chartReq)
+		loaded, repo, chartName, chartVersion, resolveErr := resolveHelmChartSource(ctx, request)
+		if resolveErr != nil {
+			return map[string]any{"releases": releases, "completed": completed}, fmt.Errorf("解析 Helm Chart 失败: %w", resolveErr)
+		}
+		values, valuesErr := helmChartValues(request)
+		if valuesErr != nil {
+			return map[string]any{"releases": releases, "completed": completed}, valuesErr
+		}
+		helmApplyChartAnnotations(loaded, helmChartAnnotations(chartReq))
+		cfg, cfgErr := newHelmConfiguration(ctx, cluster, namespace)
+		if cfgErr != nil {
+			return map[string]any{"releases": releases, "completed": completed}, cfgErr
+		}
+		releaseName := mapString(chartReq, "releaseName", "")
+		chartForce, _ := helmBoolOption(chartReq, "force", false)
+		resetValues, _ := helmBoolOption(chartReq, "resetValues", false)
+		description := mapString(chartReq, "description", mapString(body, "description", "Upgraded by Kcloude"))
+		labels := helmReleaseLabels(repo)
+		var rel *release.Release
+		if !helmReleaseExists(cfg, releaseName) {
+			install := action.NewInstall(cfg)
+			install.ReleaseName = releaseName
+			install.Namespace = namespace
+			install.Wait = options.Wait
+			install.WaitForJobs = false
+			install.Timeout = options.Timeout
+			install.CreateNamespace = false
+			install.DisableHooks = options.NoHooks
+			install.DisableOpenAPIValidation = options.DisableOpenAPIValidation
+			install.Force = actionForce || chartForce
+			install.TakeOwnership = takeOwnership
+			install.Description = description
+			install.Labels = labels
+			rel, err = install.RunWithContext(ctx, loaded, values)
+		} else {
+			upgrade := action.NewUpgrade(cfg)
+			upgrade.Namespace = namespace
+			upgrade.Wait = options.Wait
+			upgrade.Timeout = options.Timeout
+			upgrade.DisableHooks = options.NoHooks
+			upgrade.DisableOpenAPIValidation = options.DisableOpenAPIValidation
+			upgrade.Force = actionForce || chartForce
+			upgrade.ResetValues = resetValues
+			upgrade.ReuseValues = false
+			upgrade.TakeOwnership = takeOwnership
+			upgrade.CleanupOnFail = cleanupOnFail
+			upgrade.MaxHistory = historyMax
+			upgrade.Install = true
+			upgrade.Description = description
+			upgrade.Labels = labels
+			rel, err = upgrade.RunWithContext(ctx, releaseName, loaded, values)
+		}
+		if err != nil {
+			return map[string]any{"releases": releases, "completed": completed}, fmt.Errorf("升级 Helm 应用 %s 失败: %w", releaseName, err)
+		}
+		summary := helmReleaseSummary(rel, repo)
+		summary["name"] = rel.Name
+		summary["namespace"] = namespace
+		summary["cluster"] = cluster
+		summary["chart"] = chartName
+		summary["version"] = chartVersion
+		summary["chartSource"] = mapString(request, "chartSource", "")
+		summary["projectId"] = projectID
+		releases = append(releases, summary)
+		completed = append(completed, rel.Name)
+	}
+	result := map[string]any{"releases": releases, "completed": completed}
+	if len(releases) > 0 {
+		for key, value := range releases[0] {
+			result[key] = value
+		}
+	}
+	return result, nil
 }
 
 func helmBeforeUpdate(_ context.Context, _ uint64, _, _ map[string]any) error {
@@ -254,32 +448,58 @@ func performHelmRollback(ctx context.Context, current map[string]any, revision i
 	if name == "" || cluster == "" {
 		return nil, fmt.Errorf("回滚缺少 Helm 应用名称或集群")
 	}
-	cfg, err := newHelmConfiguration(ctx, cluster, namespace)
+	if revision < 1 {
+		return nil, fmt.Errorf("回滚需要正整数 revision")
+	}
+	repo := strings.TrimSpace(mapString(current, "repo", ""))
+	if repo == "" || repo == "-" {
+		return nil, fmt.Errorf("当前 Helm 应用缺少 Catalog 仓库信息，无法定位目标 revision 的 Chart")
+	}
+	releases, err := helmReleaseHistory(ctx, cluster, namespace, name)
 	if err != nil {
 		return nil, err
 	}
-	rollback := action.NewRollback(cfg)
-	rollback.Version = revision
-	rollback.Wait = true
-	rollback.Timeout = 3 * time.Minute
-	if err := rollback.Run(name); err != nil {
-		return nil, fmt.Errorf("回滚 Helm 应用失败: %w", err)
-	}
-	history, err := action.NewHistory(cfg).Run(name)
-	if err != nil {
-		return nil, fmt.Errorf("读取回滚后的 Helm 历史失败: %w", err)
-	}
-	var latest *release.Release
-	for _, rel := range history {
-		if latest == nil || rel.Version > latest.Version {
-			latest = rel
+	var target *kubeclient.HelmRelease
+	for _, rel := range releases {
+		if rel.Version == revision {
+			target = rel
+			break
 		}
 	}
-	if latest == nil {
-		return nil, fmt.Errorf("回滚后未找到 Helm 发布记录")
+	if target == nil {
+		return nil, fmt.Errorf("未找到目标 revision %d", revision)
 	}
-	repo := mapString(current, "repo", "-")
-	updated := mergeWorkloadFields(current, helmReleaseSummary(latest, repo))
+	if target.Chart.Metadata.Name == "" {
+		return nil, fmt.Errorf("目标 revision %d 缺少 Chart 元数据", revision)
+	}
+	values := target.Config
+	if values == nil {
+		values = map[string]any{}
+	}
+	body := map[string]any{
+		"repo": repo, "chartName": target.Chart.Metadata.Name, "version": target.Chart.Metadata.Version,
+		"values": values, "resetValues": true, "wait": true, "timeout": "5m", "historyMax": 5,
+		"description": fmt.Sprintf("Rolled back to revision %d by Kcloude", revision),
+	}
+	result, err := performHelmUpgrade(ctx, current, body)
+	if err != nil {
+		return nil, err
+	}
+	summary := map[string]any{}
+	if list, ok := result["releases"].([]map[string]any); ok && len(list) > 0 {
+		summary = list[0]
+	} else {
+		for key, value := range result {
+			if key != "releases" && key != "completed" {
+				summary[key] = value
+			}
+		}
+	}
+	updated := mergeWorkloadFields(current, summary)
+	updated["name"] = name
+	updated["namespace"] = namespace
+	updated["cluster"] = cluster
+	updated["repo"] = repo
 	return updated, nil
 }
 
@@ -296,7 +516,7 @@ func helmRollbackAction(ctx context.Context, a *crud.ActionContext) (map[string]
 	}, nil
 }
 
-func helmUninstallRelease(ctx context.Context, current map[string]any) error {
+func helmUninstallReleaseWithOptions(ctx context.Context, current, options map[string]any) error {
 	name := mapString(current, "name", "")
 	namespace := mapString(current, "namespace", "default")
 	cluster := mapString(current, "cluster", "")
@@ -307,14 +527,38 @@ func helmUninstallRelease(ctx context.Context, current map[string]any) error {
 	if err != nil {
 		return err
 	}
+	timeout, err := helmTimeoutFromBody(options)
+	if err != nil {
+		return err
+	}
+	dryRun, err := helmBoolOption(options, "dryRun", false)
+	if err != nil {
+		return err
+	}
+	keepHistory, err := helmBoolOption(options, "keepHistory", false)
+	if err != nil {
+		return err
+	}
+	noHooks, err := helmBoolOption(options, "noHooks", false)
+	if err != nil {
+		return err
+	}
 	uninstall := action.NewUninstall(cfg)
 	uninstall.Wait = true
-	uninstall.Timeout = 3 * time.Minute
+	uninstall.Timeout = timeout
 	uninstall.IgnoreNotFound = true
+	uninstall.DryRun = dryRun
+	uninstall.KeepHistory = keepHistory
+	uninstall.DisableHooks = noHooks
+	uninstall.Description = mapString(options, "description", "Uninstalled by Kcloude")
 	if _, err := uninstall.Run(name); err != nil {
 		return fmt.Errorf("卸载 Helm 应用失败: %w", err)
 	}
 	return nil
+}
+
+func helmUninstallRelease(ctx context.Context, current map[string]any) error {
+	return helmUninstallReleaseWithOptions(ctx, current, map[string]any{})
 }
 
 func helmBeforeDelete(_ context.Context, _ map[string]any) error {

@@ -119,14 +119,20 @@ func fleetErrorStatus(err error) int {
 		return http.StatusBadRequest
 	}
 	message := err.Error()
+	if strings.Contains(message, "尚未配置") || strings.Contains(message, "尚未安装") || strings.Contains(message, "未上报") {
+		return http.StatusPreconditionFailed
+	}
+	if strings.Contains(message, "已注册") || strings.Contains(message, "已存在") {
+		return http.StatusConflict
+	}
+	if strings.Contains(message, "只有") || strings.Contains(message, "权限") {
+		return http.StatusForbidden
+	}
 	if strings.Contains(message, "不能为空") || strings.Contains(message, "缺少") ||
 		strings.Contains(message, "无效") || strings.Contains(message, "必须") ||
 		strings.Contains(message, "超出") || strings.Contains(message, "不支持") ||
 		strings.Contains(message, "不能") || strings.Contains(message, "不是") {
 		return http.StatusBadRequest
-	}
-	if strings.Contains(message, "尚未配置") {
-		return http.StatusPreconditionFailed
 	}
 	return http.StatusInternalServerError
 }
@@ -272,6 +278,10 @@ func fleetCreateGitRepoHandler(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	requestCtx := fleetRequestContext(ctx, c)
+	if err := validateFleetGitRepoSecrets(requestCtx, clients, workspace, body); err != nil {
+		failFleetRequest(c, err)
+		return
+	}
 	secretName, err := ensureFleetGitRepoSecret(requestCtx, clients, workspace, name, body)
 	if err != nil {
 		failFleetRequest(c, err)
@@ -321,11 +331,23 @@ func fleetUpdateGitRepoHandler(ctx context.Context, c *app.RequestContext) {
 		failFleetRequest(c, err)
 		return
 	}
+	if err := validateFleetGitRepoSecrets(requestCtx, clients, namespace, body); err != nil {
+		failFleetRequest(c, err)
+		return
+	}
 	existingSpec, _ := current.Object["spec"].(map[string]any)
-	secretName := mapString(body, "clientSecretName", mapString(existingSpec, "clientSecretName", ""))
+	existingSecretName := mapString(existingSpec, "clientSecretName", "")
+	secretName := existingSecretName
+	if raw, exists := body["clientSecretName"]; exists {
+		secretName = strings.TrimSpace(fmt.Sprint(raw))
+		if raw == nil {
+			secretName = ""
+		}
+	}
 	password, _ := body["password"].(string)
 	privateKey, _ := body["sshPrivateKey"].(string)
-	if strings.TrimSpace(password) != "" || strings.TrimSpace(privateKey) != "" {
+	username, _ := body["username"].(string)
+	if strings.TrimSpace(password) != "" || strings.TrimSpace(privateKey) != "" || strings.TrimSpace(username) != "" {
 		secretName, err = ensureFleetGitRepoSecret(requestCtx, clients, namespace, name, body)
 		if err != nil {
 			failFleetRequest(c, err)
@@ -337,6 +359,9 @@ func fleetUpdateGitRepoHandler(ctx context.Context, c *app.RequestContext) {
 	if err != nil {
 		failFleetRequest(c, err)
 		return
+	}
+	if secretName == "" && existingSecretName != "" {
+		deleteFleetGitRepoSecret(requestCtx, clients, namespace, name, existingSecretName)
 	}
 	response.OK(c, fleetResourceView("GitRepo", updated))
 }
@@ -457,17 +482,98 @@ func fleetCorrectDriftHandler(ctx context.Context, c *app.RequestContext) {
 		failFleetRequest(c, fmt.Errorf("缺少布尔字段 enabled"))
 		return
 	}
+	var force, keepFailHistory *bool
+	if raw, exists := body["force"]; exists && raw != nil {
+		value, ok := crud.Bool(body, "force")
+		if !ok {
+			failFleetRequest(c, fmt.Errorf("force 必须是布尔值"))
+			return
+		}
+		force = &value
+	}
+	if raw, exists := body["keepFailHistory"]; exists && raw != nil {
+		value, ok := crud.Bool(body, "keepFailHistory")
+		if !ok {
+			failFleetRequest(c, fmt.Errorf("keepFailHistory 必须是布尔值"))
+			return
+		}
+		keepFailHistory = &value
+	}
 	clients, _, err := managementFleetClients(ctx, c)
 	if err != nil {
 		failFleetRequest(c, err)
 		return
 	}
-	row, err := fleetCorrectBundleDeploymentDrift(fleetRequestContext(ctx, c), clients, namespace, name, enabled)
+	result, err := fleetCorrectBundleDeploymentDriftOptions(fleetRequestContext(ctx, c), clients, namespace, name, enabled, force, keepFailHistory)
 	if err != nil {
 		failFleetRequest(c, err)
 		return
 	}
-	response.OK(c, map[string]any{"message": "漂移纠正策略已更新", "resource": row})
+	response.OK(c, result)
+}
+
+func fleetGitRepoLogsHandler(ctx context.Context, c *app.RequestContext) {
+	namespace := strings.TrimSpace(string(c.Param("namespace")))
+	name := strings.TrimSpace(string(c.Param("name")))
+	clients, _, err := managementFleetClients(ctx, c)
+	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	result, err := fleetGitRepoLogs(fleetRequestContext(ctx, c), clients, namespace, name)
+	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	response.OK(c, result)
+}
+
+func fleetGitRepoResourcesHandler(ctx context.Context, c *app.RequestContext) {
+	namespace := strings.TrimSpace(string(c.Param("namespace")))
+	name := strings.TrimSpace(string(c.Param("name")))
+	clients, _, err := managementFleetClients(ctx, c)
+	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	result, err := fleetGitRepoResources(fleetRequestContext(ctx, c), clients, namespace, name)
+	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	response.OK(c, result)
+}
+
+func fleetBundleDeploymentResourcesHandler(ctx context.Context, c *app.RequestContext) {
+	namespace := strings.TrimSpace(string(c.Param("namespace")))
+	name := strings.TrimSpace(string(c.Param("name")))
+	clients, _, err := managementFleetClients(ctx, c)
+	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	result, err := fleetBundleDeploymentResources(fleetRequestContext(ctx, c), clients, namespace, name)
+	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	response.OK(c, result)
+}
+
+func fleetForceSyncBundleDeploymentHandler(ctx context.Context, c *app.RequestContext) {
+	namespace := strings.TrimSpace(string(c.Param("namespace")))
+	name := strings.TrimSpace(string(c.Param("name")))
+	clients, _, err := managementFleetClients(ctx, c)
+	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	result, err := fleetForceSyncBundleDeployment(fleetRequestContext(ctx, c), clients, namespace, name)
+	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	response.OK(c, result)
 }
 
 func fleetListClustersHandler(ctx context.Context, c *app.RequestContext) {
@@ -499,8 +605,25 @@ func fleetRegisterClusterHandler(ctx context.Context, c *app.RequestContext) {
 		failFleetRequest(c, err)
 		return
 	}
+	for key := range body {
+		if !fleetClusterAllowedFields[key] {
+			failFleetRequest(c, fmt.Errorf("不支持的 Fleet Cluster 字段: %s", key))
+			return
+		}
+	}
 	workspace, err := requireFleetWorkspace(c, body)
 	if err != nil {
+		failFleetRequest(c, err)
+		return
+	}
+	cluster := mapString(body, "cluster", "")
+	if cluster == "" {
+		failFleetRequest(c, fmt.Errorf("缺少 cluster 参数"))
+		return
+	}
+	requestCtx := fleetRequestContext(ctx, c)
+	actor := middleware.ActorFromContext(requestCtx)
+	if err := authorizeFleetClusterOwner(requestCtx, actor, cluster); err != nil {
 		failFleetRequest(c, err)
 		return
 	}
@@ -509,18 +632,24 @@ func fleetRegisterClusterHandler(ctx context.Context, c *app.RequestContext) {
 		failFleetRequest(c, err)
 		return
 	}
-	row, err := registerFleetCluster(
-		fleetRequestContext(ctx, c),
+	row, err := registerFleetClusterInternal(
+		requestCtx,
 		clients,
-		mapString(settings, "managementCluster", ""),
-		mapString(body, "cluster", ""),
+		settings,
+		cluster,
 		workspace,
 		mapString(body, "name", ""),
+		body,
+		false,
 	)
 	if err != nil {
+		auditFleet(actor, "fleet.cluster.register", cluster, workspace, "失败: "+err.Error())
 		failFleetRequest(c, err)
 		return
 	}
+	fleetName := mapString(row, "fleetClusterName", mapString(body, "name", cluster))
+	updateClusterFleetRegistration(requestCtx, cluster, workspace, "Registered", fleetName, "")
+	auditFleet(actor, "fleet.cluster.register", cluster, workspace+"/"+fleetName, "成功")
 	response.Created(c, row)
 }
 
@@ -679,9 +808,13 @@ func registerFleetRoutes(h *server.Hertz) {
 	h.POST("/api/fleet/git-repos/:namespace/:name/sync", fleetSyncGitRepoHandler)
 	h.POST("/api/fleet/git-repos/:namespace/:name/pause", fleetPauseGitRepoHandler(true))
 	h.POST("/api/fleet/git-repos/:namespace/:name/resume", fleetPauseGitRepoHandler(false))
+	h.GET("/api/fleet/git-repos/:namespace/:name/logs", fleetGitRepoLogsHandler)
+	h.GET("/api/fleet/git-repos/:namespace/:name/resources", fleetGitRepoResourcesHandler)
 
 	h.GET("/api/fleet/bundles", fleetListBundlesHandler)
 	h.GET("/api/fleet/bundle-deployments", fleetListBundleDeploymentsHandler)
+	h.GET("/api/fleet/bundle-deployments/:namespace/:name/resources", fleetBundleDeploymentResourcesHandler)
+	h.POST("/api/fleet/bundle-deployments/:namespace/:name/force-sync", fleetForceSyncBundleDeploymentHandler)
 	h.POST("/api/fleet/bundle-deployments/:namespace/:name/correct-drift", fleetCorrectDriftHandler)
 
 	h.GET("/api/fleet/clusters", fleetListClustersHandler)

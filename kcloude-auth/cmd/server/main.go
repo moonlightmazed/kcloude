@@ -753,6 +753,7 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	}
 	startAuditRetentionLoop(conn)
 	h.POST("/internal/audit", auditHTTPHandler(conn))
+	registerProjectInternalRoutes(h, conn)
 	h.GET("/api/security/profile", func(ctx context.Context, c *app.RequestContext) {
 		username := strings.TrimSpace(string(c.GetHeader("X-Auth-User")))
 		if username == "" {

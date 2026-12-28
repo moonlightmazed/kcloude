@@ -28,6 +28,8 @@ func agentRegisterHandler(conn *sql.DB) app.HandlerFunc {
 			AgentVersion      string   `json:"agentVersion"`
 			KubernetesVersion string   `json:"kubernetesVersion"`
 			Capabilities      []string `json:"capabilities"`
+			APIServerURL      string   `json:"apiServerURL"`
+			CAData            string   `json:"caData"`
 		}
 		raw, err := c.Body()
 		if err != nil || json.Unmarshal(raw, &body) != nil {
@@ -42,6 +44,7 @@ func agentRegisterHandler(conn *sql.DB) app.HandlerFunc {
 		}
 		credential, cluster, err := registerAgent(ctx, conn, body.ClusterID, body.Token, agentRegistrationRequest{
 			AgentVersion: body.AgentVersion, KubernetesVersion: body.KubernetesVersion, Capabilities: body.Capabilities,
+			APIServerURL: body.APIServerURL, CAData: body.CAData,
 		})
 		if err != nil {
 			response.Fail(c, http.StatusUnauthorized, err.Error())
@@ -90,6 +93,7 @@ func agentConnectHandler(conn *sql.DB, registry *agentRegistry) app.HandlerFunc 
 		if err := markAgentConnected(r.Context(), conn, clusterID, clusterName, info); err != nil {
 			logger.Printf("[cluster] 更新 Agent %s 连接状态失败: %v", clusterID, err)
 		}
+		go ensureFleetRegistration(context.Background(), conn, clusterName)
 		session.ServeHTTP(agentControlHandler(conn, registry, clusterID, clusterName, session))
 		connection := registry.Get(clusterID)
 		if connection != nil && connection.session == session {

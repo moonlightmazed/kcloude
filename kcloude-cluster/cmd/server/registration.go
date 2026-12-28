@@ -302,30 +302,34 @@ func createAgentImport(ctx context.Context, conn *sql.DB, body map[string]any) (
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	cluster := map[string]any{
-		"id":          name,
-		"clusterId":   clusterID,
-		"name":        name,
-		"importMode":  "agent",
-		"driver":      "imported",
-		"provider":    defaultIfBlank(targetName(body["provider"]), "Kcloude Agent"),
-		"env":         defaultIfBlank(targetName(body["env"]), "开发"),
-		"region":      defaultIfBlank(targetName(body["region"]), "本地"),
-		"description": targetName(body["description"]),
-		"status":      "Pending",
-		"syncStatus":  "Pending",
-		"agentStatus": "Waiting",
-		"nodes":       0,
-		"readyNodes":  0,
-		"pods":        0,
-		"cpu":         0,
-		"mem":         0,
-		"disk":        0,
-		"createdAt":   now,
-		"updatedAt":   now,
+		"id":                 name,
+		"clusterId":          clusterID,
+		"name":               name,
+		"importMode":         "agent",
+		"driver":             "imported",
+		"fleetWorkspaceName": fleetDefaultWorkspace(ctx),
+		"provider":           defaultIfBlank(targetName(body["provider"]), "Kcloude Agent"),
+		"env":                defaultIfBlank(targetName(body["env"]), "开发"),
+		"region":             defaultIfBlank(targetName(body["region"]), "本地"),
+		"description":        targetName(body["description"]),
+		"status":             "Pending",
+		"syncStatus":         "Pending",
+		"agentStatus":        "Waiting",
+		"nodes":              0,
+		"readyNodes":         0,
+		"pods":               0,
+		"cpu":                0,
+		"mem":                0,
+		"disk":               0,
+		"createdAt":          now,
+		"updatedAt":          now,
 		"conditions": []map[string]any{
 			{"type": "Ready", "status": "False", "reason": "WaitingForAgent", "message": "等待集群 Agent 注册并连接", "lastUpdateTime": now, "lastTransitionTime": now},
 			{"type": "AgentConnected", "status": "False", "reason": "WaitingForAgent", "message": "Agent 尚未注册", "lastUpdateTime": now, "lastTransitionTime": now},
 		},
+	}
+	if annotations, ok := body["annotations"].(map[string]any); ok && len(annotations) > 0 {
+		cluster["annotations"] = annotations
 	}
 	raw, err := json.Marshal(cluster)
 	if err != nil {
@@ -405,6 +409,8 @@ type agentRegistrationRequest struct {
 	AgentVersion      string   `json:"agentVersion"`
 	KubernetesVersion string   `json:"kubernetesVersion"`
 	Capabilities      []string `json:"capabilities"`
+	APIServerURL      string   `json:"apiServerURL"`
+	CAData            string   `json:"caData"`
 }
 
 func cleanCapabilities(values []string) []string {
@@ -445,6 +451,12 @@ func registerAgent(ctx context.Context, conn *sql.DB, clusterID, rawToken string
 	cluster["agentVersion"] = strings.TrimSpace(request.AgentVersion)
 	cluster["kubernetesVersion"] = strings.TrimSpace(request.KubernetesVersion)
 	cluster["agentCapabilities"] = cleanCapabilities(request.Capabilities)
+	if apiServer := strings.TrimSpace(request.APIServerURL); apiServer != "" {
+		cluster["apiServer"] = strings.TrimRight(apiServer, "/")
+	}
+	if caData := strings.TrimSpace(request.CAData); caData != "" {
+		cluster["caData"] = caData
+	}
 	if owner := strings.TrimSpace(targetName(record["createdBy"])); owner != "" {
 		cluster["owner"] = owner
 	}

@@ -10,6 +10,7 @@ fs.mkdirSync(initDir, { recursive: true })
 
 const TABLES = [
   'fleet_settings',
+  'fleet_cleanup_tasks',
   'cluster_clusters',
   'cluster_registration_tokens',
   'cluster_nodes',
@@ -54,7 +55,6 @@ const TABLES = [
   'observability_logs',
   'ops_backups',
   'ops_inspections',
-  'delivery_gitops_apps',
   'delivery_releases',
   'operation_cost_rows',
   'operation_invoices',
@@ -65,6 +65,7 @@ const TABLES = [
 
 const IDENTITY_FIELDS = {
   fleet_settings: ['name'],
+  fleet_cleanup_tasks: ['name'],
   cluster_clusters: ['name'],
   cluster_registration_tokens: ['clusterId'],
   cluster_nodes: ['cluster', 'name'],
@@ -109,7 +110,6 @@ const IDENTITY_FIELDS = {
   observability_logs: ['id'],
   ops_backups: ['cluster', 'namespace', 'name'],
   ops_inspections: ['cluster', 'name'],
-  delivery_gitops_apps: ['cluster', 'namespace', 'name'],
   delivery_releases: ['cluster', 'namespace', 'app', 'revision'],
   operation_cost_rows: ['tenant', 'cluster'],
   operation_invoices: ['id'],

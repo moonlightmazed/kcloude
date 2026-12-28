@@ -73,19 +73,9 @@ func releaseBeforeCreate(ctx context.Context, body map[string]any) error {
 	if image == "" {
 		return fmt.Errorf("发布镜像 image 不能为空")
 	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
+	result, err := callWorkloadDeployment(ctx, cluster, namespace, app, "image", map[string]any{"image": image})
 	if err != nil {
-		return err
-	}
-	dep, err := clients.Kube.AppsV1().Deployments(namespace).Get(ctx, app, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("读取目标 Deployment %s/%s 失败: %v", namespace, app, err)
-	}
-	if len(dep.Spec.Template.Spec.Containers) == 0 {
-		return fmt.Errorf("Deployment %s 未找到可发布容器", app)
-	}
-	dep.Spec.Template.Spec.Containers[0].Image = image
-	if _, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		auditDelivery(middleware.ActorFromContext(ctx), "release.create", cluster, fmt.Sprintf("%s/%s image=%s", namespace, app, image), "失败: "+err.Error())
 		return fmt.Errorf("发布更新 Deployment 失败: %v", err)
 	}
 	body["app"] = app
@@ -93,12 +83,16 @@ func releaseBeforeCreate(ctx context.Context, body map[string]any) error {
 	body["cluster"] = cluster
 	body["revision"] = releaseRevision(body)
 	body["image"] = image
+	if revision, ok := crud.Int(result, "revision"); ok && revision > 0 {
+		body["deploymentRevision"] = revision
+	}
 	// 镜像更新只是触发了滚动发布，Pod 是否全部就绪要等控制器完成后才知道，不能在这里直接标记为“已发布 100%”。
 	body["status"] = "发布中"
 	body["progress"] = "0%"
 	body["operator"] = fieldText(body, "operator", middleware.ActorFromContext(ctx))
 	body["time"] = crud.Now()
 	delete(body, "rollbackToRevision")
+	auditDelivery(middleware.ActorFromContext(ctx), "release.create", cluster, fmt.Sprintf("%s/%s revision=%s image=%s", namespace, app, body["revision"], image), "成功")
 	return nil
 }
 
@@ -108,24 +102,22 @@ func releaseRollbackAction(ctx context.Context, a *crud.ActionContext) (map[stri
 	if app == "" {
 		return nil, fmt.Errorf("缺少应用名称")
 	}
-	image := fieldText(a.Current, "image", "")
-	if image == "" {
-		return nil, fmt.Errorf("该发布记录没有镜像信息，无法回滚到此版本")
-	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-	if err != nil {
-		return nil, err
-	}
-	dep, err := clients.Kube.AppsV1().Deployments(namespace).Get(ctx, app, metav1.GetOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("读取 Deployment 失败: %v", err)
-	}
-	if len(dep.Spec.Template.Spec.Containers) == 0 {
-		return nil, fmt.Errorf("Deployment %s 未找到可回滚的容器", app)
-	}
-	dep.Spec.Template.Spec.Containers[0].Image = image
-	if _, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
-		return nil, fmt.Errorf("回滚 Deployment 失败: %v", err)
+	actor := middleware.ActorFromContext(ctx)
+	deploymentRevision, hasDeploymentRevision := crud.Int(a.Current, "deploymentRevision")
+	if hasDeploymentRevision && deploymentRevision > 0 {
+		if _, err := callWorkloadDeployment(ctx, cluster, namespace, app, "rollback", map[string]any{"revision": deploymentRevision}); err != nil {
+			auditDelivery(actor, "release.rollback", cluster, fmt.Sprintf("%s/%s revision=%d", namespace, app, deploymentRevision), "失败: "+err.Error())
+			return nil, fmt.Errorf("回滚 Deployment 失败: %v", err)
+		}
+	} else {
+		image := fieldText(a.Current, "image", "")
+		if image == "" {
+			return nil, fmt.Errorf("该发布记录没有 Deployment revision 或镜像信息，无法回滚到此版本")
+		}
+		if _, err := callWorkloadDeployment(ctx, cluster, namespace, app, "image", map[string]any{"image": image}); err != nil {
+			auditDelivery(actor, "release.rollback", cluster, fmt.Sprintf("%s/%s image=%s", namespace, app, image), "失败: "+err.Error())
+			return nil, fmt.Errorf("回滚 Deployment 失败: %v", err)
+		}
 	}
 	now := crud.Now()
 	// 同一应用的其它记录（当前版本以及仍在滚动 / 暂停中的版本）都不再代表集群里的镜像。
@@ -141,13 +133,14 @@ func releaseRollbackAction(ctx context.Context, a *crud.ActionContext) (map[stri
 	a.Current["progress"] = "0%"
 	delete(a.Current, "finishedAt")
 	a.Current["rollbackAt"] = now
-	a.Current["rollbackBy"] = middleware.ActorFromContext(ctx)
+	a.Current["rollbackBy"] = actor
 	saved, err := a.Save(ctx)
 	if err != nil {
 		return nil, err
 	}
 	a.Invalidate(ctx, "delivery_releases")
 	kubeclient.TriggerClusterSync(cluster)
+	auditDelivery(actor, "release.rollback", cluster, fmt.Sprintf("%s/%s", namespace, app), "成功")
 	return saved, nil
 }
 
@@ -162,21 +155,18 @@ func releasePauseAction(ctx context.Context, a *crud.ActionContext) (map[string]
 	if app == "" {
 		return nil, fmt.Errorf("缺少应用名称")
 	}
-	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
-	if err != nil {
-		return nil, err
+	paused, ok := a.Body["paused"].(bool)
+	if !ok {
+		return nil, fmt.Errorf("缺少布尔字段 paused")
 	}
-	dep, err := clients.Kube.AppsV1().Deployments(namespace).Get(ctx, app, metav1.GetOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("读取 Deployment 失败: %v", err)
-	}
-	dep.Spec.Paused = !dep.Spec.Paused
-	if _, err := clients.Kube.AppsV1().Deployments(namespace).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+	actor := middleware.ActorFromContext(ctx)
+	if _, err := callWorkloadDeployment(ctx, cluster, namespace, app, "pause", map[string]any{"paused": paused}); err != nil {
+		auditDelivery(actor, "release.pause", cluster, fmt.Sprintf("%s/%s paused=%v", namespace, app, paused), "失败: "+err.Error())
 		return nil, fmt.Errorf("切换 Deployment 暂停状态失败: %v", err)
 	}
 	// time 是发布的开始时间，暂停 / 继续只改状态，不能把它覆盖成当前时刻。
 	msg := "已继续滚动发布"
-	if dep.Spec.Paused {
+	if paused {
 		a.Current["status"] = "已暂停"
 		msg = "已暂停滚动发布"
 	} else {
@@ -191,6 +181,7 @@ func releasePauseAction(ctx context.Context, a *crud.ActionContext) (map[string]
 		saved = map[string]any{}
 	}
 	saved["message"] = msg
+	auditDelivery(actor, "release.pause", cluster, fmt.Sprintf("%s/%s paused=%v", namespace, app, paused), "成功")
 	return saved, nil
 }
 

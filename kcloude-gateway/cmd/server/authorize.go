@@ -47,7 +47,6 @@ var developerWritePrefixes = []string{
 	"/api/storage/",
 	"/api/config/",
 	"/api/ops/",
-	"/api/delivery/",
 	"/api/operation/",
 }
 

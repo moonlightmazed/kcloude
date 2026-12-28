@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -265,6 +266,9 @@ func runFleetInstallJob(id uint64, cluster string, identity *middleware.RequestI
 			err = clientsErr
 		} else {
 			err = ensureFleetNamespace(ctx, clients, defaultWorkspace, "Kcloude Fleet 默认 Workspace")
+		}
+		if err == nil {
+			_ = callClusterInternal(ctx, http.MethodPost, "/internal/fleet/retry-pending", nil, nil)
 		}
 	}
 	_ = updateFleetSetting(id, func(row map[string]any) {

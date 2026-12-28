@@ -167,7 +167,6 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 | `SECURITY_RPC_ADDR` | `127.0.0.1:8881` | 安全服务 Kitex 地址 |
 | `REDIS_ADDR` | 空 | Redis 地址，设置后启用列表缓存 |
 | `CLUSTER_SYNC_INTERVAL` | `5m` | 集群资源定时同步间隔，`0` 关闭定时同步 |
-| `GITOPS_SYNC_INTERVAL` | `5m` | GitOps 应用自动同步间隔，`0` 后仅手动同步 |
 
 ### `.env` 文件
 
@@ -186,11 +185,13 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 | `SMS_WEBHOOK_URL` / `SMS_WEBHOOK_TOKEN` | 空 | 短信渠道依赖的 Webhook；未配置时短信测试返回 501「依赖未配置」 |
 | `PRICE_CPU_CORE_HOUR` / `PRICE_MEM_GIB_HOUR` / `PRICE_STORAGE_GIB_MONTH` | `0.50` / `0.05` / `0.20` | 成本计量单价（元），按租户命名空间资源 request 估算 |
 | `METERING_INTERVAL` | `5m` | 成本计量定时刷新周期 |
-| `GITOPS_ALLOW_LOCAL` | 空 | 仅本地联调设为 `1`，允许 GitOps 使用本地路径/`file://` 仓库 |
 | `CATALOG_ALLOW_LOCAL` / `HELM_ALLOW_LOCAL` | 空 | 仅本地联调设为 `1`，允许 Git Catalog 使用本地/`file://` 仓库、允许 Helm 加载本地 Chart 路径 |
 | `FLEET_MANAGEMENT_CLUSTER` | 空 | 覆盖 `fleet_settings.default.managementCluster`，指定运行 Fleet controller/agent 的已导入集群 |
 | `FLEET_CHART_BASE_URL` | `https://charts.rancher.io/assets` | Fleet CRD/controller chart 镜像根地址；私有环境可指向内部 Chart 镜像 |
 | `FLEET_RBAC_SYNC_INTERVAL` | `30s` | Auth 将 `inheritedFleetWorkspacePermissions` 同步为管理集群 Fleet Workspace RoleBinding 的周期；`0` 关闭 |
+| `FLEET_TARGET_TOKEN_TTL` | `1h` | Agent-only 集群 Fleet 目标 ServiceAccount TokenRequest 有效期（最小 10 分钟） |
+| `FLEET_TARGET_TOKEN_RENEW_BEFORE` | `20m` | Token 到期前提前续期窗口 |
+| `FLEET_TARGET_TOKEN_RENEW_INTERVAL` | `1m` | Fleet 目标 Token 续期检查周期（最小 5 秒） |
 | `ES_URL` / `ES_INDEX` | 空 / `kcloudde-logs` | ES 地址与日志索引 |
 | `ES_AUDIT_INDEX` | `kcloudde-audit` | 审计日志 ES 索引（写入幂等，启动时自动回填历史数据） |
 | `LOGIN_MAX_FAILURES` / `LOGIN_RATE_WINDOW` | `10` / `1m` | 网关登录失败限流阈值与时间窗口 |

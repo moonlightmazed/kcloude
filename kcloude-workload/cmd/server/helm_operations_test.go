@@ -52,13 +52,36 @@ func TestPrepareHelmOperationCreateNormalizesInstallAndHidesValues(t *testing.T)
 func TestPrepareHelmOperationCreateRejectsInvalidRequests(t *testing.T) {
 	ctx := middleware.WithIdentity(context.Background(), "alice", []string{"developer"})
 	for _, body := range []map[string]any{
-		{"action": "install", "cluster": "local", "namespace": "default", "repo": "r", "chart": "c"},
+		{"action": "install", "cluster": "local", "namespace": "kube-system", "repo": "r", "chart": "c"},
 		{"action": "upgrade", "release": "demo", "cluster": "local", "namespace": "default"},
 		{"action": "install", "release": "demo", "cluster": "local", "namespace": "default"},
 	} {
 		if err := prepareHelmOperationCreate(ctx, body); err == nil {
 			t.Errorf("prepareHelmOperationCreate(%#v) should fail", body)
 		}
+	}
+}
+
+func TestPrepareHelmOperationCreateAllowsAutoReleaseNameAndMultiCharts(t *testing.T) {
+	ctx := middleware.WithIdentity(context.Background(), "alice", []string{"developer"})
+	body := map[string]any{
+		"action": "install", "cluster": "local", "namespace": "team-a",
+		"charts": []any{
+			map[string]any{"repo": "catalog-a", "chartName": "crds", "version": "1.0.0"},
+			map[string]any{"repo": "catalog-a", "chartName": "app", "version": "2.0.0", "releaseName": "demo", "annotations": map[string]any{"example.com/key": "value"}},
+		},
+		"timeout": "2m", "wait": true, "noHooks": true, "disableOpenAPIValidation": true,
+	}
+	if err := prepareHelmOperationCreate(ctx, body); err != nil {
+		t.Fatalf("prepareHelmOperationCreate: %v", err)
+	}
+	payload, _ := body["payload"].(map[string]any)
+	charts, _ := payload["charts"].([]map[string]any)
+	if len(charts) != 2 || charts[0]["releaseName"] != "" || charts[1]["releaseName"] != "demo" {
+		t.Fatalf("charts = %#v", charts)
+	}
+	if payload["wait"] != true || payload["noHooks"] != true || payload["disableOpenAPIValidation"] != true {
+		t.Fatalf("options = %#v", payload)
 	}
 }
 
