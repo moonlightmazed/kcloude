@@ -660,7 +660,7 @@ P2 已按已确认的单活 Agent、平台代理 kubeconfig、一次性注册 To
 - 企业微信、Slack、PagerDuty 渠道没有真实接收端，未做端到端验证。
 - AlertmanagerConfig 的邮件接收器未端到端验证（平台通知渠道的 SMTP 发送已验证）。
 - 与 Rancher 一致保留的限制：告警默认不带 `namespace` 标签，规则需要显式声明才能命中同命名空间的 AlertmanagerConfig 路由（rancher/rancher#41585），或由用户通过 Helm 值覆盖 `enforcedNamespaceLabel` / `alertmanagerConfigMatcherStrategy`。
-- `cluster-member` 角色模板不含 `logs` / `logginginstances`，集群成员看不到日志中心；是否补齐留给 P4b / P7 决定。
+- `cluster-member` 角色模板已按 P4b 确认补齐 `logs` / `logginginstances` 只读权限（写操作仍仅集群所有者）。
 
 已知问题（记录，不在本阶段处理）：
 

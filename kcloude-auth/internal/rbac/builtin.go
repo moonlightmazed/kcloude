@@ -225,13 +225,15 @@ func DefaultRoleTemplates() []RoleTemplate {
 			Name:        "cluster-member",
 			DisplayName: "Cluster Member",
 			Context:     ContextCluster,
-			Description: "集群成员，可查看集群信息与监控告警，并创建项目",
+			Description: "集群成员，可查看集群信息、监控告警与日志，并创建项目",
 			Rules: []Rule{
 				ruleFor([]string{"clusters", "nodes", "clusterops", "projects", "namespaces", "resourcequotas", "clusterroletemplatebindings", "storageclasses", "ingressclasses", "persistentvolumes"}, readVerbs),
 				ruleFor([]string{"projects"}, []string{"create"}),
 				// 下游已映射为 Kubernetes view（含 chart 的 monitoring-view 聚合角色），
 				// 平台层对监控资源同样给只读，写操作仍只有集群所有者可以执行。
 				ruleFor(monitoringReadResources, readVerbs),
+				// 集群成员可查看日志中心与 Logging 组件状态，写操作仍只有集群所有者可以执行。
+				ruleFor([]string{"logs", "logginginstances"}, readVerbs),
 			},
 			Builtin: true,
 			Locked:  true,

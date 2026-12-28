@@ -564,7 +564,7 @@ Kcloude：
 - 告警本地评估已下线，告警统一为 PrometheusRule + Alertmanager 模型（H04、H05、H07）。
 - P5 已在 OrbStack 上完成真实验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 8.0）：H01–H12 均为 implemented；H07 的企业微信 / Slack / PagerDuty 渠道未端到端验证。
 - 组件卸载不再删除系统命名空间：只卸载主 chart，保留 CRD 与用户自定义资源（H11）。
-- 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关（P9）；`cluster-member` 不含 `logs` / `logginginstances`（P4b / P7 决定）。
+- 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关（P9）；`cluster-member` 的 `logs` / `logginginstances` 只读权限已在 P4b 补齐。
 
 ## 12. 外部依赖与验收边界
 

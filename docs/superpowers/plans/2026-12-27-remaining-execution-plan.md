@@ -342,7 +342,7 @@ P5 执行计划 `docs/superpowers/plans/2026-12-26-p5-execution-plan.md` 的 A1�
 - 4.6：Fleet `InternalOnly` 占位资源 + `ClusterCleanup` 钩子 + `fleet_cleanup_tasks` 表与 reconcile。
 - 新增环境变量：`FLEET_TARGET_TOKEN_TTL`、`FLEET_TARGET_TOKEN_RENEW_BEFORE`、`FLEET_TARGET_TOKEN_RENEW_INTERVAL`；删除 `GITOPS_SYNC_INTERVAL`、`GITOPS_ALLOW_LOCAL`、`HPA_EVAL_INTERVAL`。
 - 单测：新增 Catalog 启停/退避/到期、Fleet 字段校验/去重/清理/错误码/Token 配置、Helm 多 chart/自动 Release 名等覆盖；质量门禁通过。
-- 待办：OrbStack 真实验收（metrics-server、第二临时集群、Fleet 安装、Token 续期、Helm 选项/Project 视图）与用户确认的两个遗留问题（告警默认 namespace 标签、cluster-member 是否补 logs/logginginstances）。
+- 待办：OrbStack 真实验收（metrics-server、第二临时集群、Fleet 安装、Token 续期、Helm 选项/Project 视图）。用户已确认：告警默认不带 `namespace` 标签保持现状；`cluster-member` 已补齐 `logs`/`logginginstances` 只读权限。
 
 ---
 

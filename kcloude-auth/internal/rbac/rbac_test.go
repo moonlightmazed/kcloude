@@ -434,4 +434,12 @@ func TestMonitoringReadAccessForClusterMemberAndMonitoringUIView(t *testing.T) {
 	if matchesRule(member.Rules, "alertmanagersilences", "create") {
 		t.Error("cluster-member 不应创建静默")
 	}
+	for _, resource := range []string{"logs", "logginginstances"} {
+		if !matchesRule(member.Rules, resource, "get") || !matchesRule(member.Rules, resource, "list") {
+			t.Errorf("cluster-member 应可读取 %s", resource)
+		}
+		if matchesRule(member.Rules, resource, "create") || matchesRule(member.Rules, resource, "update") || matchesRule(member.Rules, resource, "delete") {
+			t.Errorf("cluster-member 不应写 %s", resource)
+		}
+	}
 }
