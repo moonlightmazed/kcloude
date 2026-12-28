@@ -91,7 +91,7 @@
 | P4 Helm / Catalog / Fleet | ✅ 第一至三阶段已验收 | 收尾与独有功能改造在 P4b |
 | P5 可观测性 | 🟠 代码完成、**未验收、未提交** | 文档（E2）、真实验收（F2）、清理（F3）未做 → §3 |
 | P4b | 🟠 代码完成、待真实验收 | §4；实施记录见 §4.9 |
-| P6 | ⬜ 未开始 | §5 |
+| P6 | ✅ 已验收 | §5；实施与验收记录见 §5.7 |
 | P8 | ⬜ 未开始 | 方向已定（Q6）；进入阶段先出编码级设计交你确认 → §6 |
 | P9 | ⬜ 未开始 | §7 |
 | P10 | ⬜ 未开始 | §8 |
@@ -420,6 +420,24 @@ PVC 快照备份本身保留（Rancher 无此对象）。
 3. PSA：restricted 模板 → 违规 Pod 被拦截；非 owner 改标签 403；默认模板被引用时删除 409。
 4. 证书：创建一张 10 天后到期的自签证书，列表出现并标记临期。
 5. 旧入口（巡检、安全检查）消失。
+
+### 5.7 P6 实施与验收记录（2026-12-28）
+
+**实现**：平台备份（`resource-sets`、`platform-backups`、`platform-restores`、本地/S3 存储、AES-256-GCM 加密、保留份数、任务表 worker、恢复维护模式 503）；CIS（`scan-profiles`、`cluster-scans`、`scan-reports`、`scan-benchmarks`、Helm 安装 `rancher-cis-benchmark`、标准 CR 同步、自定义 `kcloude-inspection`/`kcloude-security` 执行器、报告下载、失败告警）；PSA（模板 CRUD、内置 `kcloude-privileged`/`kcloude-restricted`、集群默认模板、Namespace 标签动作、自动补齐与 reconcile）；证书到期（集群/全局列表、6 小时巡检写 `CertificatesExpiring` 条件）；卷备份流程层（`retentionCount`、`ops_backup_jobs`、`batch`/`targetNamespace`）；旧入口 `/api/security/checks`、`/api/security/scan`、`/api/ops/inspections` 与旧表 `security_checks`/`ops_inspections` 下线。新增迁移 `backend/deploy/mysql/migrations/20261228_p6.sql`。
+
+**验收证据（OrbStack + 本地 S3 兼容服务）**：
+- 平台备份：本地加密备份 `Ready`（文件 `KCLOUDE-ENC-V1:` 前缀）、`retentionCount=2` 保留 2 份、`runNow` 重复调用 409、`files`/`storage/browse` 列表一致；S3 备份/列表/恢复通过；探针表恢复（`prune=true`）恢复为备份前值；恢复维护期间非 GET 返回 503、GET 正常；S3 不可达策略进入 `Stalled` 并带原因；`kcloude-full` 全量备份 58 表 / 48700 行 / 105MB。
+- CIS：`POST /api/ops/cis/install` 安装 `rancher-cis-benchmark-crd` 与 `rancher-cis-benchmark`；`cis-1.11` 标准扫描 133 项（pass 2 / fail 130 / warn 1）生成 `ClusterScanReport` 并可下载最新报告与全部报告 zip；周期扫描 `*/5 * * * *`、`retentionCount=2`、`scanAlertRule` 生成 `PrometheusRule`（`CISScanHasFailures`/`CISScanHasCompleted`）且 `Alerted=True`；自定义 `kcloude-inspection` 扫描 6 项全部 pass，报告下载通过；未安装 Monitoring 时带告警规则的扫描返回 412。
+- PSA：创建 `p6-restricted` 并设为集群默认后，新/已有命名空间自动补齐 restricted 标签；restricted 命名空间创建特权 Pod 被 K8s 拒绝；非 owner 用户调用 PSA 动作 403；被集群引用的模板删除 409；内置模板删除 400；手工标签不会被 reconcile 覆盖；系统命名空间（`kube-*`、`cattle-*`、`cis-*`、`kcloude-*`、`security-scan`）不自动打标签。
+- 证书：创建 10 天后到期自签 TLS Secret，`GET /api/cluster/certificates?expiringInDays=90` 返回并标记 `daysRemaining=9`；集群条件写入 `CertificatesExpiring=True`。
+- 旧入口：`/api/security/checks`、`/api/security/scan`、`/api/ops/inspections` 均 404；迁移后 `security_checks`/`ops_inspections` 已删除。
+- 验收期间修复：Helm history `release: not found` 处理、`kcloude-full` 选择器未包含全部表、PSA 默认模板误覆盖系统命名空间与手工标签、证书首次巡检启动竞态重试、CIS 报告保留同步删除旧记录、CIS 412 前置校验与 chart 告警开关、CRUD 412 错误映射。
+
+**未验收 / 环境限制**：
+- MinIO 镜像源返回 403，S3 验收改用本地 S3 兼容测试服务（PUT/GET/DELETE/ListObjectsV2），未真实安装 MinIO。
+- OrbStack 的 Kubernetes 版本为 `v1.37.2+orb1`，CIS operator 的 provider detector 不识别 OrbStack；验收时给节点加 `minikube.k8s.io/name=orbstack` 标签使 operator 以 minikube provider 启动，并使用无 provider 限制的 `cis-1.11` profile。真实 k3s/rke2 集群未复验。
+- OrbStack 未安装 VolumeSnapshot CRD，卷快照备份真实创建快照未验收；已验证 `retentionCount` 校验、任务落库 `ops_backup_jobs`、失败状态 `Stalled` 与原因，以及 `batch`/`targetNamespace` 代码路径。
+- 全量备份恢复未在验收库执行（避免覆盖当前数据）；恢复流程用探针表验证。
 
 ---
 

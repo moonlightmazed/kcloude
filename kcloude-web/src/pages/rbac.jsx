@@ -230,6 +230,29 @@ export function ProjectNamespaces() {
   const [moveRow, setMoveRow] = useState(null)
   const [targetProjectId, setTargetProjectId] = useState(0)
   const [moving, setMoving] = useState(false)
+  const [psaRow, setPsaRow] = useState(null)
+  const [psaForm] = Form.useForm()
+  const [psaSaving, setPsaSaving] = useState(false)
+
+  const openPSA = (row) => {
+    setPsaRow(row)
+    psaForm.setFieldsValue({ enforce: 'restricted', enforceVersion: 'latest', audit: 'restricted', auditVersion: 'latest', warn: 'restricted', warnVersion: 'latest' })
+  }
+  const submitPSA = async () => {
+    if (!psaRow) return
+    let values
+    try { values = await psaForm.validateFields() } catch { return }
+    setPsaSaving(true)
+    try {
+      await runResourceAction('security', 'project-namespaces', psaRow, 'psa', values)
+      message.success('PSA 标签已写入命名空间')
+      setPsaRow(null)
+    } catch (err) {
+      message.error(err.message || '写入 PSA 标签失败')
+    } finally {
+      setPsaSaving(false)
+    }
+  }
 
   const openMove = async (row) => {
     setMoveRow(row)
@@ -270,6 +293,7 @@ export function ProjectNamespaces() {
       render: (_, r) => (
         <div style={{ display: 'flex' }}>
           <Button type="link" size="small" onClick={() => openMove(r)}>移动</Button>
+          <Button type="link" size="small" onClick={() => openPSA(r)}>PSA 标签</Button>
           <RowActions items={['删除']} resource={{ module: 'security', resource: 'project-namespaces', row: r }} />
         </div>
       ),
@@ -321,6 +345,15 @@ export function ProjectNamespaces() {
           <div className="muted" style={{ fontSize: 12 }}>
             目标 Project 已设置 ResourceQuota 时，按 Rancher 语义不允许移入；请先清理目标 Project 的总配额。
           </div>
+        </Form>
+      </Modal>
+      <Modal title="设置命名空间 PSA 标签" open={Boolean(psaRow)} onCancel={() => setPsaRow(null)} onOk={submitPSA} confirmLoading={psaSaving} okText="写入标签" cancelText="取消" destroyOnClose>
+        <Form form={psaForm} layout="vertical" style={{ marginTop: 12 }}>
+          <Form.Item label="命名空间"><span className="mono">{psaRow?.cluster}/{psaRow?.namespace}</span></Form.Item>
+          <Form.Item label="Enforce" name="enforce" rules={[{ required: true, message: '请选择级别' }]}><Select options={['privileged', 'baseline', 'restricted'].map((x) => ({ label: x, value: x }))} /></Form.Item>
+          <Form.Item label="Enforce 版本" name="enforceVersion"><Input placeholder="latest 或 v1.30" /></Form.Item>
+          <Form.Item label="Audit" name="audit"><Select allowClear options={['privileged', 'baseline', 'restricted'].map((x) => ({ label: x, value: x }))} /></Form.Item>
+          <Form.Item label="Warn" name="warn"><Select allowClear options={['privileged', 'baseline', 'restricted'].map((x) => ({ label: x, value: x }))} /></Form.Item>
         </Form>
       </Modal>
     </>

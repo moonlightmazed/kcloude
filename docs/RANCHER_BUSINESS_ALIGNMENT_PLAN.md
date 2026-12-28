@@ -22,7 +22,7 @@
 | 2 | P0+ 清单刷新 | 完成 |
 | 3 | P5 可观测性与通知（续） | 代码基本完成，待修正、验收、收尾 |
 | 4 | P4b 应用/GitOps 收尾与独有功能改造 | 完成（OrbStack 真实验收通过） |
-| 5 | P6 备份、CIS、PSA、运维安全 | 待开始 |
+| 5 | P6 备份、CIS、PSA、运维安全 | 完成（OrbStack 真实验收通过） |
 | 6 | P8 集群供给（RKE2/K3s） | 待开始，先出设计稿 |
 | 7 | P9 托管集群与集群驱动 | 待开始 |
 | 8 | P10 集群工具与默认仓库 | 待开始 |
@@ -37,6 +37,15 @@
 - 4.5 Catalog/Helm：仓库 `enabled`/`refreshInterval`/`exponentialBackOffValues`/`serviceAccount`、enable/disable、定时刷新与退避、默认仓库 seed；Helm 安装/升级/卸载/回滚选项、多 chart、Project 命名空间绑定与条件等待、Project 视图；auth 新增 Project 内部接口。
 - 4.6 集群删除清理：fleet 新增 `InternalOnly` 占位资源与 `ClusterCleanup` 钩子，新增 `fleet_cleanup_tasks` 表与 reconcile 循环。
 - 质量门禁：`scripts/build-all.sh`、`scripts/test-all.sh`、`kcloude-web npm run build` 通过；OrbStack 真实验收（metrics-server、第二临时集群、Fleet 安装/卸载、Token 续期、Helm 选项/Project 视图、权限矩阵）通过，验收记录见 `docs/superpowers/plans/2026-12-28-p4b-execution-plan.md` §8.2。验收期间修复 11 项问题（Fleet apiServerURL/CA、Agent 上报地址、注册状态并发、发布单 revision 等待、Helm projectId/releaseName/labels、集群同步 Helm 仓库、cluster-member logging 权限、Fleet 清理不可达落库、Fleet 卸载 finalizer），并补充验证 Catalog 定时刷新、Helm upgrade 自动安装、Agent-only 空状态重试补注册；新增已有库迁移脚本 `backend/deploy/mysql/migrations/20261228_p4b.sql`。临时资源已清理；metrics-server 保留，Fleet 已卸载。
+
+### P6 实施进度（2026-12-28）
+
+- 5.1 平台备份：`ops` 新增 `resource-sets`、`platform-backups`、`platform-restores`、`platform-backups/:id/files`、`storage/browse`、`runNow`；内置 `kcloude-full`（全部表 + 设置 + 密钥材料 + 认证配置）；本地目录与 S3（SigV4）存储；AES-256-GCM 加密；按 `retentionCount` 保留；任务落库 `ops_platform_backup_jobs`；恢复支持 `prune`、`ignoreErrors`、`encryptionSecretName`，恢复期间网关对非 GET 返回 503；新增 `ops_resource_sets`、`ops_platform_backups`、`ops_platform_backup_jobs`、`ops_platform_restores` 表。
+- 5.2 CIS：`ops` 新增 `scan-profiles`、`cluster-scans`、`scan-reports`、`scan-benchmarks`、`scan-benchmarks/custom`、`cis/install`；安装 `rancher-cis-benchmark-crd`/`rancher-cis-benchmark` chart（默认开启告警、写入集群名）；标准 Benchmark 映射 `cis.cattle.io/v1` CR 并同步状态/报告；自定义 `kcloude-inspection`/`kcloude-security` 由平台执行器产出同结构报告；报告下载动作；未安装 CIS chart 或未安装 Monitoring 且配置告警规则时返回 412；删除 `/api/ops/inspections*`、`/api/security/checks*`、`/api/security/scan` 与 `security_checks`/`ops_inspections` 表。
+- 5.3 PSA：`cluster` 新增 `psa-templates`（内置 `kcloude-privileged`/`kcloude-restricted`、校验、被引用删除 409）；集群字段 `defaultPodSecurityAdmissionConfigurationTemplateName`；`auth` 新增 `POST /api/security/project-namespaces/:id/psa`（`namespaces updatepsa`，仅 admin/cluster-owner/cluster-admin，写 Namespace 标签并审计）；新命名空间绑定与 30 秒 reconcile 自动补齐标签，跳过系统命名空间且不覆盖已有 PSA 标签。
+- 5.4 卷备份：`ops` 的 `backups` 改为 `retentionCount`（默认 10）、`conditions`/`lastSnapshotTs`/`nextSnapshotAt`/`observedGeneration`；任务落库 `ops_backup_jobs`；`restore` 支持 `batch`/`targetNamespace` 并使用调用者身份。
+- 5.5 证书：`cluster` 新增 `GET /api/cluster/clusters/:id/certificates`、`GET /api/cluster/certificates`；解析 `kubernetes.io/tls` Secret；6 小时巡检写 `CertificatesExpiring` 条件（启动首次失败重试）。
+- 质量门禁：`scripts/build-all.sh`、`scripts/test-all.sh`、`kcloude-web npm run build` 通过；OrbStack 真实验收通过（平台备份本地/S3/加密/保留/恢复/维护 503/Stalled、CIS 标准与自定义扫描/周期/保留/告警、PSA 拦截/403/409、证书到期与条件、旧入口 404）。验收期间修复 8 项问题（Helm history not found、全量 ResourceSet 选择器、PSA 系统命名空间与手工标签、证书首次巡检竞态、CIS 报告保留同步、CIS 412 前置校验、chart 告警开关、CRUD 412 映射）。新增迁移 `backend/deploy/mysql/migrations/20261228_p6.sql`。环境限制：MinIO 镜像源 403，S3 验收用本地 S3 兼容服务；OrbStack provider 不被 CIS operator 识别，验收时加节点标签模拟 minikube；OrbStack 无 VolumeSnapshot CRD，真实卷快照未验收。
 
 ### 旧矩阵的重新定级
 
@@ -712,6 +721,8 @@ P2 已按已确认的单活 Agent、平台代理 kubeconfig、一次性注册 To
 5. 日志/告警/事件受 RBAC 和 Project 范围约束。
 
 ## 9. P6：备份、CIS、Pod Security、运维安全
+
+> 2026-12-28：P6 已按 `docs/superpowers/plans/2026-12-27-remaining-execution-plan.md` §5 完成并通过 OrbStack 真实验收，实施与验收记录见上文「P6 实施进度」。本节保留 P0 时期的原始范围描述。
 
 ### 9.1 目标
 

@@ -57,7 +57,6 @@ func cleanupAuthCluster(ctx context.Context, conn *sql.DB, cluster string) (int6
 		{"security_project_namespaces", "cluster"},
 		{"security_project_quotas", "cluster"},
 		{"security_projects", "cluster"},
-		{"security_checks", "target"},
 	} {
 		n, err := deleteAuthClusterRows(ctx, conn, target.table, target.field, cluster)
 		if err != nil {

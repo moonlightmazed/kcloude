@@ -268,6 +268,7 @@ func projectNamespaceResource() *crud.Resource {
 		},
 		Actions: map[string]crud.ActionFunc{
 			"move": projectNamespaceMoveAction,
+			"psa":  projectNamespacePSAAction,
 		},
 	}
 }
@@ -833,6 +834,7 @@ func setProjectNamespaceAssignment(ctx context.Context, cluster, namespace strin
 	if err != nil {
 		return fmt.Errorf("同步命名空间 %s Project 归属失败: %w", namespace, err)
 	}
+	applyClusterPSADefaultBestEffort(ctx, cluster, namespace)
 	return nil
 }
 

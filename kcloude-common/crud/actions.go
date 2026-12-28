@@ -262,6 +262,15 @@ func (rg *Registry) Action(ctx context.Context, c *app.RequestContext) {
 		if strings.Contains(err.Error(), "不可用") || strings.Contains(err.Error(), "暂不可用") {
 			status = http.StatusServiceUnavailable
 		}
+		if _, ok := err.(*ForbiddenError); ok {
+			status = http.StatusForbidden
+		}
+		if _, ok := err.(*ConflictError); ok {
+			status = http.StatusConflict
+		}
+		if _, ok := err.(*PreconditionFailedError); ok {
+			status = http.StatusPreconditionFailed
+		}
 		response.Fail(c, status, err.Error())
 		return
 	}

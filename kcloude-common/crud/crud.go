@@ -50,6 +50,27 @@ type ListResult struct {
 	Total int64            `json:"total"`
 }
 
+// ConflictError 表示资源状态冲突（例如被引用不可删除），HTTP 层映射为 409。
+type ConflictError struct {
+	Message string
+}
+
+func (e *ConflictError) Error() string { return e.Message }
+
+// ForbiddenError 表示调用者无权执行该动作，HTTP 层映射为 403。
+type ForbiddenError struct {
+	Message string
+}
+
+func (e *ForbiddenError) Error() string { return e.Message }
+
+// PreconditionFailedError 表示缺少前置依赖或前置条件不满足，HTTP 层映射为 412。
+type PreconditionFailedError struct {
+	Message string
+}
+
+func (e *PreconditionFailedError) Error() string { return e.Message }
+
 // Resource 描述一个可做增删改查的资源（对应前端一张列表）。
 type Resource struct {
 	Name      string   // 路由名，例如 clusters
@@ -821,7 +842,14 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 	}
 	if r.ValidateCreate != nil {
 		if err := r.ValidateCreate(ctx, rg.db, body); err != nil {
-			response.Fail(c, http.StatusBadRequest, err.Error())
+			status := http.StatusBadRequest
+			if _, ok := err.(*ConflictError); ok {
+				status = http.StatusConflict
+			}
+			if _, ok := err.(*PreconditionFailedError); ok {
+				status = http.StatusPreconditionFailed
+			}
+			response.Fail(c, status, err.Error())
 			return
 		}
 	}
@@ -833,6 +861,12 @@ func (rg *Registry) Create(ctx context.Context, c *app.RequestContext) {
 			status := http.StatusBadRequest
 			if strings.Contains(err.Error(), "暂不可用") {
 				status = http.StatusServiceUnavailable
+			}
+			if _, ok := err.(*ConflictError); ok {
+				status = http.StatusConflict
+			}
+			if _, ok := err.(*PreconditionFailedError); ok {
+				status = http.StatusPreconditionFailed
 			}
 			response.Fail(c, status, err.Error())
 			return
@@ -935,7 +969,14 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 	ctx = middleware.WithIdentityGroups(ctx, string(c.GetHeader(middleware.HeaderAuthUser)), middleware.RolesFromRequest(c), middleware.GroupsFromRequest(c))
 	if r.ValidateUpdate != nil {
 		if err := r.ValidateUpdate(ctx, rg.db, id, current, body); err != nil {
-			response.Fail(c, http.StatusBadRequest, err.Error())
+			status := http.StatusBadRequest
+			if _, ok := err.(*ConflictError); ok {
+				status = http.StatusConflict
+			}
+			if _, ok := err.(*PreconditionFailedError); ok {
+				status = http.StatusPreconditionFailed
+			}
+			response.Fail(c, status, err.Error())
 			return
 		}
 	}
@@ -947,6 +988,12 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 			status := http.StatusBadRequest
 			if strings.Contains(err.Error(), "暂不可用") {
 				status = http.StatusServiceUnavailable
+			}
+			if _, ok := err.(*ConflictError); ok {
+				status = http.StatusConflict
+			}
+			if _, ok := err.(*PreconditionFailedError); ok {
+				status = http.StatusPreconditionFailed
 			}
 			response.Fail(c, status, err.Error())
 			return
@@ -1031,6 +1078,9 @@ func (rg *Registry) Delete(ctx context.Context, c *app.RequestContext) {
 					status := http.StatusBadRequest
 					if strings.Contains(err.Error(), "暂不可用") {
 						status = http.StatusServiceUnavailable
+					}
+					if _, ok := err.(*ConflictError); ok {
+						status = http.StatusConflict
 					}
 					response.Fail(c, status, err.Error())
 					return

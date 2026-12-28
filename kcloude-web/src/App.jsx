@@ -14,7 +14,7 @@ import { PersistentVolumeInventory, SnapshotClasses } from './pages/storage_live
 import { Configs, Autoscaling } from './pages/config.jsx'
 import { ConfigPolicies } from './pages/config_policies.jsx'
 import { ProjectCredentials } from './pages/project_credentials.jsx'
-import { Users, Tenants, AuditLogs, SecurityChecks } from './pages/security.jsx'
+import { Users, Tenants, AuditLogs } from './pages/security.jsx'
 import {
   RoleTemplates,
   GlobalRoles,
@@ -36,7 +36,8 @@ import {
   Logs,
   EventsCenter,
 } from './pages/observability.jsx'
-import { Backup, Inspection } from './pages/ops.jsx'
+import { Backup } from './pages/ops.jsx'
+import { PlatformBackup, ClusterScan, Certificates, PSATemplates } from './pages/p6.jsx'
 import { Releases } from './pages/delivery.jsx'
 import { Fleet } from './pages/fleet.jsx'
 import { Billing, Tickets } from './pages/operation.jsx'
@@ -97,7 +98,6 @@ export default function App() {
         <Route path="/security/project-namespaces" element={<ProjectNamespaces />} />
         <Route path="/security/project-quotas" element={<ProjectQuotas />} />
         <Route path="/security/audit" element={<AuditLogs />} />
-        <Route path="/security/checks" element={<SecurityChecks />} />
         <Route path="/observability/monitoring" element={<Monitoring />} />
         <Route path="/observability/alerts" element={<AlertRules />} />
         <Route path="/observability/alertmanager" element={<Alertmanager />} />
@@ -107,7 +107,10 @@ export default function App() {
         <Route path="/observability/logs" element={<Logs />} />
         <Route path="/observability/k8s-events" element={<EventsCenter />} />
         <Route path="/ops/backup" element={<Backup />} />
-        <Route path="/ops/inspection" element={<Inspection />} />
+        <Route path="/ops/platform-backup" element={<PlatformBackup />} />
+        <Route path="/ops/cluster-scan" element={<ClusterScan />} />
+        <Route path="/cluster/certificates" element={<Certificates />} />
+        <Route path="/security/psa-templates" element={<PSATemplates />} />
         <Route path="/delivery/fleet" element={<Fleet />} />
         <Route path="/delivery/releases" element={<Releases />} />
         <Route path="/billing" element={<Billing />} />

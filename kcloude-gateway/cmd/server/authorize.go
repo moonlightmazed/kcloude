@@ -26,18 +26,20 @@ const StatusMFARequired = auth.StatusMFARequired
 // readOnlyPostActions 走 POST 但只读取信息的动作，允许非管理员调用。
 // 有副作用或可能暴露敏感内容的动作（terminal/values/diff 等）不在此列，需要对应模块的写权限。
 var readOnlyPostActions = map[string]bool{
-	"yaml":         true,
-	"logs":         true,
-	"events":       true,
-	"history":      true,
-	"test":         true,
-	"report":       true,
-	"related-logs": true,
-	"tls":          true,
-	"selfcheck":    true,
-	"data":         true,
-	"references":   true,
-	"info":         true,
+	"yaml":                 true,
+	"logs":                 true,
+	"events":               true,
+	"history":              true,
+	"test":                 true,
+	"report":               true,
+	"related-logs":         true,
+	"tls":                  true,
+	"selfcheck":            true,
+	"data":                 true,
+	"references":           true,
+	"info":                 true,
+	"downloadLatestReport": true,
+	"downloadAllReports":   true,
 }
 
 // developerWritePrefixes 是 developer 角色允许写的业务模块。
@@ -55,10 +57,10 @@ var adminOnlyReadPrefixes = []string{
 	"/api/security/users",
 	"/api/security/roles",
 	"/api/security/tenants",
-	"/api/security/checks",
 	"/api/system/tokens",
 	"/api/system/webhook-config",
 	"/api/system/settings/",
+	"/api/cluster/certificates",
 }
 
 func hasAnyRole(u *common.UserInfo, names ...string) bool {
@@ -209,6 +211,9 @@ func isClusterScopedPath(path string) bool {
 		return resource == "nodes" || resource == "ops"
 	}
 	if module == "workload" && resource == "catalog-repos" {
+		return false
+	}
+	if module == "ops" && (resource == "resource-sets" || resource == "platform-backups" || resource == "platform-restores") {
 		return false
 	}
 	switch module {

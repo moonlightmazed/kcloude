@@ -396,17 +396,6 @@ var resources = []*crud.Resource{
 			return crud.ListResult{Rows: rows, Total: total}, true, nil
 		},
 	},
-	{
-		Name:      "checks",
-		Table:     "security_checks",
-		NameField: "item",
-		Search:    []string{"category", "item", "target", "severity", "status", "finding"},
-		Filter:    []string{"category", "severity", "status"},
-		Sort:      []string{"category", "item", "severity"},
-		// 检查项按目标集群归属：集群受限用户只看到自己集群的结果，删除集群时随集群一并清理。
-		ClusterScoped: true,
-		ClusterField:  "target",
-	},
 }
 
 // ensureAdminRemains 保证删除用户后平台至少还有一个启用的管理员账号。
@@ -991,16 +980,6 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		}
 		invalidateUsers(ctx)
 		response.OK(c, publicProfile(data))
-	})
-	h.POST("/api/security/scan", func(ctx context.Context, c *app.RequestContext) {
-		res, err := runSecurityScan(ctx, conn)
-		if err != nil {
-			response.Fail(c, http.StatusBadRequest, "安全扫描失败: "+err.Error())
-			logger.Printf("[security] scan: %v", err)
-			return
-		}
-		cacheClient.Bump(ctx, "kcloudde:crud:security_checks:ver")
-		response.OK(c, res)
 	})
 	h.GET("/api/security/auth-settings", func(ctx context.Context, c *app.RequestContext) {
 		response.OK(c, map[string]any{

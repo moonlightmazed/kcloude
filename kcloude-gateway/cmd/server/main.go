@@ -96,7 +96,7 @@ func main() {
 	h.POST("/api/auth/saml/:provider/acs", gw.proxy)
 	h.GET("/api/overview", middleware.Auth(gw.verifyToken), gw.authorize, gw.overview)
 	h.GET("/api/overview/metrics", middleware.Auth(gw.verifyToken), gw.authorize, gw.metrics)
-	h.NoRoute(middleware.Auth(gw.verifyToken), gw.authorize, gw.proxy)
+	h.NoRoute(middleware.Auth(gw.verifyToken), gw.maintenance, gw.authorize, gw.proxy)
 
 	logger.Printf("[gateway] HTTP 网关启动: %s", addr)
 	h.Spin()

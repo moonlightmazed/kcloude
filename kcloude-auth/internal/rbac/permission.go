@@ -10,6 +10,7 @@ var readOnlyPostActions = map[string]bool{
 	"report": true, "related-logs": true, "tls": true, "selfcheck": true,
 	"data": true, "diff": true, "values": true,
 	"references": true, "info": true,
+	"downloadLatestReport": true, "downloadAllReports": true,
 }
 
 var destructiveActions = map[string]bool{
@@ -29,7 +30,7 @@ var resourceAlias = map[string]string{
 	"persistent-volumes": "persistentvolumes", "snapshot-classes": "snapshotclasses",
 	"configmaps": "configmaps", "secrets": "secrets", "hpas": "horizontalpodautoscalers",
 	"project-resources": "projectresources", "serviceaccounts": "serviceaccounts",
-	"users": "users", "roles": "roles", "audit-logs": "auditlogs", "checks": "securitychecks",
+	"users": "users", "roles": "roles", "audit-logs": "auditlogs",
 	"tenants":        "tenants",
 	"role-templates": "roletemplates", "global-roles": "globalroles",
 	"global-role-bindings":           "globalrolebindings",
@@ -39,7 +40,11 @@ var resourceAlias = map[string]string{
 	"auth-configs": "authconfigs", "principals": "principals",
 	"groups": "groups", "group-members": "groupmembers",
 	"alert-events": "alerts", "logs": "logs",
-	"backups": "backups", "inspections": "inspections",
+	"backups": "backups", "resource-sets": "resourcesets",
+	"platform-backups": "platformbackups", "platform-restores": "platformrestores",
+	"cluster-scans": "clusterscans", "scan-profiles": "scanprofiles",
+	"scan-benchmarks": "scanbenchmarks", "scan-reports": "scanreports",
+	"psa-templates": "psatemplates", "certificates": "certificates",
 	"releases":  "releases",
 	"cost-rows": "costrows", "invoices": "invoices", "tickets": "tickets",
 	"settings": "settings", "tokens": "tokens", "webhook-config": "notifications", "license": "license",
@@ -106,13 +111,19 @@ func PermissionForRequest(method, path string) permission {
 			return permission{Resource: parts[5], Verb: methodVerb(method, len(parts) >= 7, false, parts), Scope: ScopeProject}
 		}
 	}
+	if method == http.MethodPost && strings.HasPrefix(path, "/api/security/project-namespaces/") && strings.HasSuffix(path, "/psa") {
+		return permission{Resource: "namespaces", Verb: "updatepsa", Scope: ScopeProject}
+	}
+	if method == http.MethodGet && strings.HasPrefix(path, "/api/cluster/clusters/") && strings.HasSuffix(path, "/certificates") {
+		return permission{Resource: "certificates", Verb: "get", Scope: ScopeCluster}
+	}
 	switch path {
 	case "/api/security/profile":
 		return permission{Resource: "profile", Verb: methodVerbSelf(method), Scope: ScopeSelf}
 	case "/api/security/auth-settings":
 		return permission{Resource: "authsettings", Verb: "get", Scope: ScopeGlobal}
-	case "/api/security/scan":
-		return permission{Resource: "securitychecks", Verb: "create", Scope: ScopeCluster}
+	case "/api/cluster/certificates":
+		return permission{Resource: "certificates", Verb: "get", Scope: ScopeGlobal}
 	case "/api/cluster/import-kubeconfig":
 		return permission{Resource: "clusters", Verb: "create", Scope: ScopeGlobal}
 	case "/api/cluster/import":
@@ -286,7 +297,7 @@ func resourceScope(module, rawResource, resource string) string {
 		if rawResource == "clusters" {
 			return ScopeCluster
 		}
-		if rawResource == "import-kubeconfig" {
+		if rawResource == "import-kubeconfig" || rawResource == "psa-templates" || rawResource == "certificates" {
 			return ScopeGlobal
 		}
 		return ScopeCluster
@@ -294,7 +305,7 @@ func resourceScope(module, rawResource, resource string) string {
 		switch rawResource {
 		case "project-namespaces", "project-quotas", "project-role-template-bindings":
 			return ScopeProject
-		case "projects", "checks":
+		case "projects":
 			return ScopeCluster
 		default:
 			return ScopeGlobal
@@ -312,6 +323,9 @@ func resourceScope(module, rawResource, resource string) string {
 	case "ops":
 		if rawResource == "backups" {
 			return ScopeProject
+		}
+		if rawResource == "resource-sets" || rawResource == "platform-backups" || rawResource == "platform-restores" {
+			return ScopeGlobal
 		}
 		return ScopeCluster
 	case "delivery":

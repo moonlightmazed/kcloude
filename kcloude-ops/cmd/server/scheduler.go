@@ -17,7 +17,7 @@ import (
 // schedulerInterval 是定时任务的检查间隔。
 const schedulerInterval = 30 * time.Second
 
-func startInspectionScheduler(conn *sql.DB, cacheClient *cache.Client) {
+func startBackupScheduler(conn *sql.DB, cacheClient *cache.Client) {
 	go func() {
 		ticker := time.NewTicker(schedulerInterval)
 		defer ticker.Stop()
@@ -27,11 +27,10 @@ func startInspectionScheduler(conn *sql.DB, cacheClient *cache.Client) {
 		for now := range ticker.C {
 			since := lastCheck
 			lastCheck = time.Now()
-			runDueInspections(now, since, conn, cacheClient)
 			runDueBackups(now, since, conn, cacheClient)
 		}
 	}()
-	logger.Printf("[ops] 巡检与备份定时调度已启动，检查间隔 %s", schedulerInterval)
+	logger.Printf("[ops] 卷快照备份定时调度已启动，检查间隔 %s", schedulerInterval)
 }
 
 func loadScheduledRecords(ctx context.Context, conn *sql.DB, table string) ([]struct {
@@ -70,47 +69,6 @@ func isScheduleDue(schedule string, since, now time.Time) bool {
 		return false
 	}
 	return !spec.Next(since).After(now)
-}
-
-func runDueInspections(now, since time.Time, conn *sql.DB, cacheClient *cache.Client) {
-	records, err := loadScheduledRecords(context.Background(), conn, "ops_inspections")
-	if err != nil {
-		logger.Printf("[ops] 读取巡检任务失败: %v", err)
-		return
-	}
-	for _, r := range records {
-		schedule := strings.TrimSpace(fmt.Sprint(r.data["schedule"]))
-		if schedule == "" || schedule == "<nil>" {
-			continue
-		}
-		if _, err := cron.ParseStandard(schedule); err != nil {
-			logger.Printf("[ops] 巡检任务 %d 调度表达式无效 %q: %v", r.id, schedule, err)
-			continue
-		}
-		if !isScheduleDue(schedule, since, now) {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		updated, lines, err := performInspection(ctx, r.data)
-		cancel()
-		if err != nil {
-			logger.Printf("[ops] 定时巡检任务 %d 执行失败: %v", r.id, err)
-			continue
-		}
-		raw, err := json.Marshal(updated)
-		if err != nil {
-			continue
-		}
-		name := fmt.Sprint(updated["name"])
-		if _, err := conn.ExecContext(context.Background(), "UPDATE `ops_inspections` SET name = ?, data = ? WHERE id = ?", name, raw, r.id); err != nil {
-			logger.Printf("[ops] 保存定时巡检结果失败 id=%d: %v", r.id, err)
-			continue
-		}
-		if cacheClient != nil {
-			cacheClient.Bump(context.Background(), "kcloudde:crud:ops_inspections:ver")
-		}
-		logger.Printf("[ops] 定时巡检任务 %s 执行完成: %v", name, lines)
-	}
 }
 
 func runDueBackups(now, since time.Time, conn *sql.DB, cacheClient *cache.Client) {

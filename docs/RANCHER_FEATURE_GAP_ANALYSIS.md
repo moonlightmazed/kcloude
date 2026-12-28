@@ -11,7 +11,7 @@
 
 ## 1. 结论摘要
 
-矩阵共 192 行：已实现 47、部分实现 54、缺失 58、逻辑不同 11、Kcloude 独有 8、不纳入 14。主要结论：
+矩阵共 192 行：已实现 54、部分实现 54、缺失 51、逻辑不同 11、Kcloude 独有 8、不纳入 14（2026-12-28 P6 验收后更新）。主要结论：
 
 1. **P1–P4 的完成声明基本属实**。静态复核 34 项：22 项确认、11 项部分属实、1 项不属实（过期 Token 清理任务不存在）。没有发现「接口返回成功但什么都没做」的接口，但有几处潜伏的只写数据库分支和名不副实的动作（§10）。
 2. **新增范围全部缺失**：集群创建（L）、托管集群与集群驱动（M）、集群工具（O）、Rancher Backups、CIS Benchmark、PSA 模板、Support Bundle、Feature Flag 机制、KDM。
@@ -125,7 +125,7 @@
 | C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default`（只放行同项目与 System 项目）；P5 起 Monitoring / Logging 命名空间归入 System 项目（`helm.go` `ensureStackNamespace`），否则 Prometheus 抓不到、Alertmanager 投不到项目内目标。Rancher 的集群级 `enableNetworkPolicy` 开关仍待 P9 | implemented | 开关随集群模型补 | OrbStack | — |
 | C09 | Namespace 删除保护 | webhook `core/v1/namespace/deleteNamespace` | 系统 Namespace 保护已有 | partial | 按规则补齐删除场景 | 单测 | P7 |
 | C10 | Namespace 资源请求限制校验 | webhook `core/v1/namespace/requestlimits` | 托管配额写入保护已有 | partial | request ≤ limit、项目配额内校验 | 单测 | P7 |
-| C11 | PSA 标签修改权限 | webhook `core/v1/namespace/psalabels` | 缺失 | missing | 随 I03 实现 | 单测 | P6 |
+| C11 | PSA 标签修改权限 | webhook `core/v1/namespace/psalabels` | P6 已实现：网关 `namespaces updatepsa` 特例 + `POST /api/security/project-namespaces/:id/psa`，仅 admin/cluster-owner/cluster-admin，写 Namespace 标签并审计；非 owner 403 实测通过 | implemented | — | OrbStack | P6 |
 | C12 | Project 删除（级联 Namespace 选项） | `norman/customization/project`、webhook `project` | 内置 Project 禁删 | partial | 级联删除选项 | OrbStack | P7 |
 
 ### 5.4 D 导入集群与集群管理
@@ -198,7 +198,7 @@
 | F14 | PDB/LimitRange/ResourceQuota/CRD 动态资源 | Steve 通用资源 | 已实现 | implemented | — | OrbStack | — |
 | F15 | ServiceAccount、Certificate、Registry、BasicAuth/SSH | `project.cattle.io/v3` | 已实现 | implemented | — | OrbStack | — |
 | F16 | Ingress 主机名自动生成 | `managementagent/ingresshostgen` | 无 | different | 空 host 时的生成规则 | 单测 | P7 |
-| F17 | 集群证书视图与到期 | `norman/store/cert`、`managementuser/certsexpiration` | 缺失 | missing | 见 I07 | OrbStack | P6 |
+| F17 | 集群证书视图与到期 | `norman/store/cert`、`managementuser/certsexpiration` | P6 已实现：`GET /api/cluster/clusters/:id/certificates` 与 `GET /api/cluster/certificates` 解析 TLS Secret；6 小时巡检写 `CertificatesExpiring` 条件；OrbStack 10 天自签证书实测 | implemented | — | OrbStack | P6 |
 | F18 | CRD 对象本身的增删改查 | `norman/store/crd` | 通用资源页可浏览，不能管理 CRD | partial | CRD 管理入口 | OrbStack | P7 |
 | F19 | API Service 状态视图 | `norman/store/apiservice`、`dashboard/apiservice` | 缺失 | missing | 状态列表 | OrbStack | P7 |
 | F20 | OCI 仓库目录 | `norman/customization/oci` | 缺失 | missing | P7 设计前确认用途 | 单测 | P7 |
@@ -234,20 +234,20 @@
 | H10 | 事件中心 | K8s Events | `events_center.go`：admin 全量、项目成员只见自身命名空间、越权 403 实测通过 | implemented | — | OrbStack | — |
 | H11 | 组件卸载安全 | Helm 语义 | 只卸载主 chart release，保留系统命名空间、CRD chart 与用户自定义资源，清理 Kcloude 自建对象；`remove-crds` 只删该 chart 的 CRD（实测：卸载 logging 后 14 个 logging CRD 仅在 remove-crds 后删除，10 个 monitoring CRD 保留） | implemented | — | OrbStack | — |
 | H12 | Grafana 与内置仪表盘 | cattle-dashboards | Grafana 由 chart 安装并带内置仪表盘；入口经网关 `/v1/grafana/<cluster>/` 返回 200；项目成员取票据 403（与 Rancher 一致） | implemented | — | OrbStack | — |
-| H13 | CIS 扫描失败告警 | rancher-cis-benchmark alertingrule | 缺失 | missing | 随 I02 | OrbStack | P6 |
+| H13 | CIS 扫描失败告警 | rancher-cis-benchmark alertingrule | P6 已实现：安装 chart 默认开启 `alerts.enabled`，周期扫描 `scanAlertRule` 生成 `PrometheusRule`（`CISScanHasFailures`/`CISScanHasCompleted`），`Alerted=True`；未安装 Monitoring 返回 412 | implemented | — | OrbStack | P6 |
 | H14 | 应用内用户通知 | `notification_types.go` RancherUserNotification | 缺失 | missing | 通知中心 | OrbStack | P7 |
 
 ### 5.9 I 备份与安全
 
 | ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| I01 | Rancher Backups：Backup（周期/保留/S3/加密）、Restore、ResourceSet | rancher-backup chart、`resources.cattle.io/v1` | 缺失。原矩阵写的 Velero 不是 Rancher 功能 | missing | 平台自身数据的备份恢复 | OrbStack + MinIO | P6 |
-| I02 | CIS Benchmark / ClusterScan（Benchmark、Profile、Report、计划扫描、保留） | rancher-cis-benchmark chart、`cis.cattle.io/v1` | 缺失 | missing | 按 Rancher 模型实现 | OrbStack | P6 |
-| I03 | PSA 配置模板 | `pod_security_types.go`、webhook psa、默认模板 privileged/restricted | 缺失 | missing | 模板 + 集群默认 + Namespace 标签 | OrbStack | P6 |
-| I04 | Kcloude 自定义安全扫描 | 无 | `kcloude-auth/cmd/server/scan.go` | custom-only | 作为自定义 Benchmark 并入（处置表第 6 行） | OrbStack | P6 |
-| I05 | Kcloude 卷快照备份策略 | 无 | `kcloude-ops/backup.go` | custom-only | 只对齐流程层（处置表第 7 行） | OrbStack | P6 |
-| I06 | Kcloude 巡检任务 | 无 | `kcloude-ops/inspect.go` | custom-only | 并入 ClusterScan（处置表第 6 行） | OrbStack | P6 |
-| I07 | 证书到期检查与通知 | `management/certsexpiration`、`managementuser/certsexpiration` | 缺失 | missing | 到期列表与告警 | OrbStack | P6 |
+| I01 | Rancher Backups：Backup（周期/保留/S3/加密）、Restore、ResourceSet | rancher-backup chart、`resources.cattle.io/v1` | P6 已实现：ResourceSet、平台备份（本地/S3、AES-256-GCM、保留份数、任务表）、恢复（prune/维护 503/Stalled）、文件与存储浏览；OrbStack + 本地 S3 兼容服务验收通过（MinIO 镜像源 403，未真实安装 MinIO） | implemented | — | OrbStack + S3 | P6 |
+| I02 | CIS Benchmark / ClusterScan（Benchmark、Profile、Report、计划扫描、保留） | rancher-cis-benchmark chart、`cis.cattle.io/v1` | P6 已实现：安装 chart 复用 operator，Profile/ClusterScan/Report/Benchmark 管理，标准 `cis-1.11` 133 项扫描、周期/保留/告警、报告下载；OrbStack 验收通过（provider 不识别，节点加 minikube 标签模拟） | implemented | — | OrbStack | P6 |
+| I03 | PSA 配置模板 | `pod_security_types.go`、webhook psa、默认模板 privileged/restricted | P6 已实现：模板 CRUD、内置 privileged/restricted、集群默认模板、Namespace 标签动作、自动补齐与 reconcile（跳过系统命名空间、不覆盖手工标签）；restricted 拦截特权 Pod、非 owner 403、被引用删除 409 实测通过 | implemented | — | OrbStack | P6 |
+| I04 | Kcloude 自定义安全扫描 | 无 | P6 已并入 ClusterScan 自定义 Benchmark（`kcloude-security`），删除 `scan.go`、`/api/security/scan` 与 `security_checks` 表；自定义扫描与报告下载实测通过 | custom-only | — | OrbStack | P6 |
+| I05 | Kcloude 卷快照备份策略 | 无 | P6 已对齐流程层：`retentionCount`、`conditions`/`lastSnapshotTs`/`nextSnapshotAt`/`observedGeneration`、`ops_backup_jobs` 任务落库、`restore` 支持 `batch`/`targetNamespace` 与调用者身份；OrbStack 无 VolumeSnapshot CRD，真实快照未验收 | custom-only | — | 单测+未验收 | P6 |
+| I06 | Kcloude 巡检任务 | 无 | P6 已并入 ClusterScan 自定义 Benchmark（`kcloude-inspection`），删除 `inspect.go`、`/api/ops/inspections` 与 `ops_inspections` 表；6 项巡检扫描实测通过 | custom-only | — | OrbStack | P6 |
+| I07 | 证书到期检查与通知 | `management/certsexpiration`、`managementuser/certsexpiration` | P6 已实现到期列表与集群条件 `CertificatesExpiring`；用户通知按计划在 P7 接入 | implemented | 用户通知 P7 | OrbStack | P6 |
 | I08 | RKE1 EtcdBackup | `management/etcdbackup` | 不适用 | not-applicable | — | — | — |
 | I09 | 密钥加密轮换与 KMS | `rke.cattle.io/v1` EncryptionKeyRotation | 缺失 | missing | 见 L13 | 单测+未验收 | P8 |
 
@@ -565,6 +565,7 @@ Kcloude：
 - P5 已在 OrbStack 上完成真实验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 8.0）：H01–H12 均为 implemented；H07 的企业微信 / Slack / PagerDuty 渠道未端到端验证。
 - 组件卸载不再删除系统命名空间：只卸载主 chart，保留 CRD 与用户自定义资源（H11）。
 - 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关（P9）；`cluster-member` 的 `logs` / `logginginstances` 只读权限已在 P4b 补齐。
+- P6 已在 OrbStack 上完成真实验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md`「P6 实施进度」）：C11、F17、H13、I01、I02、I03、I07 更新为 implemented；I04、I06 并入自定义 Benchmark；I05 流程层已对齐，真实 VolumeSnapshot 因 OrbStack 无 snapshot CRD 未验收。
 
 ## 12. 外部依赖与验收边界
 

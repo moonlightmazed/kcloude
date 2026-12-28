@@ -14,7 +14,7 @@ var projectResources = []string{
 	"endpoints", "events", "k8sresources", "releases", "prometheusrules", "alerts", "logs",
 	"monitoringqueries", "servicemonitors", "podmonitors", "alertmanagerconfigs", "alertmanagersilences",
 	"loggingflows", "loggingoutputs",
-	"projectresources", "backups", "inspections", "costrows", "invoices", "tickets", "projectroletemplatebindings",
+	"projectresources", "backups", "costrows", "invoices", "tickets", "projectroletemplatebindings",
 	"namespaces", "resourcequotas", "projects", "workloadyaml", "ingresscontrollers",
 }
 
@@ -29,6 +29,7 @@ var clusterResources = []string{
 	"clusters", "nodes", "clusterops", "projects", "namespaces", "resourcequotas",
 	"clusterroletemplatebindings", "projectroletemplatebindings", "persistentvolumes",
 	"storageclasses", "snapshotclasses", "ingressclasses",
+	"clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates",
 }
 
 var businessResources = append(append([]string{}, projectResources...), clusterResources...)
@@ -37,7 +38,7 @@ var globalManagementResources = []string{
 	"users", "roles", "roletemplates", "globalroles", "globalrolebindings",
 	"tenants", "authconfigs", "principals", "groups", "groupmembers",
 	"settings", "features", "tokens", "license", "notifications", "auditlogs",
-	"securitychecks", "operations", "overview", "profile", "authsettings", "catalog-repos",
+	"operations", "overview", "profile", "authsettings", "catalog-repos",
 }
 
 func ruleFor(resources []string, verbs []string) Rule {
@@ -140,9 +141,16 @@ func DefaultGlobalRoles() []GlobalRole {
 			DisplayName: "Manage Settings",
 			Description: "管理全局设置和 Feature Flag",
 			Rules: []Rule{
-				ruleFor([]string{"settings", "features"}, allVerbs),
+				ruleFor([]string{"settings", "features", "psatemplates"}, allVerbs),
 			},
 			Builtin: true,
+		},
+		{
+			Name:        "backups-manage",
+			DisplayName: "Manage Backups",
+			Description: "管理平台备份、恢复与 ResourceSet",
+			Rules:       []Rule{ruleFor([]string{"resourcesets", "platformbackups", "platformrestores"}, allVerbs)},
+			Builtin:     true,
 		},
 		{
 			Name:        "catalog-manage",
@@ -227,7 +235,7 @@ func DefaultRoleTemplates() []RoleTemplate {
 			Context:     ContextCluster,
 			Description: "集群成员，可查看集群信息、监控告警与日志，并创建项目",
 			Rules: []Rule{
-				ruleFor([]string{"clusters", "nodes", "clusterops", "projects", "namespaces", "resourcequotas", "clusterroletemplatebindings", "storageclasses", "ingressclasses", "persistentvolumes"}, readVerbs),
+				ruleFor([]string{"clusters", "nodes", "clusterops", "projects", "namespaces", "resourcequotas", "clusterroletemplatebindings", "storageclasses", "ingressclasses", "persistentvolumes", "clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates"}, readVerbs),
 				ruleFor([]string{"projects"}, []string{"create"}),
 				// 下游已映射为 Kubernetes view（含 chart 的 monitoring-view 聚合角色），
 				// 平台层对监控资源同样给只读，写操作仍只有集群所有者可以执行。
@@ -342,7 +350,7 @@ func DefaultRoleTemplates() []RoleTemplate {
 					"limitranges", "endpoints", "events", "releases", "prometheusrules", "alerts", "logs",
 					"monitoringqueries", "servicemonitors", "podmonitors", "alertmanagerconfigs", "alertmanagersilences",
 					"loggingflows", "loggingoutputs",
-					"backups", "inspections", "costrows", "invoices", "tickets", "workloadyaml", "ingresscontrollers",
+					"backups", "costrows", "invoices", "tickets", "workloadyaml", "ingresscontrollers",
 				}, writeVerbs),
 				ruleFor([]string{"projects", "namespaces", "resourcequotas", "projectroletemplatebindings", "persistentvolumes", "storageclasses"}, readVerbs),
 			},

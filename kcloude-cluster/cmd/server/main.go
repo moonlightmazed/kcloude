@@ -69,6 +69,9 @@ var resources = []*crud.Resource{
 			delete(body, "agentStatus")
 			delete(body, "agentLastHeartbeatAt")
 		},
+		ValidateUpdate: func(ctx context.Context, conn *sql.DB, id uint64, current, body map[string]any) error {
+			return validateClusterPSATemplateReference(ctx, conn, body)
+		},
 		BeforeDeleteDB: func(ctx context.Context, conn *sql.DB, id uint64, current map[string]any) error {
 			return cleanupClusterData(ctx, conn, current)
 		},
@@ -160,6 +163,7 @@ var resources = []*crud.Resource{
 			},
 		},
 	},
+	psaTemplateResource(),
 }
 
 type kubeNode struct {
@@ -1968,7 +1972,7 @@ func invalidateResourceCache(c *cache.Client) {
 		"config_configmaps", "config_secrets", "config_hpas",
 		"storage_volumes", "storage_classes", "storage_snapshots",
 		"observability_alert_events", "observability_logs",
-		"ops_backups", "ops_inspections",
+		"ops_backups", "ops_platform_backups", "ops_platform_restores", "ops_cluster_scans", "ops_scan_profiles", "ops_scan_reports", "ops_backup_jobs", "ops_platform_backup_jobs", "ops_scan_benchmarks",
 		"delivery_releases",
 		"operation_cost_rows", "operation_invoices", "operation_tickets",
 	}
@@ -1978,14 +1982,22 @@ func invalidateResourceCache(c *cache.Client) {
 }
 
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
+	clusterDB = conn
 	if err := ensureClusterIdentitySchema(context.Background(), conn); err != nil {
 		return err
 	}
 	if err := ensureRegistrationSchema(context.Background(), conn); err != nil {
 		return err
 	}
+	if err := ensureBuiltinPSATemplates(context.Background(), conn); err != nil {
+		return err
+	}
 	registerClusterFleetInternalRoutes(h, conn)
+	registerPSAInternalRoutes(h, conn)
+	registerCertificateRoutes(h, conn)
 	startFleetRegistrationRetryLoop(conn)
+	startPSAReconcileLoop(conn)
+	startCertificateExpiryLoop(conn)
 	cacheClient := cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0)
 	invalidateClusterCache := func() { invalidateResourceCache(cacheClient) }
 	runtime := &clusterRuntime{conn: conn, registry: clusterAgentRegistry}

@@ -157,6 +157,7 @@ const CLUSTER_SCOPED_MODULES = new Set(['workload', 'network', 'storage', 'confi
 export const isClusterScoped = (module, resource) => {
   if (module === 'workload' && resource === 'catalog-repos') return false
   if (module === 'cluster') return resource === 'nodes' || resource === 'ops'
+  if (module === 'ops' && ['resource-sets', 'platform-backups', 'platform-restores'].includes(resource)) return false
   if (module === 'operation') return resource === 'cost-rows'
   if (module === 'security') return ['projects', 'project-namespaces', 'project-quotas', 'cluster-role-template-bindings', 'project-role-template-bindings'].includes(resource)
   return CLUSTER_SCOPED_MODULES.has(module)

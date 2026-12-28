@@ -18,10 +18,10 @@ gateway（Hertz，8080） ── Kitex RPC ──▶ security（Kitex，8881）
   ├─▶ network        9003   services, ingresses, policies
   ├─▶ storage        9004   volumes, classes, snapshots
   ├─▶ config         9005   configmaps, secrets, hpas
-  ├─▶ security       9006   users, roles, tenants, audit-logs, checks（同时提供 Kitex RPC）
+  ├─▶ security       9006   users, roles, tenants, audit-logs, project-namespaces（同时提供 Kitex RPC）
   ├─▶ observability  9007   monitoring stacks（Monitoring / Logging / Alerting Drivers）、监控资源、alert-events、logs、事件中心
-  ├─▶ ops            9008   backups, inspections
-  ├─▶ delivery       9009   gitops-apps, releases
+  ├─▶ ops            9008   backups, resource-sets, platform-backups, platform-restores, scan-profiles, cluster-scans, scan-reports, scan-benchmarks
+  ├─▶ delivery       9009   releases
   ├─▶ operation      9010   cost-rows, invoices, tickets
   ├─▶ system         9011   settings
   └─▶ fleet          9012   fleet-settings, Fleet CRD 资源与 Workspace RBAC
@@ -265,6 +265,26 @@ docker exec -i kcloudde-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" kclou
 
 `fleet` 服务启动时也会幂等补建 `fleet_cleanup_tasks`；`delivery_gitops_apps` 不再使用，旧数据不迁移。
 
+已有数据库升级到 P6 时执行迁移脚本（新增平台备份、CIS 扫描、PSA 模板表，删除已下线的 `security_checks`、`ops_inspections`）：
+
+```bash
+docker exec -i kcloudde-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" kcloudde' < deploy/mysql/migrations/20261228_p6.sql
+```
+
+P6 相关环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BACKUP_DIR` | `/tmp/kcloude-backups` | 平台备份默认本地目录 |
+| `BACKUP_MANAGEMENT_CLUSTER` | `orbstack` | 读取备份加密 Secret / S3 凭据 Secret 的管理集群 |
+| `BACKUP_SECRET_NAMESPACE` | `default` | 管理集群中 Secret 的默认命名空间；Secret 名也可写成 `namespace/name` |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | 空 | S3 凭据兜底；优先使用 `storageLocation.s3.accessKeySecretName` / `secretKeySecretName` 指向的 Secret |
+| `CIS_CHART_BASE_URL` | `https://charts.rancher.io/assets` | CIS chart 镜像根地址 |
+| `CIS_CHART_VERSION` | `106.9.0+up8.11.0` | CIS chart 版本 |
+| `ALLOW_PRIVATE_WEBHOOKS` | 空 | 本地联调设为 `1`，允许下载 127.0.0.1 上的 CIS chart 镜像 |
+
+平台备份加密 Secret 示例（管理集群 `default` 命名空间，键 `key`）：`kubectl create secret generic backup-encryption --from-literal=key='<32+ 字节随机串>'`。S3 凭据 Secret 示例：`minio-access`（键 `accessKey`）与 `minio-secret`（键 `secretKey`）。
+
 初始化 SQL 不再写入固定管理员口令；清空数据后首次启动安全服务会生成一次性密码：
 
 ```bash
@@ -284,6 +304,7 @@ docker compose -f deploy/docker-compose.yml up -d mysql redis
 - 业务资源写操作支持下游 Kubernetes impersonation，按当前登录用户/组执行真实 K8s RBAC。
 - 租户按绑定集群物化为 Project；Namespace 绑定写入 Rancher 兼容 `field.cattle.io/projectId` 标签；Project 总配额与 Namespace ResourceQuota 支持校验、下发和 `usedLimit` 回写。
 - 支持 Rancher v2.11 的 15 个认证 Provider 配置：OAuth2/OIDC/LDAP/AD/SAML 真实登录、回调、SAML ACS 校验、SAML SLO 注销跳转与响应校验、组同步与手工/周期刷新。
+- P6 运维安全：平台数据备份/恢复（ResourceSet、本地/S3、AES-256-GCM、保留份数、维护模式 503）；CIS Benchmark（安装 rancher-cis-benchmark chart、ClusterScan/Profile/Report/Benchmark、周期扫描与失败告警、自定义巡检/安全扫描）；PSA 模板与 Namespace 标签（restricted 拦截、系统命名空间排除）；TLS 证书到期列表与 `CertificatesExpiring` 条件；卷快照备份流程层（`retentionCount`、任务落库、`batch`/`targetNamespace`）。
 
 后续演进（需要外部基础设施）：
 - 各业务模块逐步接入 Kubernetes informer / watch 实时同步，替代手动导入触发同步；当前已接入的资源动作会通过 client-go 写回真实 K8s 集群。

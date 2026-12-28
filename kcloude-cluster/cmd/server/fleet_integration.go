@@ -335,7 +335,8 @@ func clusterFleetMetadataHandler(conn *sql.DB) app.HandlerFunc {
 			"fleetRegistrationStatus": targetName(cluster["fleetRegistrationStatus"]),
 			"fleetRegistrationError":  targetName(cluster["fleetRegistrationError"]),
 			"fleetClusterName":        targetName(cluster["fleetClusterName"]),
-			"annotations":             annotations,
+			"defaultPodSecurityAdmissionConfigurationTemplateName": targetName(cluster["defaultPodSecurityAdmissionConfigurationTemplateName"]),
+			"annotations": annotations,
 		})
 	}
 }

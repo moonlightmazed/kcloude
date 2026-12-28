@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -36,29 +35,6 @@ const (
 
 // backupJobTimeout 是单个备份任务的执行上限；等待快照就绪最长需要 2 分钟，远超网关对同步请求的 60 秒超时。
 const backupJobTimeout = 10 * time.Minute
-
-// runningBackups 记录正在后台执行的备份任务，避免同一策略被调度器与手动触发重复执行。
-var runningBackups = struct {
-	sync.Mutex
-	m map[uint64]bool
-}{m: map[uint64]bool{}}
-
-// backupJobStart 尝试把备份任务标记为执行中；已有任务在执行时返回 false。
-func backupJobStart(id uint64) bool {
-	runningBackups.Lock()
-	defer runningBackups.Unlock()
-	if runningBackups.m[id] {
-		return false
-	}
-	runningBackups.m[id] = true
-	return true
-}
-
-func backupJobFinish(id uint64) {
-	runningBackups.Lock()
-	delete(runningBackups.m, id)
-	runningBackups.Unlock()
-}
 
 func nextBackupTime(schedule string) string {
 	schedule = strings.TrimSpace(schedule)
@@ -211,6 +187,31 @@ func pruneBackupSnapshots(ctx context.Context, clients *kubeclient.Clients, list
 	return pruned, nil
 }
 
+func pruneBackupSnapshotsByCount(ctx context.Context, clients *kubeclient.Clients, listNamespace, label string, keepCount int) (int, error) {
+	if keepCount < 1 {
+		keepCount = 10
+	}
+	list, err := clients.Dynamic.Resource(snapshotGVR).Namespace(listNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: backupLabel + "=" + label,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("查询备份快照失败: %w", err)
+	}
+	items := append([]unstructured.Unstructured{}, list.Items...)
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].GetCreationTimestamp().Time.After(items[j].GetCreationTimestamp().Time)
+	})
+	pruned := 0
+	for i := keepCount; i < len(items); i++ {
+		item := items[i]
+		if err := clients.Dynamic.Resource(snapshotGVR).Namespace(item.GetNamespace()).Delete(ctx, item.GetName(), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return pruned, fmt.Errorf("删除过期快照 %s/%s 失败: %w", item.GetNamespace(), item.GetName(), err)
+		}
+		pruned++
+	}
+	return pruned, nil
+}
+
 func cloneRecord(data map[string]any) map[string]any {
 	out := map[string]any{}
 	raw, err := json.Marshal(data)
@@ -310,15 +311,16 @@ func performBackup(ctx context.Context, current map[string]any) (map[string]any,
 			return current, nil, fmt.Errorf("备份批次 %s 在等待窗口内未全部就绪（%d/%d）", batch, readyCount, len(created))
 		}
 	}
-	// 按保留期清理旧快照；保留期未配置时不做任何删除。
-	if keepDays := parseRetentionDays(fmt.Sprint(current["retention"])); keepDays > 0 {
-		pruned, err := pruneBackupSnapshots(ctx, clients, namespace, backupLabelValue(name), keepDays)
-		if err != nil {
-			lines = append(lines, "清理过期快照失败: "+err.Error())
-		} else if pruned > 0 {
-			current["lastPruned"] = pruned
-			lines = append(lines, fmt.Sprintf("已按保留策略清理 %d 个超过 %d 天的旧快照", pruned, keepDays))
-		}
+	keepCount := 10
+	if value, ok := crud.Int(current, "retentionCount"); ok && value > 0 {
+		keepCount = value
+	}
+	pruned, err := pruneBackupSnapshotsByCount(ctx, clients, namespace, backupLabelValue(name), keepCount)
+	if err != nil {
+		lines = append(lines, "清理过期快照失败: "+err.Error())
+	} else if pruned > 0 {
+		current["lastPruned"] = pruned
+		lines = append(lines, fmt.Sprintf("已按保留策略清理 %d 个旧快照（保留最新 %d 份）", pruned, keepCount))
 	}
 	snapshots := make([]string, 0, len(created))
 	for _, ref := range created {
@@ -327,10 +329,14 @@ func performBackup(ctx context.Context, current map[string]any) (map[string]any,
 	now := crud.Now()
 	current["lastBackup"] = now
 	current["lastRunAt"] = now
+	current["lastSnapshotTs"] = now
 	current["lastResult"] = "成功"
 	current["size"] = formatGiB(totalBytes)
 	current["nextBackup"] = nextBackupTime(fmt.Sprint(current["schedule"]))
+	current["nextSnapshotAt"] = nextBackupTime(fmt.Sprint(current["schedule"]))
 	current["status"] = "Active"
+	current["conditions"] = []any{map[string]any{"type": "Ready", "status": "True", "reason": "BackupCompleted", "message": "卷快照备份完成"}}
+	current["observedGeneration"] = current["generation"]
 	current["lastSnapshots"] = snapshots
 	current["lastBatch"] = batch
 	lines = append(lines, fmt.Sprintf("备份批次 %s 完成，共 %d 个快照，容量约 %s", batch, len(created), formatGiB(totalBytes)))
@@ -356,19 +362,38 @@ func sanitizeKubeName(s string) string {
 }
 
 // startBackupJob 在后台执行一次备份任务，并在结束时把结果写回策略记录；同一策略同时只允许一个任务。
-// 返回 false 表示该策略已有任务在执行。
+// 任务状态落库到 ops_backup_jobs，进程重启后不会丢失运行中标记。
 func startBackupJob(conn *sql.DB, invalidate func(ctx context.Context, table string), id uint64, data map[string]any) bool {
-	if !backupJobStart(id) {
+	var active int
+	if err := conn.QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM `ops_backup_jobs` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.backupId')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.status')) IN ('Pending','Running')",
+		fmt.Sprint(id),
+	).Scan(&active); err != nil || active > 0 {
+		return false
+	}
+	jobName := fmt.Sprintf("volume-backup-%d-%d", id, time.Now().UnixNano())
+	job := map[string]any{
+		"name": jobName, "backupId": id, "backupName": fmt.Sprint(data["name"]), "status": "Pending",
+		"createdAt": crud.Now(), "startedAt": "", "finishedAt": "", "error": "",
+	}
+	rawJob, _ := json.Marshal(job)
+	if _, err := conn.ExecContext(context.Background(), "INSERT INTO `ops_backup_jobs` (name, data) VALUES (?, ?)", jobName, rawJob); err != nil {
 		return false
 	}
 	record := cloneRecord(data)
 	name := fmt.Sprint(record["name"])
 	record["lastRunAt"] = crud.Now()
 	record["lastResult"] = "执行中"
+	record["status"] = "Reconciling"
+	record["conditions"] = []any{map[string]any{"type": "Reconciling", "status": "True", "reason": "Running", "message": "卷快照备份执行中"}}
 	go func() {
-		defer backupJobFinish(id)
 		ctx, cancel := context.WithTimeout(context.Background(), backupJobTimeout)
 		defer cancel()
+		job["status"] = "Running"
+		job["startedAt"] = crud.Now()
+		if raw, err := json.Marshal(job); err == nil {
+			_, _ = conn.ExecContext(context.Background(), "UPDATE `ops_backup_jobs` SET data = ? WHERE name = ?", raw, jobName)
+		}
 		updated, lines, err := performBackup(ctx, record)
 		saveCtx, saveCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer saveCancel()
@@ -376,16 +401,23 @@ func startBackupJob(conn *sql.DB, invalidate func(ctx context.Context, table str
 			logger.Printf("[ops] 备份任务 %s 执行失败: %v", name, err)
 			updated["lastRunAt"] = crud.Now()
 			updated["lastResult"] = "失败: " + err.Error()
+			updated["status"] = "Stalled"
+			updated["conditions"] = []any{map[string]any{"type": "Ready", "status": "False", "reason": "BackupFailed", "message": err.Error()}}
+			job["status"] = "Failed"
+			job["error"] = err.Error()
 		} else {
 			logger.Printf("[ops] 备份任务 %s 执行完成: %v", name, lines)
+			job["status"] = "Done"
 		}
+		job["finishedAt"] = crud.Now()
 		raw, marshalErr := json.Marshal(updated)
-		if marshalErr != nil {
-			return
+		if marshalErr == nil {
+			if _, dbErr := conn.ExecContext(saveCtx, "UPDATE `ops_backups` SET name = ?, data = ? WHERE id = ?", name, raw, id); dbErr != nil {
+				logger.Printf("[ops] 保存备份任务 %s 的结果失败: %v", name, dbErr)
+			}
 		}
-		if _, dbErr := conn.ExecContext(saveCtx, "UPDATE `ops_backups` SET name = ?, data = ? WHERE id = ?", name, raw, id); dbErr != nil {
-			logger.Printf("[ops] 保存备份任务 %s 的结果失败: %v", name, dbErr)
-			return
+		if rawJob, err := json.Marshal(job); err == nil {
+			_, _ = conn.ExecContext(saveCtx, "UPDATE `ops_backup_jobs` SET data = ? WHERE name = ?", rawJob, jobName)
 		}
 		invalidate(saveCtx, "ops_backups")
 	}()
@@ -395,7 +427,7 @@ func startBackupJob(conn *sql.DB, invalidate func(ctx context.Context, table str
 // runBackupAction 立即备份：任务在后台执行，接口立即返回，避免等待快照就绪时超过网关超时。
 func runBackupAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	if !startBackupJob(a.DB, a.Invalidate, a.ID, a.Current) {
-		return nil, fmt.Errorf("该策略已有备份任务在执行中，请稍后刷新查看结果")
+		return nil, &crud.ConflictError{Message: "该策略已有备份任务在执行中，请稍后刷新查看结果"}
 	}
 	a.Current["lastRunAt"] = crud.Now()
 	a.Current["lastResult"] = "执行中"
@@ -417,7 +449,7 @@ func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string
 	if cluster == "<nil>" {
 		cluster = ""
 	}
-	clients, err := kubeclient.ClientsForCluster(ctx, cluster)
+	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -440,6 +472,16 @@ func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string
 	}
 	sort.Strings(batchKeys)
 	latestBatch := batchKeys[len(batchKeys)-1]
+	if requested := strings.TrimSpace(fmt.Sprint(a.Body["batch"])); requested != "" && requested != "<nil>" {
+		if !batches[requested] {
+			return nil, fmt.Errorf("备份批次 %s 不存在", requested)
+		}
+		latestBatch = requested
+	}
+	targetNamespace := strings.TrimSpace(fmt.Sprint(a.Body["targetNamespace"]))
+	if targetNamespace == "<nil>" {
+		targetNamespace = ""
+	}
 	snapshotAPIGroup := "snapshot.storage.k8s.io"
 	restored := make([]string, 0)
 	lines := make([]string, 0)
@@ -447,8 +489,12 @@ func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string
 		if item.GetLabels()[batchLabel] != latestBatch {
 			continue
 		}
-		// 快照与它来源的 PVC 位于同一命名空间，恢复时必须用快照自己的命名空间。
+		// 快照与它来源的 PVC 位于同一命名空间；指定 targetNamespace 时恢复到目标命名空间。
 		itemNamespace := item.GetNamespace()
+		restoreNamespace := itemNamespace
+		if targetNamespace != "" {
+			restoreNamespace = targetNamespace
+		}
 		spec, _ := item.Object["spec"].(map[string]any)
 		source, _ := spec["source"].(map[string]any)
 		sourcePVC, _ := source["persistentVolumeClaimName"].(string)
@@ -481,7 +527,7 @@ func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string
 		pvc := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      restoreName,
-				Namespace: itemNamespace,
+				Namespace: restoreNamespace,
 				Labels:    map[string]string{"kcloudde.io/restored-from": backupLabelValue(name)},
 			},
 			Spec: corev1.PersistentVolumeClaimSpec{
@@ -499,9 +545,9 @@ func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string
 		if storageClass != "" {
 			pvc.Spec.StorageClassName = &storageClass
 		}
-		if _, err := clients.Kube.CoreV1().PersistentVolumeClaims(itemNamespace).Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+		if _, err := clients.Kube.CoreV1().PersistentVolumeClaims(restoreNamespace).Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				lines = append(lines, fmt.Sprintf("PVC %s/%s 已存在，跳过恢复", itemNamespace, restoreName))
+				lines = append(lines, fmt.Sprintf("PVC %s/%s 已存在，跳过恢复", restoreNamespace, restoreName))
 				continue
 			}
 			for _, created := range restored {
@@ -512,8 +558,8 @@ func restoreBackupAction(ctx context.Context, a *crud.ActionContext) (map[string
 			}
 			return nil, fmt.Errorf("从快照 %s/%s 恢复 PVC 失败: %w", itemNamespace, item.GetName(), err)
 		}
-		restored = append(restored, itemNamespace+"/"+restoreName)
-		lines = append(lines, fmt.Sprintf("已从快照 %s/%s 恢复到新 PVC %s/%s", itemNamespace, item.GetName(), itemNamespace, restoreName))
+		restored = append(restored, restoreNamespace+"/"+restoreName)
+		lines = append(lines, fmt.Sprintf("已从快照 %s/%s 恢复到新 PVC %s/%s", itemNamespace, item.GetName(), restoreNamespace, restoreName))
 	}
 	if len(restored) == 0 {
 		return nil, fmt.Errorf("备份批次 %s 没有可恢复的快照（目标 PVC 可能已存在）", latestBatch)

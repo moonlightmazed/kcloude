@@ -32,6 +32,7 @@ export const menuGroups = [
       { key: '/k8s-resources', label: 'Kubernetes 资源', icon: <ApartmentOutlined /> },
       { key: '/nodes', label: '节点管理', icon: <CloudServerOutlined /> },
       { key: '/cluster-ops', label: '集群运维', icon: <ToolOutlined /> },
+      { key: '/cluster/certificates', label: '证书到期', icon: <SafetyCertificateOutlined /> },
     ],
   },
   {
@@ -92,8 +93,8 @@ export const menuGroups = [
       { key: '/security/projects', label: '项目', icon: <ClusterOutlined /> },
       { key: '/security/project-namespaces', label: '项目命名空间', icon: <ApartmentOutlined /> },
       { key: '/security/project-quotas', label: '项目配额', icon: <SlidersOutlined /> },
+      { key: '/security/psa-templates', label: 'PSA 模板', icon: <SafetyCertificateOutlined /> },
       { key: '/security/audit', label: '审计日志', icon: <FundOutlined /> },
-      { key: '/security/checks', label: '安全检查', icon: <SafetyCertificateOutlined /> },
     ],
   },
   {
@@ -114,8 +115,9 @@ export const menuGroups = [
     key: 'g-ops',
     label: '运维与容灾',
     items: [
-      { key: '/ops/backup', label: '备份恢复', icon: <DatabaseOutlined /> },
-      { key: '/ops/inspection', label: '巡检任务', icon: < ToolOutlined /> },
+      { key: '/ops/backup', label: '卷快照备份', icon: <DatabaseOutlined /> },
+      { key: '/ops/platform-backup', label: '平台备份', icon: <DatabaseOutlined /> },
+      { key: '/ops/cluster-scan', label: '集群扫描', icon: <SafetyCertificateOutlined /> },
     ],
   },
   {
