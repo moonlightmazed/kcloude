@@ -48,6 +48,9 @@ var resourceAlias = map[string]string{
 	"releases":  "releases",
 	"cost-rows": "costrows", "invoices": "invoices", "tickets": "tickets",
 	"settings": "settings", "tokens": "tokens", "webhook-config": "notifications", "license": "license",
+	"cloud-credentials": "cloudcredentials", "node-drivers": "nodedrivers",
+	"machine-configs": "machineconfigs", "cluster-templates": "clustertemplates",
+	"cluster-template-revisions": "clustertemplaterevisions",
 }
 
 var fleetResourceAlias = map[string]string{
@@ -170,6 +173,11 @@ func PermissionForRequest(method, path string) permission {
 	if path == "/api/system/settings-registry" {
 		return permission{Resource: "settings", Verb: "get", Scope: ScopeGlobal}
 	}
+	if strings.HasPrefix(path, "/api/provisioning/") {
+		if perm, ok := provisioningPermissionForRequest(method, path); ok {
+			return perm
+		}
+	}
 	if len(parts) < 3 || parts[0] != "api" {
 		return permission{}
 	}
@@ -187,6 +195,42 @@ func PermissionForRequest(method, path string) permission {
 	verb := methodVerb(method, len(parts) > 3, len(parts) > 4, parts)
 	scope := resourceScope(module, rawResource, resource)
 	return permission{Resource: resource, Verb: verb, Scope: scope}
+}
+
+func provisioningPermissionForRequest(method, path string) (permission, bool) {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) < 3 || parts[0] != "api" || parts[1] != "provisioning" {
+		return permission{}, false
+	}
+	resource := parts[2]
+	switch resource {
+	case "kdm":
+		if len(parts) >= 4 && parts[3] == "refresh" && method == http.MethodPost {
+			return permission{Resource: "settings", Verb: "update", Scope: ScopeGlobal}, true
+		}
+		if method == http.MethodGet {
+			return permission{Resource: "kdm", Verb: "get", Scope: ScopeSelf}, true
+		}
+		return permission{Resource: "kdm", Verb: methodVerb(method, false, true, parts), Scope: ScopeGlobal}, true
+	case "clusters":
+		if method == http.MethodPost && (len(parts) == 3 || (len(parts) == 4 && (parts[3] == "fromTemplate" || parts[3] == "importYaml"))) {
+			return permission{Resource: "clusters", Verb: "create", Scope: ScopeGlobal}, true
+		}
+		return permission{Resource: "clusters", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeCluster}, true
+	case "machines":
+		return permission{Resource: "machines", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeCluster}, true
+	case "cloud-credentials":
+		return permission{Resource: "cloudcredentials", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
+	case "node-drivers":
+		return permission{Resource: "nodedrivers", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
+	case "machine-configs":
+		return permission{Resource: "machineconfigs", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
+	case "cluster-templates":
+		return permission{Resource: "clustertemplates", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
+	case "cluster-template-revisions":
+		return permission{Resource: "clustertemplaterevisions", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
+	}
+	return permission{Resource: resource, Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
 }
 
 func observabilityPermissionForRequest(method, path string) (permission, bool) {
@@ -311,6 +355,7 @@ var knownAPIModules = map[string]bool{
 	"auth": true, "cluster": true, "config": true, "delivery": true, "fleet": true,
 	"k8s": true, "network": true, "observability": true, "operation": true, "ops": true,
 	"overview": true, "security": true, "storage": true, "system": true, "workload": true,
+	"provisioning": true,
 }
 
 func resourceScope(module, rawResource, resource string) string {
@@ -363,6 +408,11 @@ func resourceScope(module, rawResource, resource string) string {
 		}
 		return ScopeProject
 	case "system":
+		return ScopeGlobal
+	case "provisioning":
+		if rawResource == "clusters" || rawResource == "machines" {
+			return ScopeCluster
+		}
 		return ScopeGlobal
 	case "k8s":
 		return ScopeProject

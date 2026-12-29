@@ -24,7 +24,8 @@ gateway（Hertz，8080） ── Kitex RPC ──▶ security（Kitex，8881）
   ├─▶ delivery       9009   releases
   ├─▶ operation      9010   cost-rows, invoices, tickets
   ├─▶ system         9011   settings
-  └─▶ fleet          9012   fleet-settings, Fleet CRD 资源与 Workspace RBAC
+  ├─▶ fleet          9012   fleet-settings, Fleet CRD 资源与 Workspace RBAC
+  └─▶ provisioning   9013   集群供给：云凭据、节点驱动、KDM、机器配置、供给集群/机器/Plan、模板
 ```
 
 - 每个模块一个目录、一个可执行进程、一个 HTTP 端口；模块之间不直接访问对方的数据表。
@@ -94,6 +95,7 @@ kcloude-delivery/              应用交付
 kcloude-operation/             运营
 kcloude-system/                系统设置
 kcloude-fleet/                 Rancher Fleet 管理、GitRepo/Bundle/BundleDeployment 与 Workspace RBAC
+kcloude-provisioning/          RKE2/K3s 集群供给（凭据/KDM/驱动/机器配置/节点 Plan/模板/快照与轮换）
 kcloude-common/                公共库（config/db/cache/mq/search/auth/response/crud/middleware/netguard）
 kcloude-api/                   Thrift IDL 与 Kitex 生成代码
 ```
@@ -294,6 +296,10 @@ P6 相关环境变量：
 | `CIS_CHART_VERSION` | `106.9.0+up8.11.0` | CIS chart 版本 |
 | `ALLOW_PRIVATE_WEBHOOKS` | 空 | 本地联调设为 `1`，允许下载 127.0.0.1 上的 CIS chart 镜像与投递本地 Webhook |
 | `SVC_SYSTEM` | `http://127.0.0.1:9011` | 证书到期通知调用系统服务 `/internal/notify` 的地址 |
+| `SVC_PROVISIONING` | `http://127.0.0.1:9013` | 集群供给服务地址（网关转发与集群清理） |
+| `PROVISIONING_ENC_KEY` | 空 | 供给凭据/Token/Agent manifest 加密密钥；未设置时回退 `KUBECONFIG_ENC_KEY` / `JWT_SECRET` |
+| `KDM_URL` | 空 | KDM 元数据地址；未设置时读系统设置 `rke-metadata-config`，都为空使用内置离线版本 |
+| `PROVISIONING_RECONCILE_INTERVAL` | `5s` | 供给控制器协调间隔 |
 
 平台备份加密 Secret 示例（管理集群 `default` 命名空间，键 `key`）：`kubectl create secret generic backup-encryption --from-literal=key='<32+ 字节随机串>'`。S3 凭据 Secret 示例：`minio-access`（键 `accessKey`）与 `minio-secret`（键 `secretKey`）。
 

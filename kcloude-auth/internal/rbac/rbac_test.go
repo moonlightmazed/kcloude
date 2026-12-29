@@ -448,3 +448,29 @@ func TestMonitoringReadAccessForClusterMemberAndMonitoringUIView(t *testing.T) {
 		}
 	}
 }
+
+func TestProvisioningPermissionMapping(t *testing.T) {
+	cases := []struct {
+		method, path, resource, verb, scope string
+	}{
+		{"POST", "/api/provisioning/clusters", "clusters", "create", ScopeGlobal},
+		{"POST", "/api/provisioning/clusters/fromTemplate", "clusters", "create", ScopeGlobal},
+		{"POST", "/api/provisioning/clusters/importYaml", "clusters", "create", ScopeGlobal},
+		{"GET", "/api/provisioning/clusters", "clusters", "list", ScopeCluster},
+		{"POST", "/api/provisioning/clusters/1/pause", "clusters", "update", ScopeCluster},
+		{"GET", "/api/provisioning/clusters/1/logs", "clusters", "get", ScopeCluster},
+		{"GET", "/api/provisioning/kdm/versions", "kdm", "get", ScopeSelf},
+		{"POST", "/api/provisioning/kdm/refresh", "settings", "update", ScopeGlobal},
+		{"POST", "/api/provisioning/cloud-credentials", "cloudcredentials", "create", ScopeGlobal},
+		{"GET", "/api/provisioning/node-drivers", "nodedrivers", "list", ScopeGlobal},
+		{"POST", "/api/provisioning/machine-configs/amazonec2", "machineconfigs", "create", ScopeGlobal},
+		{"GET", "/api/provisioning/machines", "machines", "list", ScopeCluster},
+		{"POST", "/api/provisioning/cluster-template-revisions/1/listquestions", "clustertemplaterevisions", "update", ScopeGlobal},
+	}
+	for _, tc := range cases {
+		got := PermissionForRequest(tc.method, tc.path)
+		if got.Resource != tc.resource || got.Verb != tc.verb || got.Scope != tc.scope {
+			t.Errorf("%s %s = %+v, want %s/%s/%s", tc.method, tc.path, got, tc.resource, tc.verb, tc.scope)
+		}
+	}
+}

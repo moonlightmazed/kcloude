@@ -73,6 +73,18 @@ const TABLES = [
   'system_notifications',
   'security_user_preferences',
   'security_user_attributes',
+  'provisioning_cloud_credentials',
+  'provisioning_node_drivers',
+  'provisioning_kdm_cache',
+  'provisioning_machine_configs',
+  'provisioning_clusters',
+  'provisioning_cluster_logs',
+  'provisioning_registration_tokens',
+  'provisioning_machines',
+  'provisioning_node_plans',
+  'provisioning_etcd_snapshots',
+  'provisioning_cluster_templates',
+  'provisioning_cluster_template_revisions',
 ]
 
 const IDENTITY_FIELDS = {
@@ -140,6 +152,18 @@ const IDENTITY_FIELDS = {
   system_notifications: ['name'],
   security_user_preferences: ['name'],
   security_user_attributes: ['name'],
+  provisioning_cloud_credentials: ['name'],
+  provisioning_node_drivers: ['name'],
+  provisioning_kdm_cache: ['name'],
+  provisioning_machine_configs: ['provider', 'name'],
+  provisioning_clusters: ['name'],
+  provisioning_cluster_logs: [],
+  provisioning_registration_tokens: ['name'],
+  provisioning_machines: ['cluster', 'name'],
+  provisioning_node_plans: ['cluster', 'nodeName'],
+  provisioning_etcd_snapshots: ['cluster', 'name'],
+  provisioning_cluster_templates: ['name'],
+  provisioning_cluster_template_revisions: ['name'],
 }
 
 const SEED_ROWS = [

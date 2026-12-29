@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 一键启动 kcloude 全部服务：
 #   1. 检查并拉起基础设施容器（MySQL / Redis / ES / Kafka）
-#   2. 编译 13 个后端服务二进制
+#   2. 编译 14 个后端服务二进制
 #   3. 通过 screen 守护会话启动后端（网关 8080 + 各模块 9001-9012 + Kitex RPC 8881）
 #   4. 启动前端 Vite 开发服务器（5173）
 #   5. 全量健康检查并输出结果
@@ -32,6 +32,7 @@ MODULES=(
   kcloude-operation
   kcloude-system
   kcloude-fleet
+  kcloude-provisioning
   kcloude-gateway
 )
 
@@ -50,6 +51,7 @@ HEALTH_TARGETS=(
   9010:operation
   9011:system
   9012:fleet
+  9013:provisioning
 )
 
 log()  { echo "[start-all] $*"; }
@@ -115,7 +117,7 @@ for m in "${MODULES[@]}"; do
   START_CMDS+="$BIN_DIR/$m > $LOG_DIR/$m.log 2>&1 & "
 done
 
-log "启动 12 个后端服务（screen 会话: ${SCREEN_BACKEND}）..."
+log "启动 14 个后端服务（screen 会话: ${SCREEN_BACKEND}）..."
 screen -dmS "$SCREEN_BACKEND" bash -c "$START_CMDS wait"
 
 # ============ 4. 启动前端 ============

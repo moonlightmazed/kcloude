@@ -23,7 +23,7 @@
 | 3 | P5 可观测性与通知（续） | 代码基本完成，待修正、验收、收尾 |
 | 4 | P4b 应用/GitOps 收尾与独有功能改造 | 完成（OrbStack 真实验收通过） |
 | 5 | P6 备份、CIS、PSA、运维安全 | 完成（OrbStack + 真实 MinIO/k3s/VolumeSnapshot 验收通过） |
-| 6 | P8 集群供给（RKE2/K3s） | 待开始，先出设计稿 |
+| 6 | P8 集群供给（RKE2/K3s） | 完成（代码、本地 API 运行时验收与文档）；真实节点/云驱动/S3/KMS/前端待验收 |
 | 7 | P9 托管集群与集群驱动 | 待开始 |
 | 8 | P10 集群工具与默认仓库 | 待开始 |
 | 9 | P7 系统设置、审计、Support Bundle、收尾 | 待开始 |
@@ -762,6 +762,10 @@ P2 已按已确认的单活 Agent、平台代理 kubeconfig、一次性注册 To
 ## P7 实施进度（2026-12-29）
 
 > 已按 `docs/superpowers/plans/2026-12-27-remaining-execution-plan.md` §9 推进 P7，并完成设置注册表/Feature Flag、API Token、用户偏好/属性、RBAC 补齐（ServiceAccount 主体、管理员 impersonation、托管 RBAC 保护、旧角色下线）、集群统计/导出、CRD/APIService、工作负载多容器/dry-run/exec、Agent informer、通知中心、审计级别/脱敏/轮换/Webhook 转发、C10/C12 等实现与 OrbStack 验收；详细证据见 `docs/P7_IMPLEMENTATION_NOTES.md`，设置键定级见 `docs/P7_SETTINGS_CLASSIFICATION.md`。尚未完成/未验收项统一维护在 `docs/PENDING_ACCEPTANCE.md`。
+
+## P8 实施进度（2026-12-29）
+
+> 已按 `docs/P8_DESIGN.md` 与 Q6 方向实施 P8：新增 `kcloude-provisioning`（9013）与 12 张 `provisioning_*` 表，完成云凭据/KDM/节点驱动/机器配置/模板、Custom 集群注册与节点 Plan、机器/Plan 控制器、升级/快照/轮换意图、删除流程与引导 Agent 模式；网关/RBAC/集群内部接口/种子/迁移/启动脚本已接入。详细实现与本地运行时验收证据见 `docs/P8_IMPLEMENTATION_NOTES.md`，编码级设计见 `docs/P8_DESIGN.md`；真实节点引导、云驱动真实 API、S3/KMS、升级并发编排、节点侧快照/轮换执行与前端页面等未完成/未验收项统一维护在 `docs/PENDING_ACCEPTANCE.md`。
 
 ## 10. P7：系统设置、审计、Feature Flags 与收尾
 

@@ -15,6 +15,7 @@ use (
 	./kcloude-observability
 	./kcloude-operation
 	./kcloude-ops
+	./kcloude-provisioning
 	./kcloude-storage
 	./kcloude-system
 	./kcloude-workload

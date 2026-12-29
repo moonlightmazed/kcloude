@@ -336,7 +336,14 @@ func clusterFleetMetadataHandler(conn *sql.DB) app.HandlerFunc {
 			"fleetRegistrationError":  targetName(cluster["fleetRegistrationError"]),
 			"fleetClusterName":        targetName(cluster["fleetClusterName"]),
 			"defaultPodSecurityAdmissionConfigurationTemplateName": targetName(cluster["defaultPodSecurityAdmissionConfigurationTemplateName"]),
-			"annotations": annotations,
+			"annotations":       annotations,
+			"status":            targetName(cluster["status"]),
+			"agentStatus":       targetName(cluster["agentStatus"]),
+			"kubernetesVersion": targetName(cluster["kubernetesVersion"]),
+			"nodes":             cluster["nodes"],
+			"readyNodes":        cluster["readyNodes"],
+			"conditions":        cluster["conditions"],
+			"paused":            cluster["paused"],
 		})
 	}
 }

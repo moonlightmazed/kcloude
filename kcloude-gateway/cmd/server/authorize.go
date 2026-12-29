@@ -83,6 +83,7 @@ var modulePermissionAliases = map[string][]string{
 	"ops":           {"ops", "运维", "容灾"},
 	"delivery":      {"delivery", "应用交付", "发布"},
 	"operation":     {"operation", "运营", "账单", "工单"},
+	"provisioning":  {"provisioning", "供给", "集群供给"},
 }
 
 // readOnlyRoleMarkers 是自定义角色名中表示只读的字样；命中的角色永不获得写权限。
@@ -190,6 +191,9 @@ func isClusterScopedPath(path string) bool {
 	module, resource := parts[1], parts[2]
 	if module == "cluster" {
 		return resource == "nodes" || resource == "ops"
+	}
+	if module == "provisioning" {
+		return resource == "machines"
 	}
 	if module == "workload" && resource == "catalog-repos" {
 		return false

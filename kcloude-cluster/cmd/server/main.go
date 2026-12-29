@@ -2007,6 +2007,7 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		return err
 	}
 	registerClusterFleetInternalRoutes(h, conn)
+	registerProvisioningInternalRoutes(h, conn)
 	registerPSAInternalRoutes(h, conn)
 	registerCertificateRoutes(h, conn)
 	startFleetRegistrationRetryLoop(conn)

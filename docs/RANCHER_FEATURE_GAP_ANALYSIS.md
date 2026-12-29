@@ -102,7 +102,7 @@
 | B06 | 下游 RBAC 同步与 impersonation | `managementuser/rbac`、`impersonation_handler` | impersonation `kcloude-common/k8s/kubeconfig.go:297-302`；reconcile `downstream_reconcile.go`；管理员不走 impersonation，用平台凭据操作（`kubeconfig.go:320-321`） | partial | 管理员也按身份 impersonation；自定义 RoleTemplate 的下游规则矩阵 | OrbStack | P7 |
 | B07 | 聚合角色模板 | `aggregated-role-templates`、`roletemplates/common.go` | 未见对应实现 | partial | 下游聚合 ClusterRole | OrbStack | P7 |
 | B08 | Fleet Workspace 权限 | `FleetWorkspacePermission`、`fleetworkspace` | 已实现 `fleetworkspace-*` 角色与 RoleBinding 同步（P4） | implemented | — | OrbStack | — |
-| B09 | 创建者成为 owner（Project/Cluster/ClusterTemplate） | webhook `project`、`clustertemplate_rbac.go` | Project 已实现（`project_resources.go:1629`） | partial | Cluster/ClusterTemplate 在 P8 接入 | OrbStack | P8 |
+| B09 | 创建者成为 owner（Project/Cluster/ClusterTemplate） | webhook `project`、`clustertemplate_rbac.go` | P8 已实现：供给集群创建者自动绑定 `cluster-owner`，模板成员绑定与 Project 绑定调用安全服务；本地用 `p8alice`/`p8bob` 验证创建者可见/可暂停删除、他人 403，模板成员路径待复验 | implemented | 模板成员/Project 绑定运行时复验 | 本地运行时 | P8 |
 | B10 | 全局命名空间访问 | `norman/customization/globalnamespaceaccess` | 缺失 | missing | 全局角色授予所有命名空间访问的实现 | 单测 | P7 |
 | B11 | 系统账号与服务账号 impersonation | `systemaccount`、`managementuser/nsserviceaccount` | 内部任务使用系统身份 | partial | 核对范围限制与审计 | 单测 | P7 |
 | B12 | RBAC 资源保护校验 | webhook `rbac.authorization.k8s.io/{clusterrole,clusterrolebinding,role,rolebinding}` | 缺失 | missing | 禁止修改平台托管的角色与绑定 | OrbStack | P7 |
@@ -144,8 +144,8 @@
 | D10 | 节点元数据编辑 | `machine_types.go` MetadataUpdate | 已实现 | implemented | — | OrbStack | — |
 | D11 | K3s/RKE2 版本升级 | `management/k3sbasedupgrade`、`importedclusterversionmanagement` | `upgrade_actions.go:25-30,142,162,228` | implemented | — | OrbStack | — |
 | D12 | kubectl Shell | `api/steve/clusters/shell` | 已实现（60 秒 ticket） | implemented | 审计缺失见 J05 | OrbStack | — |
-| D13 | （原不纳入）集群创建、云凭据、驱动 → 纳入 | — | 拆到 L、M | missing | 见 L、M | — | P8/P9 |
-| D14 | （原不纳入）ETCD 备份、证书轮换、加密密钥轮换 → 纳入 | — | 拆到 L11–L13、I09 | missing | 见 L | — | P8 |
+| D13 | （原不纳入）集群创建、云凭据、驱动 → 纳入 | — | P8 已实现供给集群、云凭据、节点驱动与模拟节点注册/Plan（本地验收）；云驱动机器真实 API 与托管集群（M）未完成 | partial | 见 L、M | 本地运行时（模拟节点） | P8/P9 |
+| D14 | （原不纳入）ETCD 备份、证书轮换、加密密钥轮换 → 纳入 | — | P8 已实现快照/恢复/轮换意图、条件与节点回报回填（本地模拟验收）；周期/S3/真实执行/KMS 未实现/未验收 | partial | 见 L11–L13、I09 | 单测+未验收 | P8 |
 | D15 | 系统组件状态（Agent、fleet、webhook、SUC） | `ClusterComponentStatus`、`clusteroperator` | 仅 Agent 条件 | partial | 组件状态表 | OrbStack | P7 |
 | D16 | 集群级事件 | Events | P5 事件中心（代码完成） | partial | P5 验收 | OrbStack | P5 |
 | D17 | CPU/内存/Pod 的请求量与限制量统计 | `management/clusterstats` | 只有容量与心跳 | partial | 列表与详情统计 | OrbStack | P7 |
@@ -249,7 +249,7 @@
 | I06 | Kcloude 巡检任务 | 无 | P6 已并入 ClusterScan 自定义 Benchmark（`kcloude-inspection`），删除 `inspect.go`、`/api/ops/inspections` 与 `ops_inspections` 表；6 项巡检扫描实测通过 | custom-only | — | OrbStack | P6 |
 | I07 | 证书到期检查与通知 | `management/certsexpiration`、`managementuser/certsexpiration` | P6 已实现到期列表、集群条件 `CertificatesExpiring` 与条件变化通知（经 `SVC_SYSTEM` `/internal/notify` 发送到系统通知渠道，相同条件不重复发送）；Webhook 实测收到 `集群证书即将到期` | implemented | — | OrbStack + Webhook | P6 |
 | I08 | RKE1 EtcdBackup | `management/etcdbackup` | 不适用 | not-applicable | — | — | — |
-| I09 | 密钥加密轮换与 KMS | `rke.cattle.io/v1` EncryptionKeyRotation | 缺失 | missing | 见 L13 | 单测+未验收 | P8 |
+| I09 | 密钥加密轮换与 KMS | `rke.cattle.io/v1` EncryptionKeyRotation | P8 已实现轮换意图/generation/条件与节点回报回填（本地模拟验收）；节点侧执行与 KMS provider 未实现/未验收 | partial | 见 L13 | 单测+未验收 | P8 |
 
 ### 5.10 J 系统设置与平台
 
@@ -265,40 +265,40 @@
 | J08 | Support Bundle | `api/steve/supportconfigs/generator.go` | 缺失 | missing | 生成、脱敏、下载 | OrbStack | P7 |
 | J09 | 通用发现与 CRD 资源浏览 | Steve | 已实现 | implemented | — | OrbStack | — |
 | J10 | UI 插件 / NavLink | `ui.cattle.io` | 不适用 | not-applicable | — | — | — |
-| J11 | KDM 地址与本地镜像服务 | `rke-metadata-config`、`pkg/channelserver` | 缺失 | missing | 见 L02 | 单测+未验收 | P8 |
+| J11 | KDM 地址与本地镜像服务 | `rke-metadata-config`、`pkg/channelserver` | P8 已实现 `rke-metadata-config` 读取、KDM 缓存/离线 stale 兜底与内置版本；本地内置/刷新验收通过；真实远端 KDM 与本地镜像服务未验收 | partial | 见 L02 | 单测+未验收 | P8 |
 | J12 | 系统默认镜像仓库 | `system-default-registry` | 各处独立覆盖 | partial | 统一设置 | 单测 | P7 |
 | J13 | 遥测、CSP adapter | `telemetry-opt`、`managedcharts/cspadapter` | 不适用 | not-applicable | — | — | — |
 | J14 | Rancher 专有设置（RKE1 engine-*、`ignore-node-name`、`cli-url-*`、`api-ui-version`、`server-image` 等） | `pkg/settings` | 不适用 | not-applicable | — | — | — |
 
 ### 5.11 L 集群创建（RKE2/K3s）
 
-Kcloude 现状均为**缺失**（新范围）。设计稿在 P8 开始前提交确认。
+P8 已实现 `kcloude-provisioning`（RKE2/K3s 供给）并通过本地 API 运行时验收（模拟节点注册/Plan/上报）；真实节点引导、云驱动真实 API、S3/KMS、升级并发编排、节点侧快照/轮换执行与前端页面等未完成/未验收项见 `docs/PENDING_ACCEPTANCE.md`。
 
-| ID | Rancher 能力 | v2.11.0 依据 | 处置与目标 | 验收 | 阶段 |
-| --- | --- | --- | --- | --- | --- |
-| L01 | Cloud Credential | `CloudCredential`、`management/cloudcredential` | 凭据模型、按 provider 的字段 schema、加密、脱敏、引用保护 | 单测 | P8 |
-| L02 | 驱动元数据与版本（KDM） | `pkg/kontainerdrivermetadata`、`rke-metadata-config` | K3s/RKE2 版本、驱动定义、系统组件版本；可配地址、缓存、离线兜底 | 单测 | P8 |
-| L03 | 节点驱动管理 | `NodeDriver`、`controllers/nodedriver`、webhook `nodedriver` | 启停内置驱动、自定义驱动、刷新 | 单测 | P8 |
-| L04 | 机器池与机器配置 | `provisioning/rke.go` RKEMachinePool、`rke-machine-config.cattle.io`、`capr/dynamicschema` | 角色、数量、规格、标签/污点、drain before delete、滚动配置 | 单测 | P8 |
-| L05 | Custom 注册集群 | `provisioningv2/cluster/import`、`RKEBootstrap`、`capr/bootstrap` | 注册命令/manifest、Token、insecure 选项、Windows 命令 | OrbStack（模拟节点） | P8 |
-| L06 | 云驱动机器创建 | `capr/machineprovision`、`machinenodelookup` | 创建/查找/删除云主机 | 单测+未验收 | P8 |
-| L07 | 节点 Plan 执行 | `rke.cattle.io/v1/plan`、`capr/planner`、`managesystemagent` | 安装脚本、配置、证书、加入集群、附加清单 | 单测（模拟节点） | P8 |
-| L08 | 集群配置分区 | `RKEClusterSpecCommon` | Etcd/ControlPlane/Worker/网络/仓库/升级/MachineSelector/Add-On/高级/YAML | 单测 | P8 |
-| L09 | 版本升级与并发/drain | `management/k3sbasedupgrade`、`ClusterUpgradeStrategy` | 控制面与 worker 并发、drain 选项 | 单测+未验收 | P8 |
-| L10 | 机器滚动替换与安全移除 | `capr/machinedrain`、`etcdmgmt` | etcd 成员安全移除、强制删除 | 单测+未验收 | P8 |
-| L11 | ETCD 快照 | `ETCDSnapshot*`、`capr/planner/{etcdcreate,etcdrestore,s3args}`、`snapshotbackpopulate` | 周期/S3/保留、按需创建、恢复、从快照建集群、列表回填 | 单测+未验收 | P8 |
-| L12 | 证书轮换与自定义证书 | `RotateCertificates`、`planner/certificaterotation` | 按服务轮换、状态 | 单测+未验收 | P8 |
-| L13 | 加密密钥轮换 / KMS | `RotateEncryptionKeys`、`planner/encryptionkeyrotation` | 轮换状态 | 单测+未验收 | P8 |
-| L14 | 集群模板 | `cluster_template_types.go`、`management/clustertemplate`、`cluster-template-enforcement` | 模板/版本/成员/问答、强制使用 | 单测 | P8 |
-| L15 | 暂停、强制同步、供给日志 | `provisioningv2/provisioninglog`、`provisioning.cattle.io/sync` | 日志流、注解动作 | 单测 | P8 |
-| L16 | 集群删除与云资源清理 | `provisioningv2/cluster/remove` | drain → 删除机器 → 清理云资源 | 单测+未验收 | P8 |
-| L17 | 集群密钥与私有仓库 | `provisioningv2/secret`、`RegistryConfig` | 仓库认证与 TLS 配置下发 | 单测 | P8 |
-| L18 | unmanaged 节点 | `capr/unmanaged` | 已有节点注册为非托管机器 | 单测 | P8 |
-| L19 | 节点 SSH / 密钥下载 | `api/steve/machine` | 密钥下载与 SSH | 单测+未验收 | P8 |
-| L20 | Agent 环境变量与调度定制 | `ClusterSpec.agentEnvVars`、`dashboard/clusterregistrationtoken/agentvars` | 合并 D19 | 单测 | P8 |
-| L21 | 内嵌 CAPI | `embedded-cluster-api`、`clusterAPIConfig` | 候选不纳入，设计稿确认 | — | P8 |
-| L22 | RKE1（nodepool、nodetemplate、rkeworkerupgrader、clusterprovisioner） | — | 不纳入 | — | — |
-| L23 | Harvester 节点驱动 | `harvestercleanup` | 不纳入；返回「未实现」 | — | — |
+| ID | Rancher 能力 | v2.11.0 依据 | 状态 | 处置与验收结果 | 验收 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| L01 | Cloud Credential | `CloudCredential`、`management/cloudcredential` | implemented | P8 已实现凭据 CRUD、按 provider 字段校验、AES-256-GCM 加密、响应脱敏、创建者/admin 可见、被引用删除 409；单测与本地网关运行时验收通过 | 单测 + 本地运行时 | P8 |
+| L02 | 驱动元数据与版本（KDM） | `pkg/kontainerdrivermetadata`、`rke-metadata-config` | partial | 已实现内置 K3s/RKE2 版本、驱动 schema、缓存与远端抓取失败离线 stale 兜底；单测与本地内置/刷新验收通过；真实远端 KDM 与本地镜像服务未验收 | 单测 + 本地运行时 | P8 |
+| L03 | 节点驱动管理 | `NodeDriver`、`controllers/nodedriver`、webhook `nodedriver` | implemented | 已实现 11 个内置驱动、动态驱动创建/schema 下载/二进制校验和/启停/刷新/删除与内置删除 409；单测与本地运行时验收通过 | 单测 + 本地运行时 | P8 |
+| L04 | 机器池与机器配置 | `provisioning/rke.go` RKEMachinePool、`rke-machine-config.cattle.io`、`capr/dynamicschema` | partial | 已实现按 provider 机器配置校验/CRUD、机器池角色/数量/标签/污点/drainBeforeDelete 与 Pending 机器记录；滚动替换并发、先增后减与真实云机器未实现/未验收 | 单测 + 本地运行时（模拟） | P8 |
+| L05 | Custom 注册集群 | `provisioningv2/cluster/import`、`RKEBootstrap`、`capr/bootstrap` | partial | 已实现注册命令/manifest、Token 哈希与重置、insecure/Windows 命令、worker 加入地址；本地 API 模拟 server/worker 注册与 2/2 节点 Active 通过；真实节点安装未验收 | API 模拟节点 + 待真实节点 | P8 |
+| L06 | 云驱动机器创建 | `capr/machineprovision`、`machinenodelookup` | partial | 驱动管理与机器池记录已实现；云机器初始 Pending 并标注「云驱动已实现、未真实验收」，未调用真实云 API 创建/查找/删除主机 | 单测 + 待真实云 | P8 |
+| L07 | 节点 Plan 执行 | `rke.cattle.io/v1/plan`、`capr/planner`、`managesystemagent` | partial | 已实现 `rke.cattle.io/v1` Plan 渲染与 `kcloude-agent` 引导模式（注册/拉取/写文件/执行命令/上报），单测与 API 模拟节点通过；真实 k3s/RKE2 安装执行未验收 | 单测 + API 模拟节点 | P8 |
+| L08 | 集群配置分区 | `RKEClusterSpecCommon` | partial | 已实现 Etcd/ControlPlane/Worker/网络/仓库/升级/MachineSelector/Add-On 等 spec 校验与 Plan 配置/registries/附加清单渲染；`machineSelectorConfig` 未合并进 Plan，`agentEnvVars` 未注入 Agent manifest | 单测 + 本地运行时 | P8 |
+| L09 | 版本升级与并发/drain | `management/k3sbasedupgrade`、`ClusterUpgradeStrategy` | partial | 已实现升级意图、条件 Upgrading/Upgraded、节点 Plan 更新与逐节点上报完成；本地模拟升级验收通过；控制面优先/worker 并发/按策略 drain 未实现 | 单测 + API 模拟节点 | P8 |
+| L10 | 机器滚动替换与安全移除 | `capr/machinedrain`、`etcdmgmt` | partial | 已实现 forceDelete、缩容/配置变更移除记录、删除/缩容时调用 cluster drain（失败记警告）；`maxUnavailable` 滚动、etcd 成员安全移除未实现，真实节点动作未验收 | 单测 + API 模拟节点 | P8 |
+| L11 | ETCD 快照 | `ETCDSnapshot*`、`capr/planner/{etcdcreate,etcdrestore,s3args}`、`snapshotbackpopulate` | partial | 已实现按需快照意图/列表/删除、恢复意图与节点回报回填；本地模拟验收通过；周期快照/保留/S3 上传下载/从快照建集群未实现，真实 etcd 未验收 | 单测 + API 模拟节点 | P8 |
+| L12 | 证书轮换与自定义证书 | `RotateCertificates`、`planner/certificaterotation` | partial | 已实现轮换意图/generation/条件与节点回报回填；本地模拟验收通过；Plan 未下发节点侧轮换执行步骤，真实轮换未验收 | 单测 + API 模拟节点 | P8 |
+| L13 | 加密密钥轮换 / KMS | `RotateEncryptionKeys`、`planner/encryptionkeyrotation` | partial | 已实现加密密钥轮换意图/条件与节点回报回填；本地模拟验收通过；节点侧执行与 KMS provider 未实现/未验收 | 单测 + API 模拟节点 | P8 |
+| L14 | 集群模板 | `cluster_template_types.go`、`management/clustertemplate`、`cluster-template-enforcement` | implemented | 已实现模板/修订/问答/listquestions/fromTemplate/必填问答 422/成员绑定与强制模板开关；本地模板/修订/问答/创建/删除级联通过；非管理员强制路径与成员绑定待复验 | 单测 + 本地运行时 | P8 |
+| L15 | 暂停、强制同步、供给日志 | `provisioningv2/provisioninglog`、`provisioning.cattle.io/sync` | implemented | 已实现 pause/resume/sync 注解动作与供给日志 SSE/JSON；本地运行时验收通过 | 单测 + 本地运行时 | P8 |
+| L16 | 集群删除与云资源清理 | `provisioningv2/cluster/remove` | partial | 已实现 Removed/Removing 流程、按 pool drain 尝试、清理机器/Plan/Token/快照并调用 cluster 内部删除，Custom 集群删除本地验收通过；真实云资源清理未实现/未验收 | 单测 + 本地运行时（Custom） | P8 |
+| L17 | 集群密钥与私有仓库 | `provisioningv2/secret`、`RegistryConfig` | implemented | 已实现 join token/Agent manifest 加密存储、registries 认证/TLS 配置渲染进 Plan；单测与本地 Plan 配置验收通过 | 单测 + 本地运行时 | P8 |
+| L18 | unmanaged 节点 | `capr/unmanaged` | partial | 已实现 unmanaged 机器登记接口（managed=false）；仅代码/单测覆盖，未运行时验收 | 单测 | P8 |
+| L19 | 节点 SSH / 密钥下载 | `api/steve/machine` | partial | 已实现机器 SSH 密钥下载接口与审计写入；未运行时验收，真实 SSH 未实现 | 单测 | P8 |
+| L20 | Agent 环境变量与调度定制 | `ClusterSpec.agentEnvVars`、`dashboard/clusterregistrationtoken/agentvars` | partial | 已实现 `agentEnvVars` 校验/存储、`agentDeploymentCustomization` 接入 Agent manifest；`agentEnvVars` 尚未注入 Agent manifest，OrbStack 未逐项验收 | 单测 | P8 |
+| L21 | 内嵌 CAPI | `embedded-cluster-api`、`clusterAPIConfig` | not-applicable | 按 Q6 不嵌入 CAPI；P8 由 `kcloude-provisioning` 自研控制器实现供给 | — | P8 |
+| L22 | RKE1（nodepool、nodetemplate、rkeworkerupgrader、clusterprovisioner） | — | not-applicable | 不纳入 | — | — |
+| L23 | Harvester 节点驱动 | `harvestercleanup` | not-applicable | 不纳入；返回「未实现」 | — | — |
 
 ### 5.12 M 托管集群与集群驱动、O 集群工具、P 平台级
 

@@ -61,6 +61,7 @@ func main() {
 			"fleet":         config.Get("SVC_FLEET", "http://127.0.0.1:9012"),
 			"operation":     config.Get("SVC_OPERATION", "http://127.0.0.1:9010"),
 			"system":        config.Get("SVC_SYSTEM", "http://127.0.0.1:9011"),
+			"provisioning":  config.Get("SVC_PROVISIONING", "http://127.0.0.1:9013"),
 		},
 	}
 
@@ -82,6 +83,7 @@ func main() {
 	// Public Agent/bootstrap endpoints authenticate with one-time
 	// registration tokens or Agent credentials carried by the request.
 	h.GET("/v1/import/*file", gw.publicProxy(gw.Services["cluster"]))
+	h.Any("/v1/provisioning/*path", gw.publicProxy(gw.Services["provisioning"]))
 	h.POST("/v1/agent/register", gw.publicProxy(gw.Services["cluster"]))
 	h.GET("/v1/agent/connect", gw.publicProxy(gw.Services["cluster"]))
 	h.GET("/v1/cluster-shell", gw.publicProxy(gw.Services["cluster"]))

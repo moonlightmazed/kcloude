@@ -7,8 +7,10 @@
 - 已有库升级 P4b：执行 `backend/deploy/mysql/migrations/20261228_p4b.sql`（新增 `fleet_cleanup_tasks`、删除 `delivery_gitops_apps`）。
 - 已有库升级 P6：执行 `backend/deploy/mysql/migrations/20261228_p6.sql`（新增平台备份、CIS 扫描、PSA 模板表，删除 `security_checks`、`ops_inspections`）。
 - 已有库升级 P7：执行 `backend/deploy/mysql/migrations/20261229_p7.sql`（新增 `system_features`、`system_notifications`、`security_user_preferences`、`security_user_attributes`，清理旧设置键与下线角色）。
+- 已有库升级 P8：执行 `backend/deploy/mysql/migrations/20261230_p8.sql`（新增 12 张 `provisioning_*` 表，并将 `provisioningv2` / `rke2` 默认 Feature 置为 true）。
 - P6 本地验收启动示例：`GATEWAY_LISTEN=0.0.0.0:8080 ALLOW_PRIVATE_WEBHOOKS=1 BACKUP_MANAGEMENT_CLUSTER=orbstack BACKUP_DIR=/tmp/kcloude-backups CIS_CHART_BASE_URL=http://127.0.0.1:18080/assets CIS_CHART_VERSION=106.9.0+up8.11.0 bash scripts/start-all.sh`（CIS chart 镜像地址按实际环境替换）。P6 验收已覆盖真实 MinIO、k3d/k3s CIS、CSI hostpath VolumeSnapshot、全量恢复与证书到期 Webhook 通知，验收资源已清理。
 
 - P7 验收启动示例：同 P6 启动命令即可；审计文件默认 `/tmp/kcloude-audit/audit.log`（可用 `AUDIT_LOG_FILE` 覆盖）。
+- P8 验收启动示例：同 P7 启动命令；供给服务默认监听 9013，`PROVISIONING_LISTEN` 可覆盖，KDM 离线兜底无需额外配置。
 
 阶段 0 已完成仓库清理与安全收口，详见 `docs/AUDIT_REPORT.md` 与 `docs/PHASE0_FIXES.md`。

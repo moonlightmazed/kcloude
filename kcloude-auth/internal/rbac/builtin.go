@@ -30,7 +30,7 @@ var clusterResources = []string{
 	"clusterroletemplatebindings", "projectroletemplatebindings", "persistentvolumes",
 	"storageclasses", "snapshotclasses", "ingressclasses",
 	"clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates",
-	"crds", "apiservices",
+	"crds", "apiservices", "machines",
 }
 
 var businessResources = append(append([]string{}, projectResources...), clusterResources...)
@@ -192,7 +192,7 @@ func DefaultGlobalRoles() []GlobalRole {
 			Description: "受限管理员：可管理业务资源与集群，但不能管理全局管理员与全局角色",
 			Rules: []Rule{
 				ruleFor(businessResources, allVerbs),
-				ruleFor([]string{"settings", "features", "psatemplates", "catalog-repos", "notifications", "auditlogs", "tokens", "license", "operations", "overview", "profile", "authsettings", "principals", "groups", "groupmembers", "authconfigs", "fleet-settings", "fleet-workspaces", "fleet-gitrepos", "fleet-bundles", "fleet-bundle-deployments", "fleet-cluster-groups", "fleet-clusters", "resourcesets", "platformbackups", "platformrestores"}, allVerbs),
+				ruleFor([]string{"settings", "features", "psatemplates", "catalog-repos", "notifications", "auditlogs", "tokens", "license", "operations", "overview", "profile", "authsettings", "principals", "groups", "groupmembers", "authconfigs", "fleet-settings", "fleet-workspaces", "fleet-gitrepos", "fleet-bundles", "fleet-bundle-deployments", "fleet-cluster-groups", "fleet-clusters", "resourcesets", "platformbackups", "platformrestores", "cloudcredentials", "nodedrivers", "kontainerdrivers", "clustertemplates", "clustertemplaterevisions"}, allVerbs),
 				ruleFor([]string{"users", "globalroles", "globalrolebindings", "roletemplates"}, readVerbs),
 			},
 			Builtin: true,
@@ -209,9 +209,12 @@ func DefaultGlobalRoles() []GlobalRole {
 		{
 			Name:        "clusters-create",
 			DisplayName: "Create Clusters",
-			Description: "创建和读取集群",
-			Rules:       []Rule{ruleFor([]string{"clusters"}, writeVerbs)},
-			Builtin:     true,
+			Description: "创建和读取集群、云凭据、机器配置与节点驱动",
+			Rules: []Rule{
+				ruleFor([]string{"clusters", "cloudcredentials", "machineconfigs"}, writeVerbs),
+				ruleFor([]string{"nodedrivers", "clustertemplates", "clustertemplaterevisions"}, readVerbs),
+			},
+			Builtin: true,
 		},
 		{
 			Name:        "nodedrivers-manage",
@@ -268,7 +271,7 @@ func DefaultRoleTemplates() []RoleTemplate {
 			Context:     ContextCluster,
 			Description: "集群成员，可查看集群信息、监控告警与日志，并创建项目",
 			Rules: []Rule{
-				ruleFor([]string{"clusters", "nodes", "clusterops", "projects", "namespaces", "resourcequotas", "clusterroletemplatebindings", "storageclasses", "ingressclasses", "persistentvolumes", "clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates"}, readVerbs),
+				ruleFor([]string{"clusters", "nodes", "machines", "clusterops", "projects", "namespaces", "resourcequotas", "clusterroletemplatebindings", "storageclasses", "ingressclasses", "persistentvolumes", "clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates"}, readVerbs),
 				ruleFor([]string{"projects"}, []string{"create"}),
 				// 下游已映射为 Kubernetes view（含 chart 的 monitoring-view 聚合角色），
 				// 平台层对监控资源同样给只读，写操作仍只有集群所有者可以执行。

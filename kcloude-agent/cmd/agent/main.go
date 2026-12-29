@@ -23,9 +23,27 @@ import (
 func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if isNodeBootstrapMode() {
+		if err := runNodeBootstrap(ctx); err != nil {
+			log.Fatalf("kcloude-agent bootstrap: %v", err)
+		}
+		return
+	}
 	if err := runAgent(ctx); err != nil {
 		log.Fatalf("kcloude-agent: %v", err)
 	}
+}
+
+func isNodeBootstrapMode() bool {
+	if len(os.Args) > 1 && strings.EqualFold(strings.TrimSpace(os.Args[1]), "bootstrap") {
+		return true
+	}
+	for _, key := range []string{"KCLOUDE_NODE_BOOTSTRAP_TOKEN", "KCLOUDE_NODE_ROLE", "KCLOUDE_NODE_STATE", "KCLOUDE_NODE_MODE"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func runAgent(ctx context.Context) error {
