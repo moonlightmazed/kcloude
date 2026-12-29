@@ -54,3 +54,7 @@ OrbStack 被用户删除后，本地环境迁移到 Docker Desktop（Kubernetes 
 ## 未完成与未验收
 
 见 `docs/PENDING_ACCEPTANCE.md`「P10 未完成与未验收项」：前端浏览器验收、NeuVector 完整就绪、Longhorn 完整安装/Launch、Istio 全功能/真实流量、Gatekeeper 策略类型覆盖、真实 air-gap、多实例工具操作队列、P5 旧页面入口收敛；以及 P8/P9 前端、C08 开关、P7 残余项等后续本地可完成缺口。
+
+## 浏览器 smoke（2026-12-30）
+
+- 使用无头 Chromium 登录本地前端（admin + TOTP），依次加载 P8/P9/P10 共 12 个页面：`/provisioning/clusters`、`/provisioning/provisioned`、`/provisioning/machine-configs`、`/provisioning/templates`、`/provisioning/machines`、`/provisioning/snapshots`、`/provisioning/drivers`、`/workloads/cluster-tools`、`/network/istio-virtual-services`、`/network/istio-destination-rules`、`/config/gatekeeper-templates`、`/config/gatekeeper-constraints`；全部页面目标文本存在、无 HTTP 4xx/5xx 页面错误、无未捕获 pageerror。仅 `ProvisionedClusters` 出现一条 Ant Design `useForm` 未连接告警（不影响渲染/提交），表单交互与安装/卸载按钮未逐项点击，继续记入待验收。

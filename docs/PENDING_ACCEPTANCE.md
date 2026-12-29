@@ -38,7 +38,6 @@
 ### 9.5 设置与 Feature Flag
 
 - [ ] 品牌、横幅、Logo、链接前端仅 `npm run build` 通过，未在浏览器截图留档；`auditRetention`/`mfa`/`license` 前后端默认值一致性未逐项核对。
-- [ ] `authorization-cache-ttl-seconds`、`authorization-deny-cache-ttl-seconds` 等已登记设置尚无真实消费方，需要接线或明确标为不纳入。
 
 ### 9.6 用户通知（H14）
 
@@ -68,7 +67,7 @@
 - [ ] **机器池滚动替换与升级编排**：机器池配置变更目前直接删除旧记录并重建，未实现 `maxUnavailable` 并发、先增后减与 etcd 成员安全移除；`upgradeStrategy` 已校验/存储，但未实现控制面优先、worker 分批并发与按策略 drain，当前升级会将所有节点 Plan 同步切到目标版本。
 - [ ] **节点 Plan 与快照/轮换执行指令**：etcd 快照/恢复、证书轮换、加密密钥轮换目前只有意图、条件与节点回报回填，Plan 未携带节点执行步骤，引导 Agent 也未执行这些操作；周期快照、快照保留与从快照建集群未实现，S3 仅记录配置未执行上传/下载。
 - [ ] **Plan 配置消费缺口**：`machineSelectorConfig` 尚未按节点选择器合并进节点 Plan；`agentEnvVars` 已校验/存储并同步到集群记录，但尚未注入 Agent manifest；`agentDeploymentCustomization` 已接入 Agent manifest 生成，未在 OrbStack 逐项验收。
-- [ ] **P8 前端页面**：本轮仅完成后端服务、脚本与文档，未实现 Rancher 风格的供给集群/凭据/驱动/模板/机器/快照前端页面与浏览器验收。
+- [ ] **P8 前端交互验收**：供给集群、机器配置、集群模板、机器、etcd 快照与轮换页面及路由/菜单已实现，`npm run build` 通过，P8 API 已做本地运行时验证，无头浏览器登录后页面加载 smoke 通过；未逐项点击验收表单、注册命令展示、模板问答与节点动作。
 
 ## P9 未完成与未验收项
 
@@ -78,20 +77,20 @@
 - [ ] **真实云端 kubeconfig 可用性与资源同步**：AKS/EKS/GKE 创建/导入返回的 kubeconfig 已加密存储、内部接口可解密，EKS/GKE 刷新续期 Token 在模拟环境通过；未用真实托管集群验证 kubeconfig 可连接、Agent 注册、节点/工作负载/监控/负载数据同步与平台全部集群功能。
 - [ ] **真实云删除、导入与升级回滚**：模拟云验收覆盖云端删除、仅移出平台（`deleteFromCloud=false`）、导入已有集群、升级失败重试后回滚期望版本；真实云异步删除/节点池清理、真实导入已有集群（含 AKS 凭据列表/EKS describe/GKE describe）、真实升级与失败回滚行为未验收。
 - [ ] **高级配置字段真实生效**：AKS/EKS/GKE 网络、私有集群、节点池自动伸缩/标签/污点、监控/日志等配置已完成校验与透传/归一化存储，未逐项在真实云端验证实际生效；AKS/EKS/GKE 驱动元数据仅内置模拟数据，未接入真实 Rancher kontainer-driver 元数据源验证。
-- [ ] **P9 前端浏览器验收**：托管集群、云凭据、Kontainer 驱动三 Tab 页面与路由/菜单已实现，`npm run build` 通过；未在浏览器逐项验收创建/导入/更新/刷新/删除/驱动管理与「未验收」提示展示。
+- [ ] **P9 前端交互验收**：托管集群、云凭据、Kontainer 驱动页面与路由/菜单已实现，`npm run build` 通过，无头浏览器登录后页面加载 smoke 通过；未逐项点击验收创建/导入/更新/刷新/删除/驱动管理与「未验收」提示展示。
 
 ### 尚未实现或能力缺口
 
 - [ ] **M06/M08 operator 方案**：按 Q7 采用自研控制器，不安装 Rancher operator chart 与 `aks/eks/gke.cattle.io` CRD；operator 权限下发与 operator 生命周期未实现（由 provisioning 控制器直接解密云凭据并执行协调等价覆盖）。
 - [ ] **M05 命令式 API 扩展与配置字段全集**：已实现 `PUT /api/provisioning/clusters/:id` 期望状态、generation、条件与控制器下发；未实现 Rancher `imperative-api-extension` 的独立 API 扩展，配置字段未逐项对齐 `aks.cattle.io/v1`、`eks.cattle.io/v1`、`gke.cattle.io/v1` 全量表单。
-- [ ] **C08 集群级 `enableNetworkPolicy` 开关**：原排期 P9，未实现，仍只有项目级默认 `np-default` 网络策略。
+- [ ] **C08 集群级 `enableNetworkPolicy` 前端交互验收**：开关已实现并通过单测与本地运行时验收（`enableNetworkPolicy=false` 时删除 Rancher 管理的 `np-default`/`np-default-allow-all`，恢复 true 后重建；保留用户自定义策略）；P8 前端表单已提供开关，页面加载 smoke 通过，未在浏览器点击验收开关提交。
 - [ ] **多实例控制器协调**：协调循环与数据库原子刷新 claim 已实现，但运行时仅按单实例验收；多副本并发执行 create/update/delete 任务与 leader 选主未实现/未验收。
 
 ## P10 未完成与未验收项
 
 ### 已实现、尚未真实验收
 
-- [ ] **P10 前端浏览器验收**：集群工具、Istio VirtualService/DestinationRule、Gatekeeper ConstraintTemplate/Constraint 页面与菜单/路由已实现并通过 `npm run build`；未在浏览器逐项点击验收安装/升级/配置/卸载/删除 CRD/打开工具 UI 与表单交互。
+- [ ] **P10 前端交互验收**：集群工具、Istio VirtualService/DestinationRule、Gatekeeper ConstraintTemplate/Constraint 页面与菜单/路由已实现，`npm run build` 通过，无头浏览器登录后页面加载 smoke 通过（无页面/接口错误）；未逐项点击验收安装/升级/配置/卸载/删除 CRD/打开工具 UI 与表单提交。
 - [ ] **NeuVector 完整就绪与真实安全能力**：chart 安装、工具目录状态、launch 票据与 `/v1/tool-proxy` 代理（经 Kubernetes Service proxy 访问 NeuVector Manager UI 返回 200）已在 OrbStack 验证；本轮 `106.0.0+up2.8.5` chart 内置 `neuvector-internal-certs` 的 `ca.crt` 到期时间为 2026-05-17，当前日期下 controller 因证书校验失败无法 Ready，安装 10 分钟超时；需在有效证书/真实环境复验 controller Ready、enforcer/scanner 与安全策略功能。
 - [ ] **Longhorn 完整安装、状态与 Launch**：已补齐 `longhorn-crd` 前置 chart；OrbStack 单节点上 `longhorn-manager` CrashLoopBackOff、`longhorn-driver-deployer` 未就绪，安装超时；Docker Desktop 迁移后未重新等待完整超时；未在满足 open-iscsi/multipath 等前置条件的多节点集群验收存储、UI Launch 与卷操作。
 - [ ] **Istio 全功能与真实流量**：已在 OrbStack 与 Docker Desktop 验证安装（关闭 Kiali）、VirtualService/DestinationRule CRUD/kubectl 一致、Feature 开关 412；未验证 Kiali、Ingress Gateway 真实流量、mTLS/AuthorizationPolicy 与 Istio 1.22 在新版 Kubernetes 上的完整兼容性（安装日志提示 Istio 1.22 已 EOL）。
@@ -101,7 +100,7 @@
 
 ### 尚未实现或能力缺口
 
-- [ ] **P8 前端页面**：供给集群、机器配置、集群模板、机器与快照页面仍未实现（P9 页面仅覆盖托管集群/云凭据/Kontainer 驱动）；相关后端 API 已存在，需补前端页面与浏览器验收。
+- [ ] **P8 前端浏览器验收**：供给集群、机器配置、集群模板、机器、etcd 快照与轮换页面已实现并通过构建；未在浏览器逐项验收。
 - [ ] **多实例工具操作队列**：工具安装/升级/卸载复用 `workload_helm_operations` 落库与进程内队列 worker；多副本同时消费同一操作、跨实例互斥与 leader 选举未实现/未验收。
 - [ ] **P5 旧页面入口收敛**：`/api/observability/stacks*` 已委托到 cluster-tools，Monitoring/Logging 页面 API 已切换到 cluster-tools；页面中的旧组件状态卡片仍保留「安装/卸载」按钮语义，未在浏览器确认与统一集群工具页的导航/文案收敛。
 

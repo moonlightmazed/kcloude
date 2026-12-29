@@ -122,7 +122,7 @@
 | C05 | Project 成员 | PRTB | 已实现 | implemented | — | OrbStack | — |
 | C06 | Project ResourceQuota（limit/usedLimit） | `resource_quota_types.go`、`managementuser/resourcequota` | 总量校验 `project_resources.go:1068-1114` | implemented | — | OrbStack | — |
 | C07 | Namespace 默认配额、容器默认 LimitRange | `ProjectSpec`、`ContainerResourceLimit` | 已实现 | implemented | — | OrbStack | — |
-| C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default`（只放行同项目与 System 项目）；P5 起 Monitoring / Logging 命名空间归入 System 项目（`helm.go` `ensureStackNamespace`），否则 Prometheus 抓不到、Alertmanager 投不到项目内目标。Rancher 的集群级 `enableNetworkPolicy` 开关 P9 未实现，记入 `docs/PENDING_ACCEPTANCE.md` | partial | 集群级开关未实现，见待验收清单 | OrbStack | P9 |
+| C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default`（只放行同项目与 System 项目）与集群级 `enableNetworkPolicy` 开关：false 时删除 Rancher 管理的默认策略并保留用户自定义策略，true 时重建；供给集群创建/更新同步字段；单测与 Docker Desktop 运行时验收通过；P8 前端表单已提供开关 | implemented | 浏览器点击验收待补 | 单测 + 本地运行时 | P9/P10 |
 | C09 | Namespace 删除保护 | webhook `core/v1/namespace/deleteNamespace` | 系统 Namespace 保护已有 | partial | 按规则补齐删除场景 | 单测 | P7 |
 | C10 | Namespace 资源请求限制校验 | webhook `core/v1/namespace/requestlimits` | 托管配额写入保护已有 | partial | request ≤ limit、项目配额内校验 | 单测 | P7 |
 | C11 | PSA 标签修改权限 | webhook `core/v1/namespace/psalabels` | P6 已实现：网关 `namespaces updatepsa` 特例 + `POST /api/security/project-namespaces/:id/psa`，仅 admin/cluster-owner/cluster-admin，写 Namespace 标签并审计；非 owner 403 实测通过 | implemented | — | OrbStack | P6 |
@@ -566,7 +566,7 @@ Kcloude：
 - 告警本地评估已下线，告警统一为 PrometheusRule + Alertmanager 模型（H04、H05、H07）。
 - P5 已在 OrbStack 上完成真实验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 8.0）：H01–H12 均为 implemented；H07 的企业微信 / Slack / PagerDuty 渠道未端到端验证。
 - 组件卸载不再删除系统命名空间：只卸载主 chart，保留 CRD 与用户自定义资源（H11）。
-- 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关 P9 未实现（记入 `docs/PENDING_ACCEPTANCE.md`）；`cluster-member` 的 `logs` / `logginginstances` 只读权限已在 P4b 补齐。
+- 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关已在 2026-12-30 补齐（单测 + Docker Desktop 运行时）；`cluster-member` 的 `logs` / `logginginstances` 只读权限已在 P4b 补齐。
 - P6 已在 OrbStack 上完成真实验收，并追加真实 MinIO、k3d/k3s CIS、CSI hostpath VolumeSnapshot、全量备份恢复与证书到期 Webhook 通知验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md`「P6 实施进度」）：C11、F17、H13、I01、I02、I03、I07 更新为 implemented；I04、I06 并入自定义 Benchmark；I05 真实 VolumeSnapshot 与跨命名空间恢复已验证。验收资源已清理；残余限制为真实 rke2 未验证、k3s 标准扫描 132 项全部 fail 未逐项分析、外部通知渠道需真实凭据。
 
 ## 12. 外部依赖与验收边界
@@ -1013,3 +1013,10 @@ Kcloude 已有 RoleTemplate：cluster-admin、cluster-owner、cluster-member、c
 - 已实现并本地验收：workload 统一 `cluster-tools` 目录/values-schema/install/upgrade/configure/uninstall/remove-crds/launch 与 `/v1/tool-proxy` 代理、`workload_helm_operations` 落库操作队列；Monitoring/Logging/alerting-drivers 入口迁移且旧 `/api/observability/stacks*` 委托兼容；Istio VirtualService/DestinationRule 与 Gatekeeper ConstraintTemplate/Constraint 专属页面/API；Feature `istio-virtual-service-ui` 默认开启与迁移脚本；RBAC 新资源与 cluster-member 只读；前端集群工具/Istio/Gatekeeper 页面与路由菜单。
 - OrbStack 真实验收：Monitoring 状态、Logging 全生命周期、alerting-drivers 安装、Istio 安装/配置与 VS/DR CRUD/kubectl/Feature 开关、Gatekeeper 安装/模板/约束 CRUD 与真实 Pod 拒绝/放行、NeuVector Manager UI 代理 200；Longhorn/NeuVector 完整就绪受本地环境/日期限制未通过。
 - Docker Desktop 迁移后复验：Monitoring、Logging 全生命周期、Istio 与 Gatekeeper（含真实 Pod 拒绝/放行）通过；alerting-drivers 因 amd64-only 镜像在 arm64 节点被 kubelet 拒绝、NeuVector/Longhorn 沿用已知限制。详见 `docs/P10_IMPLEMENTATION_NOTES.md` 与 `docs/PENDING_ACCEPTANCE.md`。
+
+## 2026-12-30 本地缺口收尾摘要
+
+- P8 前端：补齐 RKE2/K3s 供给集群、机器配置、集群模板、机器、etcd 快照与轮换页面、路由与菜单；P8 API 本地运行时复验与测试数据清理通过；`npm run build` 通过。
+- C08：实现集群级 `enableNetworkPolicy`，Docker Desktop 运行时验证策略删除/重建与用户策略保留。
+- P7：`authorization-cache-ttl-seconds` / `authorization-deny-cache-ttl-seconds` 已接入 auth 授权缓存。
+- 浏览器交互验收与其余未验收项继续维护在 `docs/PENDING_ACCEPTANCE.md`。
