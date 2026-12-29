@@ -41,3 +41,7 @@
 
 ## 未完成与未验收
 见 `docs/PENDING_ACCEPTANCE.md`。
+## 2026-12-30 本地残余项收尾
+
+- 授权缓存设置接线：`kcloude-auth` 新增 `rbac_cache.go`，`/internal/rbac/authorize` 读取 `authorization-cache-ttl-seconds` 与 `authorization-deny-cache-ttl-seconds`（默认 0 不缓存，TTL 配置每 15 秒刷新），允许/拒绝结果分别按对应 TTL 缓存，最大 5000 条并清理过期项；新增 `TestParseRBACCacheTTL`。
+- 真实浏览器品牌/横幅验收、restricted-admin 细粒度矩阵、webhook 规则全集、`managed-system-upgrade-controller` 自动安装等仍保留在 `docs/PENDING_ACCEPTANCE.md`。

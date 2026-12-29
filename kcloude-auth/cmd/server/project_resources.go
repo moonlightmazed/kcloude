@@ -2124,7 +2124,7 @@ func startRBACHTTP(h *server.Hertz) {
 			response.Fail(c, http.StatusBadRequest, "缺少 actor")
 			return
 		}
-		decision, err := rbac.Authorize(ctx, authDB, req)
+		decision, err := cachedRBACAuthorize(ctx, req)
 		if err != nil {
 			logger.Printf("[auth] RBAC 授权评估失败: %v", err)
 			response.Fail(c, http.StatusInternalServerError, "权限评估失败")
