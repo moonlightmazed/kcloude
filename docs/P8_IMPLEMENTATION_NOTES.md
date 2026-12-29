@@ -39,6 +39,13 @@
 - 动态驱动：创建、schema 下载、二进制校验和、停用、active 过滤、删除均通过。
 - RBAC/可见性：经网关创建临时用户 `p8alice`/`p8bob` 并绑定 `clusters-create`；alice 凭据仅本人可见，bob 获取/删除 403；alice 创建并暂停/删除自己的集群，bob 暂停 403。测试后已清理用户与绑定。
 
+### P8 前端页面（2026-12-30 补齐）
+
+- `kcloude-web/src/pages/provisioning.jsx` 新增 RKE2/K3s 供给集群、机器配置、集群模板、机器、etcd 快照与轮换页面；保留 P9 托管集群、Kontainer 驱动、云凭据页面。
+- 新增路由 `/provisioning/provisioned`、`/provisioning/machine-configs`、`/provisioning/templates`、`/provisioning/machines`、`/provisioning/snapshots` 与菜单入口；页面提供创建/编辑/暂停/恢复/同步/删除供给集群、注册命令与重置、KDM 版本选择、`enableNetworkPolicy` 开关、机器配置 CRUD、模板/修订/问答与 fromTemplate 创建、机器 cordon/uncordon/drain/forceDelete/SSH 密钥、快照创建/删除/恢复与证书/加密密钥轮换。
+- 本地运行时验证：KDM 版本、Custom 集群创建/注册命令/暂停/恢复/同步/更新/删除、`enableNetworkPolicy` 记录同步、机器配置创建/删除、模板/修订/listquestions/fromTemplate 创建与删除、快照/恢复/轮换意图与删除；测试数据清理后 `p8-*` 计数为 0。
+- `cd kcloude-web && npm run build` 通过（3070 modules）；无头浏览器登录后加载 P8 五个页面 smoke 通过（无页面/接口错误）。表单交互验收仍记录在 `docs/PENDING_ACCEPTANCE.md`。
+
 ## 验收环境处理
 
 - 本地验收期间临时调整的 `system_settings.mfa=false` 与 `agent-tls-mode=system-store` 已通过系统设置接口恢复为 `true` / `strict`。
@@ -53,4 +60,4 @@
 
 ## 未完成与未验收
 
-见 `docs/PENDING_ACCEPTANCE.md`「P8 未完成与未验收项」：真实 k3s/RKE2 节点引导与安装、云驱动真实 API、真实 S3/KMS/etcd 快照、节点运维动作与 unmanaged 运行时验收、KDM 远端/stale 运行时、模板强制非管理员路径、机器池滚动并发与升级分批/drain、Plan 中快照/轮换执行指令与 `machineSelectorConfig`/`agentEnvVars` 消费、以及 P8 前端页面。
+见 `docs/PENDING_ACCEPTANCE.md`「P8 未完成与未验收项」：真实 k3s/RKE2 节点引导与安装、云驱动真实 API、真实 S3/KMS/etcd 快照、节点运维动作与 unmanaged 运行时验收、KDM 远端/stale 运行时、模板强制非管理员路径、机器池滚动并发与升级分批/drain、Plan 中快照/轮换执行指令与 `machineSelectorConfig`/`agentEnvVars` 消费、P8 前端浏览器验收。

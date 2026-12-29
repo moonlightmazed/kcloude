@@ -30,6 +30,11 @@ export const menuGroups = [
     items: [
       { key: '/clusters', label: '集群管理', icon: <ClusterOutlined /> },
       { key: '/provisioning/clusters', label: '托管集群（未验收）', icon: <CloudServerOutlined /> },
+      { key: '/provisioning/provisioned', label: '供给集群（RKE2/K3s）', icon: <CloudServerOutlined /> },
+      { key: '/provisioning/machine-configs', label: '机器配置', icon: <SettingOutlined /> },
+      { key: '/provisioning/templates', label: '集群模板', icon: <BranchesOutlined /> },
+      { key: '/provisioning/machines', label: '机器', icon: <HddOutlined /> },
+      { key: '/provisioning/snapshots', label: 'etcd 快照与轮换', icon: <DatabaseOutlined /> },
       { key: '/provisioning/drivers', label: '集群驱动', icon: <AppstoreOutlined /> },
       { key: '/k8s-resources', label: 'Kubernetes 资源', icon: <ApartmentOutlined /> },
       { key: '/nodes', label: '节点管理', icon: <CloudServerOutlined /> },

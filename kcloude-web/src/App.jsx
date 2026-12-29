@@ -69,6 +69,11 @@ export default function App() {
         <Route path="/overview" element={<Dashboard />} />
         <Route path="/clusters" element={<Clusters />} />
         <Route path="/provisioning/clusters" element={<Provisioning initialTab="clusters" />} />
+        <Route path="/provisioning/provisioned" element={<Provisioning initialTab="provisioned" />} />
+        <Route path="/provisioning/machine-configs" element={<Provisioning initialTab="machine-configs" />} />
+        <Route path="/provisioning/templates" element={<Provisioning initialTab="templates" />} />
+        <Route path="/provisioning/machines" element={<Provisioning initialTab="machines" />} />
+        <Route path="/provisioning/snapshots" element={<Provisioning initialTab="snapshots" />} />
         <Route path="/provisioning/drivers" element={<Provisioning initialTab="drivers" />} />
         <Route path="/k8s-resources" element={<KubernetesResources />} />
         <Route path="/nodes" element={<Nodes />} />
