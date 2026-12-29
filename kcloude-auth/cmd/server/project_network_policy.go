@@ -2,15 +2,23 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 
+	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/crud"
 	kubeutil "kcloude/kcloude-common/k8s"
+	"kcloude/kcloude-common/middleware"
 )
 
 const (
@@ -62,10 +70,47 @@ func buildSystemProjectAllowAllNetworkPolicy(namespace, systemProjectCode string
 	}
 }
 
+func clusterNetworkPolicyEnabled(ctx context.Context, cluster string) bool {
+	target := strings.TrimRight(config.Get("SVC_CLUSTER", "http://127.0.0.1:9001"), "/") + "/internal/clusters/" + url.PathEscape(strings.TrimSpace(cluster))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return true
+	}
+	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		return true
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return true
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	var parsed struct {
+		Data map[string]any `json:"data"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return true
+	}
+	if value, ok := parsed.Data["enableNetworkPolicy"]; ok && value != nil {
+		if enabled, ok := value.(bool); ok {
+			return enabled
+		}
+	}
+	return true
+}
+
 func ensureProjectNetworkPolicy(ctx context.Context, cluster, namespace string, project map[string]any) error {
 	clients, err := kubeutil.ClientsForCluster(ctx, cluster)
 	if err != nil {
 		return fmt.Errorf("连接集群 %s 失败: %w", cluster, err)
+	}
+	return applyProjectNetworkPolicy(ctx, clients, namespace, project, clusterNetworkPolicyEnabled(ctx, cluster))
+}
+
+func applyProjectNetworkPolicy(ctx context.Context, clients *kubeutil.Clients, namespace string, project map[string]any, enabled bool) error {
+	if !enabled {
+		return deleteManagedNetworkPolicies(ctx, clients, namespace)
 	}
 	projectCode := crud.TextField(project, "code")
 	if projectCode == "" {
@@ -101,6 +146,25 @@ func ensureProjectNetworkPolicy(ctx context.Context, cluster, namespace string, 
 		return err
 	}
 	return upsertNetworkPolicy(ctx, clients, buildProjectDefaultNetworkPolicy(namespace, projectCode, systemProjectCode))
+}
+
+func deleteManagedNetworkPolicies(ctx context.Context, clients *kubeutil.Clients, namespace string) error {
+	policies, err := clients.Kube.NetworkingV1().NetworkPolicies(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	for _, policy := range policies.Items {
+		if policy.Labels[rancherPolicyCreatorLabel] != rancherPolicyCreatorValue {
+			continue
+		}
+		if err := clients.Kube.NetworkingV1().NetworkPolicies(namespace).Delete(ctx, policy.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func upsertNetworkPolicy(ctx context.Context, clients *kubeutil.Clients, desired *networkingv1.NetworkPolicy) error {

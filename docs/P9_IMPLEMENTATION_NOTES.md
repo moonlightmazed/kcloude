@@ -37,6 +37,13 @@
 - `bash scripts/test-all.sh` 通过（17 个模块；含新增 provisioning、RBAC、cluster 测试）。
 - `cd kcloude-web && npm run build` 通过（仅 chunk 体积提示）。
 
+### C08 集群级 enableNetworkPolicy（2026-12-30 补齐）
+
+- `kcloude-provisioning` 创建/更新供给集群时把 `enableNetworkPolicy` 同步写入平台 `cluster_clusters`；`kcloude-cluster` 内部元数据接口返回该字段；`kcloude-auth` 的 Project NetworkPolicy 协调按集群设置决定是否创建 Rancher 管理的默认策略。
+- `enableNetworkPolicy=false` 时删除命名空间中带 `cattle.io/creator=norman` 的 Rancher 管理策略（`np-default`/`np-default-allow-all`），保留用户自定义策略；恢复 true 时重新创建；集群元数据缺失时保持既有默认行为。
+- 单测：`TestApplyProjectNetworkPolicyDisabledDeletesOnlyRancherManagedPolicies`、`TestClusterNetworkPolicyEnabledReadsClusterMetadata`；本地运行时在 Docker Desktop 切换 `docker-desktop` 集群开关，`default` 命名空间 `np-default` 42 秒内删除，恢复 true 后 60 秒内重建。
+- P8 前端供给集群创建/编辑表单已暴露 `enableNetworkPolicy` 开关；无头浏览器页面加载 smoke 通过。
+
 ## 验收环境处理
 
 - 本地验收期间临时调整的 `system_settings.mfa=false` 已通过系统设置接口恢复为 `true`；`agent-tls-mode` 保持 `strict`。
@@ -45,4 +52,4 @@
 
 ## 未完成与未验收
 
-见 `docs/PENDING_ACCEPTANCE.md`「P9 未完成与未验收项」：真实 AKS/EKS/GKE 云 API 与凭据、真实云端 kubeconfig 可用性与资源同步、真实云删除/导入/升级回滚、高级配置字段真实生效与真实驱动元数据源、P9 前端浏览器验收、M06/M08 operator 方案、M05 命令式 API 扩展与配置字段全集、C08 集群级 `enableNetworkPolicy` 开关、多实例控制器协调。
+见 `docs/PENDING_ACCEPTANCE.md`「P9 未完成与未验收项」：真实 AKS/EKS/GKE 云 API 与凭据、真实云端 kubeconfig 可用性与资源同步、真实云删除/导入/升级回滚、高级配置字段真实生效与真实驱动元数据源、P9 前端浏览器验收、M06/M08 operator 方案、M05 命令式 API 扩展与配置字段全集、多实例控制器协调。

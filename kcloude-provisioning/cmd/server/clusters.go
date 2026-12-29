@@ -568,6 +568,7 @@ func (a *provisioningApp) createClusterInternal(ctx context.Context, c *app.Requ
 		"kubernetesVersion": text(record["kubernetesVersion"]), "owner": actor,
 		"status": "Provisioning", "syncStatus": "Pending", "importMode": "provisioned",
 		"conditions": conditions, "nodes": 0, "readyNodes": 0,
+		"enableNetworkPolicy": mapBool(record, "enableNetworkPolicy", true),
 	}
 	if _, err := a.createClusterRecord(ctx, clusterPayload); err != nil {
 		_ = a.deleteRow(ctx, "provisioning_clusters", id)
@@ -836,6 +837,7 @@ func (a *provisioningApp) updateCluster(ctx context.Context, c *app.RequestConte
 		"description": record["description"], "labels": record["labels"], "annotations": record["annotations"],
 		"kubernetesVersion": record["kubernetesVersion"], "fleetWorkspaceName": record["fleetWorkspaceName"],
 		"conditions": record["conditions"], "status": record["status"], "paused": record["paused"],
+		"enableNetworkPolicy": record["enableNetworkPolicy"],
 	})
 	if err := a.reconcileCluster(ctx, id); err != nil {
 		a.logCluster(ctx, text(record["name"]), "warning", "协调失败: "+err.Error(), mapInt(record, "generation", 1))
@@ -1218,6 +1220,7 @@ func (a *provisioningApp) applyClusterUpdate(ctx context.Context, c *app.Request
 		"description": record["description"], "labels": record["labels"], "annotations": record["annotations"],
 		"kubernetesVersion": record["kubernetesVersion"], "fleetWorkspaceName": record["fleetWorkspaceName"],
 		"conditions": record["conditions"], "status": record["status"],
+		"enableNetworkPolicy": record["enableNetworkPolicy"],
 	})
 	return a.reconcileCluster(ctx, id)
 }

@@ -108,6 +108,9 @@ func provisioningCreateClusterHandler(conn *sql.DB) app.HandlerFunc {
 		if paused, ok := body["paused"].(bool); ok {
 			cluster["paused"] = paused
 		}
+		if enableNetworkPolicy, ok := body["enableNetworkPolicy"].(bool); ok {
+			cluster["enableNetworkPolicy"] = enableNetworkPolicy
+		}
 		encoded, err := json.Marshal(cluster)
 		if err != nil {
 			response.Fail(c, http.StatusInternalServerError, "序列化集群失败")
