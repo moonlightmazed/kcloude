@@ -131,6 +131,7 @@ func intOf(v any) int {
 
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	registerLiveResources(h)
+	registerGatekeeperResources(h)
 	h.GET("/api/config/project-resources", projectResourcesListHandler)
 	h.POST("/api/config/project-resources", projectResourcesCreateHandler)
 	h.PUT("/api/config/project-resources/:kind/:namespace/:name", projectResourcesItemHandler)

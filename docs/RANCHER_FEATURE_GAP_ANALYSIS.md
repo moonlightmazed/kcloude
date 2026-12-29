@@ -187,7 +187,7 @@
 | F03 | NetworkPolicy | `managementuser/networkpolicy` | 已实现 | implemented | — | OrbStack | — |
 | F04 | Endpoints/DNS 关联视图 | `managementagent/{endpoints,dnsrecord}` | 有 kubeEndpoint 类型，无独立视图 | missing | 端点与 DNS 记录页面 | OrbStack | P7 |
 | F05 | Ingress Controller 状态 | dashboard 集成 | 已实现 | implemented | — | OrbStack | — |
-| F06 | Istio / Service Mesh | rancher-istio chart、`istio-virtual-service-ui` | 缺失 | missing | 见 O03 | OrbStack | P10 |
+| F06 | Istio / Service Mesh | rancher-istio chart、`istio-virtual-service-ui` | implemented | 已实现 Istio 集群工具安装与 VirtualService/DestinationRule 页面/CRUD、Feature 开关；OrbStack 与 Docker Desktop 已安装并验证资源 CRUD/kubectl/412；Kiali/真实网关流量未验收 | 单测 + 本地运行时 | P10 |
 | F07 | PVC 完整 spec 与扩容 | `norman/customization/persistentvolumeclaim` | 扩容已实现；创建不支持 volumeMode、dataSource（PVC 克隆）、selector（`kcloude-storage/cmd/server/k8s.go:80-148`） | partial | 创建 PVC 时可选 dataSource/volumeMode | OrbStack | P7 |
 | F08 | PV | K8s 资源 | 已实现 | implemented | — | OrbStack | — |
 | F09 | StorageClass 与默认类 | `norman/store/storageclass` | 已实现，含默认类切换（`kcloude-storage/cmd/server/k8s.go:359-378,493-520`）；缺 mountOptions、allowedTopologies；切换默认类非原子 | implemented | 补字段；原子化 | OrbStack | P7 |
@@ -314,12 +314,12 @@ P9 已实现 `kcloude-provisioning` 托管集群（AKS/EKS/GKE）与 Kontainer �
 | M06 | operator 权限与云凭据下发 | `management/authprovisioningv2` | not-applicable | 按 Q7 不安装 operator chart；由 provisioning 控制器按集群引用解密云凭据并在内存使用，等价覆盖权限与下发 | 单测 + 本地运行时（模拟云） | P9 |
 | M07 | 上游配置刷新 | `management/clusterupstreamrefresher`、`*-refresh` 设置 | implemented | 已实现 `aks-refresh`/`eks-refresh`/`gke-refresh` 周期刷新、手动 refresh、数据库原子 claim 与同步中 409、EKS/GKE Token 续期；模拟云 API 验收通过 | 单测 + 本地运行时（模拟云） | P9 |
 | M08 | operator 生命周期 | `management/clusteroperator` | not-applicable | 按 Q7 不安装 operator chart；控制器作为 provisioning 后台任务运行，任务状态落库、失败重试有上限并写条件 | 单测 + 本地运行时（模拟云） | P9 |
-| O01 | Monitoring | rancher-monitoring `106.0.0+up66.7.1-rancher.2` | 见 H01 | partial | 纳入统一「集群工具」入口 | OrbStack | P10 |
-| O02 | Logging | rancher-logging `106.0.0+up4.10.0-rancher.1` | 见 H08 | partial | 同上 | OrbStack | P10 |
-| O03 | Istio | rancher-istio `106.0.0+up1.22.1`、`istio-virtual-service-ui` | 缺失 | missing | 安装选项、VirtualService/DestinationRule 页面 | OrbStack | P10 |
-| O04 | OPA Gatekeeper | rancher-gatekeeper、rancher-gatekeeper-crd | 缺失 | missing | 安装、Constraint/Template 页面 | OrbStack | P10 |
-| O05 | NeuVector | neuvector `106.0.0+up2.8.5` | 缺失 | missing | 安装、状态、Launch | OrbStack | P10 |
-| O06 | Longhorn | longhorn `106.0.0+up1.6.4` | 缺失 | missing | 安装、状态、Launch | OrbStack | P10 |
+| O01 | Monitoring | rancher-monitoring `106.0.0+up66.7.1-rancher.2` | implemented | 纳入 workload `cluster-tools` 统一入口；OrbStack 状态读取与 Docker Desktop 真实安装就绪通过；`/api/observability/stacks*` 委托兼容 | 单测 + 本地运行时 | P10 |
+| O02 | Logging | rancher-logging `106.0.0+up4.10.0-rancher.1` | implemented | 统一安装/配置/卸载/删除 CRD；OrbStack 与 Docker Desktop 真实验证安装就绪、configure 升级、卸载保留 CRD、删除 CRD 后重装 | 单测 + 本地运行时 | P10 |
+| O03 | Istio | rancher-istio `106.0.0+up1.22.1`、`istio-virtual-service-ui` | implemented | 统一安装/升级/卸载、Feature 默认开启、VirtualService/DestinationRule 页面与 CRUD；OrbStack 与 Docker Desktop 验证安装（关闭 Kiali）、资源 CRUD/kubectl 与 Feature 412；Kiali/真实流量未验收 | 单测 + 本地运行时 | P10 |
+| O04 | OPA Gatekeeper | rancher-gatekeeper、rancher-gatekeeper-crd | implemented | 统一安装/配置/卸载、ConstraintTemplate/Constraint 页面与约束 API；OrbStack 与 Docker Desktop 验证安装、模板/约束 CRUD、无标签 Pod 拒绝/带标签放行、dryrun 更新与删除；Catalog 无 106.0.0 使用 104.0.1 | 单测 + 本地运行时 | P10 |
+| O05 | NeuVector | neuvector `106.0.0+up2.8.5` | partial | 统一安装/状态/Launch 与 `/v1/tool-proxy` 代理已实现；OrbStack 验证 launch 票据与 Manager UI 代理 200；chart 内置 CA 在当前日期已过期导致 controller 未就绪、安装超时，完整安全能力待真实环境复验 | 单测 + 本地运行时（部分） | P10 |
+| O06 | Longhorn | longhorn `106.0.0+up1.6.4` | partial | 统一安装（CRD chart 前置）/状态/Launch 与代理已实现；OrbStack 单节点 manager CrashLoopBackOff/前置条件不足导致安装超时，未验收存储与 UI Launch | 单测 + 本地运行时（部分） | P10 |
 | O07 | Kubewarden | release-v2.11 无此 chart | 不适用 | not-applicable | — | — | — |
 | O08 | Pipelines、多集群应用、Global DNS | 已移除 | 不适用 | not-applicable | — | — | — |
 | P01 | webhook 校验/变更规则全集（27 个） | rancher-webhook v0.7.0 | 业务层部分覆盖 | partial | 建立规则→实现位置对照，逐条补齐 | 单测 | P7 |
@@ -1007,3 +1007,9 @@ Kcloude 已有 RoleTemplate：cluster-admin、cluster-owner、cluster-member、c
 
 - 已实现并验收（模拟云）：Kontainer 驱动（内置 aks/eks/gke + 动态 + 启停/刷新/校验和/删除保护）、AKS/EKS/GKE REST 适配器与凭据校验、托管集群创建/导入/更新/刷新/删除、节点池归一化与伸缩、版本升级与失败回滚、EKS/GKE kubeconfig Token 续期、条件与落库 operation 重试、云凭据与 kubeconfig 加密脱敏、RBAC（`kontainerdrivers-manage`、`clusters-create` 只读驱动）、`*-refresh` 设置与前端三 Tab 页面构建。
 - 未完成/未验收项见 `docs/PENDING_ACCEPTANCE.md`：真实 AKS/EKS/GKE 云 API 与凭据、真实云端 kubeconfig/资源同步、真实云删除/导入/升级回滚、高级配置字段真实生效、前端浏览器验收、M06/M08 operator 方案、M05 命令式 API 扩展与字段全集、C08 集群级 `enableNetworkPolicy`、多实例控制器协调。
+
+## P10 进展摘要（2026-12-30）
+
+- 已实现并本地验收：workload 统一 `cluster-tools` 目录/values-schema/install/upgrade/configure/uninstall/remove-crds/launch 与 `/v1/tool-proxy` 代理、`workload_helm_operations` 落库操作队列；Monitoring/Logging/alerting-drivers 入口迁移且旧 `/api/observability/stacks*` 委托兼容；Istio VirtualService/DestinationRule 与 Gatekeeper ConstraintTemplate/Constraint 专属页面/API；Feature `istio-virtual-service-ui` 默认开启与迁移脚本；RBAC 新资源与 cluster-member 只读；前端集群工具/Istio/Gatekeeper 页面与路由菜单。
+- OrbStack 真实验收：Monitoring 状态、Logging 全生命周期、alerting-drivers 安装、Istio 安装/配置与 VS/DR CRUD/kubectl/Feature 开关、Gatekeeper 安装/模板/约束 CRUD 与真实 Pod 拒绝/放行、NeuVector Manager UI 代理 200；Longhorn/NeuVector 完整就绪受本地环境/日期限制未通过。
+- Docker Desktop 迁移后复验：Monitoring、Logging 全生命周期、Istio 与 Gatekeeper（含真实 Pod 拒绝/放行）通过；alerting-drivers 因 amd64-only 镜像在 arm64 节点被 kubelet 拒绝、NeuVector/Longhorn 沿用已知限制。详见 `docs/P10_IMPLEMENTATION_NOTES.md` 与 `docs/PENDING_ACCEPTANCE.md`。

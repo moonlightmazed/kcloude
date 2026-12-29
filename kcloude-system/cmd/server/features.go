@@ -29,7 +29,7 @@ type featureDefinition struct {
 func featureDefinitions() []featureDefinition {
 	return []featureDefinition{
 		{Name: "unsupported-storage-drivers", Description: "允许不支持的存储驱动", Default: false, Dynamic: true, Classification: "dynamic"},
-		{Name: "istio-virtual-service-ui", Description: "Istio VirtualService UI", Default: false, Dynamic: true, Classification: "dynamic"},
+		{Name: "istio-virtual-service-ui", Description: "Istio VirtualService UI", Default: true, Dynamic: true, Classification: "dynamic"},
 		{Name: "cluster-agent-scheduling-customization", Description: "自定义集群 Agent 调度", Default: false, Dynamic: true, Classification: "dynamic"},
 		{Name: "aggregatedroletemplates", Description: "聚合 RoleTemplate", Default: false, Dynamic: true, Classification: "dynamic"},
 		{Name: "provisioningv2-fleet-workspace-back-population", Description: "Fleet Workspace 回填", Default: false, Dynamic: true, Classification: "dynamic", DependsOn: []string{"provisioningv2"}},

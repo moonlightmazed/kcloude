@@ -25,7 +25,7 @@
 | 5 | P6 备份、CIS、PSA、运维安全 | 完成（OrbStack + 真实 MinIO/k3s/VolumeSnapshot 验收通过） |
 | 6 | P8 集群供给（RKE2/K3s） | 完成（代码、本地 API 运行时验收与文档）；真实节点/云驱动/S3/KMS/前端待验收 |
 | 7 | P9 托管集群与集群驱动 | 完成（代码、单测、本地模拟云运行时验收与文档）；真实云/前端浏览器待验收 |
-| 8 | P10 集群工具与默认仓库 | 待开始 |
+| 8 | P10 集群工具与默认仓库 | 完成（代码、单测、OrbStack/Docker Desktop 本地验收与文档）；部分工具/浏览器待验收 |
 | 9 | P7 系统设置、审计、Support Bundle、收尾 | 待开始 |
 
 ### P4b 实施进度（2026-12-28）
@@ -770,6 +770,10 @@ P2 已按已确认的单活 Agent、平台代理 kubeconfig、一次性注册 To
 ## P9 实施进度（2026-12-29）
 
 > 已按 `docs/P9_DESIGN.md` 与 Q7 方向实施 P9：与 P8 共用 `kcloude-provisioning`（9013），自研控制器直接调用可配置云 REST 适配器，不安装 operator chart；新增 `provisioning_kontainer_drivers` 表与 `aks-refresh`/`eks-refresh`/`gke-refresh` 设置，托管集群复用 `provisioning_clusters`（`hosted=true`）。完成内置 aks/eks/gke 驱动 seed、动态驱动 CRUD/元数据/校验和/启停/删除保护，AKS（Azure AD + ARM）、EKS（SigV4 + 本地 STS 预签名 Token）、GKE（Service Account JWT + OAuth）客户端，托管集群创建/导入/伸缩/升级/刷新/删除、kubeconfig 加密回写与 EKS/GKE Token 续期、条件与落库 operation 重试/升级失败回滚、RBAC 与前端托管集群/云凭据/Kontainer 驱动三 Tab 页面。详细证据见 `docs/P9_IMPLEMENTATION_NOTES.md`，编码级设计见 `docs/P9_DESIGN.md`；真实云 API/凭据、真实云端 kubeconfig 与资源同步、真实云删除/导入/升级回滚、前端浏览器验收、M06/M08 operator 方案、M05 命令式 API 扩展与字段全集、C08 集群级 `enableNetworkPolicy`、多实例控制器协调等未完成/未验收项统一维护在 `docs/PENDING_ACCEPTANCE.md`。
+
+## P10 实施进度（2026-12-30）
+
+> 已按 `docs/P10_DESIGN.md` 与 Q8 方向实施 P10：在 `kcloude-workload` 新增统一 `cluster-tools` 安装器与 `workload_helm_operations` 操作队列，统一管理 Monitoring、Logging、alerting-drivers、Istio、OPA Gatekeeper、NeuVector、Longhorn；P5 `/api/observability/stacks*` 路由委托到 cluster-tools，前端 Monitoring/Logging API 已切换。新增 Istio VirtualService/DestinationRule 与 Gatekeeper ConstraintTemplate/Constraint 专属页面/API，`istio-virtual-service-ui` Feature 默认开启；新增 `/v1/tool-proxy` 一次性票据 + 签名 cookie 代理与 NeuVector/Longhorn Launch。OrbStack 真实验收通过 Monitoring 状态、Logging 全生命周期、alerting-drivers、Istio 安装与 VS/DR CRUD/kubectl/Feature 开关、Gatekeeper 安装与真实违规 Pod 拒绝/放行、NeuVector Manager UI 代理 200；Docker Desktop 迁移后复验 Monitoring、Logging 全生命周期、Istio 与 Gatekeeper（含真实 Pod 拒绝/放行）。NeuVector 完整就绪受 chart 内置证书在当前日期过期限制，Longhorn 受单节点前置条件限制，Docker Desktop 上 alerting-drivers 受 arm64 节点与 amd64-only 镜像限制，详见 `docs/P10_IMPLEMENTATION_NOTES.md` 与 `docs/PENDING_ACCEPTANCE.md`。
 
 ## 10. P7：系统设置、审计、Feature Flags 与收尾
 

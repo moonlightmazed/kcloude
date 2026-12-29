@@ -91,6 +91,8 @@ func main() {
 	h.GET("/v1/pod-terminal", gw.publicProxy(gw.Services["workload"]))
 	// Grafana 入口由观测服务用一次性票据换取会话 cookie，浏览器导航无法携带访问令牌。
 	h.Any("/v1/grafana/*path", gw.publicProxy(gw.Services["observability"]))
+	// 集群工具 UI（NeuVector / Longhorn）同样使用一次性票据换会话 cookie。
+	h.Any("/v1/tool-proxy/*path", gw.publicProxy(gw.Services["workload"]))
 	h.Any("/k8s/clusters/:clusterId/*path", gw.proxyKubeconfig)
 	h.POST("/api/auth/providers/:provider/refresh", middleware.Auth(gw.verifyToken), gw.authorize, gw.proxy)
 	h.POST("/api/auth/providers/:provider/logout", middleware.Auth(gw.verifyToken), gw.authorize, gw.proxy)

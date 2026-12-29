@@ -48,6 +48,7 @@ export const menuGroups = [
       { key: '/workloads/jobs', label: '任务', icon: <BranchesOutlined /> },
       { key: '/workloads/helm', label: 'Helm 应用', icon: <AppstoreOutlined /> },
       { key: '/workloads/catalog', label: 'Chart 仓库', icon: <DatabaseOutlined /> },
+      { key: '/workloads/cluster-tools', label: '集群工具', icon: <ToolOutlined /> },
     ],
   },
   {
@@ -57,6 +58,8 @@ export const menuGroups = [
       { key: '/network/services', label: 'Service', icon: <GlobalOutlined /> },
       { key: '/network/ingress', label: 'Ingress', icon: <ApartmentOutlined /> },
       { key: '/network/policies', label: '网络策略', icon: <SafetyCertificateOutlined /> },
+      { key: '/network/istio-virtual-services', label: 'Istio VirtualService', icon: <GlobalOutlined /> },
+      { key: '/network/istio-destination-rules', label: 'Istio DestinationRule', icon: <GlobalOutlined /> },
     ],
   },
   {
@@ -78,6 +81,8 @@ export const menuGroups = [
       { key: '/config/autoscaling', label: '弹性伸缩', icon: <SlidersOutlined /> },
       { key: '/config/policies', label: '策略与配额', icon: <SafetyCertificateOutlined /> },
       { key: '/config/project-resources', label: 'Project 凭据', icon: <KeyOutlined /> },
+      { key: '/config/gatekeeper-templates', label: 'Gatekeeper 模板', icon: <SafetyCertificateOutlined /> },
+      { key: '/config/gatekeeper-constraints', label: 'Gatekeeper 约束', icon: <SafetyCertificateOutlined /> },
     ],
   },
   {

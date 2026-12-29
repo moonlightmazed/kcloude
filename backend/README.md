@@ -199,6 +199,7 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 | `KCLOUDE_LOG_TOPIC` | `kcloudde.logs` | 日志 Kafka topic（JSON：pod/level/msg/time/cluster/id），消费者写入 MySQL + ES |
 | `LOGGING_KAFKA_BROKERS` | 空 | 安装 Logging 时自动创建到 Kafka 的 ClusterFlow / ClusterOutput；为空只安装组件、不创建流水线。必须是集群内 Pod 可达的地址 |
 | `OBSERVABILITY_CHART_BASE_URL` | `https://charts.rancher.io/assets` | Monitoring / Logging / Alerting Drivers chart 下载根地址，离线环境指向镜像 |
+| `CLUSTER_TOOL_CHART_BASE_URL` | 空（回退 `OBSERVABILITY_CHART_BASE_URL`） | 集群工具（Monitoring/Logging/Alerting Drivers/Istio/Gatekeeper/NeuVector/Longhorn）chart 下载根地址，离线环境指向镜像 |
 | `OBSERVABILITY_KUBECTL_REPOSITORY` / `OBSERVABILITY_KUBECTL_TAG` | 空 | 覆盖 chart 内 kubectl hook 镜像；默认 kuberlr 在 Kubernetes 1.37 等新版本上找不到匹配 kubectl，安装会卡在 `patch-sa` hook |
 | `ALERTMANAGER_POLL_INTERVAL` | `30s` | 从集群 Alertmanager 同步告警事件的轮询间隔，`0` 关闭后台轮询（仍可手动 `POST /api/observability/alertmanager/sync`） |
 | `PROMETHEUS_URL` | 空 | 未安装 Monitoring 组件的集群查询指标时回退使用的外部 Prometheus 地址 |
@@ -216,6 +217,10 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 | `ES_AUDIT_INDEX` | `kcloudde-audit` | 审计日志 ES 索引（写入幂等，启动时自动回填历史数据） |
 | `LOGIN_MAX_FAILURES` / `LOGIN_RATE_WINDOW` | `10` / `1m` | 网关登录失败限流阈值与时间窗口 |
 | `<MODULE>_LISTEN` | 见上表 | 覆盖单个模块监听地址，如 `CLUSTER_LISTEN` |
+
+## 集群工具（P10）
+
+7 个集群工具统一通过 `kcloude-workload` 的 `/api/workload/cluster-tools*` 管理（列表/values-schema/install/upgrade/configure/uninstall/remove-crds/launch），操作落库 `workload_helm_operations`（action `cluster-tool-*`），支持 `CLUSTER_TOOL_CHART_BASE_URL` 覆盖 chart 源与 `OBSERVABILITY_KUBECTL_REPOSITORY/TAG` 覆盖 chart 内 kubectl hook 镜像。P5 的 `/api/observability/stacks*` 路由委托到该实现并保持旧响应结构；Monitoring/Logging 页面 API 已切换到 cluster-tools。Istio VirtualService/DestinationRule 与 Gatekeeper ConstraintTemplate/Constraint 提供专属 live resource/CRUD 页面；NeuVector/Longhorn 提供状态与一次性票据 `/v1/tool-proxy` Launch。详见 `docs/P10_DESIGN.md`、`docs/P10_IMPLEMENTATION_NOTES.md` 与 `docs/PENDING_ACCEPTANCE.md`。
 
 ## 可观测性组件（Monitoring / Logging / Alerting Drivers）
 

@@ -16,6 +16,7 @@ var projectResources = []string{
 	"loggingflows", "loggingoutputs",
 	"projectresources", "backups", "costrows", "invoices", "tickets", "projectroletemplatebindings",
 	"namespaces", "resourcequotas", "projects", "workloadyaml", "ingresscontrollers",
+	"istiovirtualservices", "istiodestinationrules",
 }
 
 // monitoringReadResources 是监控相关的只读资源：组件状态、指标查询、告警与静默、监控 CR。
@@ -30,7 +31,8 @@ var clusterResources = []string{
 	"clusterroletemplatebindings", "projectroletemplatebindings", "persistentvolumes",
 	"storageclasses", "snapshotclasses", "ingressclasses",
 	"clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates",
-	"crds", "apiservices", "machines",
+	"crds", "apiservices", "machines", "clustertools",
+	"gatekeepertemplates", "gatekeeperconstraints",
 }
 
 var businessResources = append(append([]string{}, projectResources...), clusterResources...)
@@ -271,7 +273,7 @@ func DefaultRoleTemplates() []RoleTemplate {
 			Context:     ContextCluster,
 			Description: "集群成员，可查看集群信息、监控告警与日志，并创建项目",
 			Rules: []Rule{
-				ruleFor([]string{"clusters", "nodes", "machines", "clusterops", "projects", "namespaces", "resourcequotas", "clusterroletemplatebindings", "storageclasses", "ingressclasses", "persistentvolumes", "clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates"}, readVerbs),
+				ruleFor([]string{"clusters", "nodes", "machines", "clusterops", "projects", "namespaces", "resourcequotas", "clusterroletemplatebindings", "storageclasses", "ingressclasses", "persistentvolumes", "clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates", "clustertools", "gatekeepertemplates", "gatekeeperconstraints"}, readVerbs),
 				ruleFor([]string{"projects"}, []string{"create"}),
 				// 下游已映射为 Kubernetes view（含 chart 的 monitoring-view 聚合角色），
 				// 平台层对监控资源同样给只读，写操作仍只有集群所有者可以执行。
@@ -387,6 +389,7 @@ func DefaultRoleTemplates() []RoleTemplate {
 					"monitoringqueries", "servicemonitors", "podmonitors", "alertmanagerconfigs", "alertmanagersilences",
 					"loggingflows", "loggingoutputs",
 					"backups", "costrows", "invoices", "tickets", "workloadyaml", "ingresscontrollers",
+					"istiovirtualservices", "istiodestinationrules",
 				}, writeVerbs),
 				ruleFor([]string{"projects", "namespaces", "resourcequotas", "projectroletemplatebindings", "persistentvolumes", "storageclasses"}, readVerbs),
 			},

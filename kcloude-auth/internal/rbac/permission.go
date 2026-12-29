@@ -50,7 +50,10 @@ var resourceAlias = map[string]string{
 	"settings": "settings", "tokens": "tokens", "webhook-config": "notifications", "license": "license",
 	"cloud-credentials": "cloudcredentials", "node-drivers": "nodedrivers",
 	"kontainer-drivers": "kontainerdrivers",
-	"machine-configs":   "machineconfigs", "cluster-templates": "clustertemplates",
+	"cluster-tools":     "clustertools", "istio-virtual-services": "istiovirtualservices",
+	"istio-destination-rules": "istiodestinationrules", "gatekeeper-templates": "gatekeepertemplates",
+	"gatekeeper-constraints": "gatekeeperconstraints",
+	"machine-configs":        "machineconfigs", "cluster-templates": "clustertemplates",
 	"cluster-template-revisions": "clustertemplaterevisions",
 }
 
@@ -173,6 +176,29 @@ func PermissionForRequest(method, path string) permission {
 	}
 	if path == "/api/system/settings-registry" {
 		return permission{Resource: "settings", Verb: "get", Scope: ScopeGlobal}
+	}
+	if strings.HasPrefix(path, "/api/workload/cluster-tools") {
+		if method == http.MethodGet {
+			return permission{Resource: "clustertools", Verb: "get", Scope: ScopeCluster}
+		}
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		action := ""
+		if len(parts) >= 4 {
+			action = parts[len(parts)-1]
+		}
+		switch action {
+		case "install", "upgrade", "configure":
+			return permission{Resource: "clustertools", Verb: "update", Scope: ScopeCluster}
+		case "uninstall", "remove-crds":
+			return permission{Resource: "clustertools", Verb: "delete", Scope: ScopeCluster}
+		case "launch":
+			return permission{Resource: "clustertools", Verb: "update", Scope: ScopeCluster}
+		}
+		return permission{Resource: "clustertools", Verb: "get", Scope: ScopeCluster}
+	}
+	if strings.HasPrefix(path, "/api/config/gatekeeper-constraints") {
+		verb := methodVerb(method, len(strings.Split(strings.Trim(path, "/"), "/")) > 3, false, nil)
+		return permission{Resource: "gatekeeperconstraints", Verb: verb, Scope: ScopeCluster}
 	}
 	if strings.HasPrefix(path, "/api/provisioning/") {
 		if perm, ok := provisioningPermissionForRequest(method, path); ok {
@@ -405,6 +431,12 @@ func resourceScope(module, rawResource, resource string) string {
 	case "workload", "network", "storage", "config":
 		if module == "workload" && rawResource == "catalog-repos" {
 			return ScopeGlobal
+		}
+		if module == "workload" && rawResource == "cluster-tools" {
+			return ScopeCluster
+		}
+		if module == "config" && (rawResource == "gatekeeper-templates" || rawResource == "gatekeeper-constraints") {
+			return ScopeCluster
 		}
 		if rawResource == "classes" {
 			return ScopeCluster

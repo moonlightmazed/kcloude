@@ -252,13 +252,8 @@ func loggingChartValues() map[string]any {
 }
 
 func registerObservabilityStackRoutes(h *server.Hertz) {
-	h.GET("/api/observability/stacks", observabilityStacksHandler)
-	h.POST("/api/observability/stacks/install", observabilityStackActionHandler("install"))
-	h.POST("/api/observability/stacks/uninstall", observabilityStackActionHandler("uninstall"))
-	// 卸载组件后 CRD 默认保留；删除 CRD 会连带删除告警规则、日志流水线等自定义资源。
-	h.POST("/api/observability/stacks/remove-crds", observabilityStackActionHandler("remove-crds"))
-	// 修改组件的 chart 配置（目前为集群级默认通知 alertmanager.config）。
-	h.POST("/api/observability/stacks/configure", observabilityStackActionHandler("configure"))
+	// P10 起统一委托给 workload 的 cluster-tools；旧处理器保留供单元测试与兼容参考。
+	registerDelegatedObservabilityStackRoutes(h)
 }
 
 func observabilityStacksHandler(ctx context.Context, c *app.RequestContext) {

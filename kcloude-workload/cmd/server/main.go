@@ -296,6 +296,7 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	startCatalogRepoRefreshLoop(conn)
 	registerLiveResources(h)
 	registerDeploymentInternalRoutes(h)
+	registerClusterToolRoutes(h)
 	h.GET("/api/workload/catalog-repos/:id/icon", catalogRepoIconHandler())
 	h.GET("/v1/pod-terminal", podTerminalWSHandler())
 	h.GET("/api/workload/namespaces", func(ctx context.Context, c *app.RequestContext) {

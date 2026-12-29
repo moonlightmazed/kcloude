@@ -94,7 +94,7 @@
 | P6 | ✅ 已验收 | §5；实施与验收记录见 §5.7 |
 | P8 | ✅ 已提交 | 代码、本地 API 运行时验收与文档完成；真实节点/云驱动/S3/KMS/前端待验收 → §6 |
 | P9 | ✅ 已实现并本地验收（模拟云） | 代码、单测、模拟云运行时验收与文档完成；真实云/前端浏览器待验收 → §7 |
-| P10 | ⬜ 未开始 | §8 |
+| P10 | ✅ 已实现并本地验收（OrbStack/Docker Desktop，部分工具受限） | 统一集群工具安装器、专属页面与代理完成；NeuVector/Longhorn 完整就绪、alerting-drivers Docker Desktop arm64 与浏览器待验收 → §8 |
 | P7 | ⬜ 未开始 | 最后执行 → §9 |
 
 ---
@@ -565,6 +565,8 @@ PVC 快照备份本身保留（Rancher 无此对象）。
 内置角色：`project-monitoring-readonly`、`events-view` 补齐（`monitoring-ui-view` 已在 P5 完成）；工具页面权限以下游 K8s RBAC（chart 自带的 ClusterRole）为最终边界。
 
 **验收**：OrbStack 逐个真实安装 / 升级 / 卸载 / 读状态；装不上的如实记录为【未验收】；卸载不丢用户资源。
+
+**实施状态（2026-12-30）**：已在 `kcloude-workload` 实现 `/api/workload/cluster-tools*` 与 `/v1/tool-proxy`，统一管理 7 个集群工具；`/api/observability/stacks*` 委托兼容并切换前端 API；新增 Istio VirtualService/DestinationRule 与 Gatekeeper ConstraintTemplate/Constraint 页面/API，Feature `istio-virtual-service-ui` 默认开启并新增迁移 `20261231_p10.sql`。OrbStack 真实验收覆盖 Monitoring 状态、Logging 全生命周期、alerting-drivers、Istio、Gatekeeper（真实违规 Pod 拒绝/放行）与 NeuVector Manager UI 代理；Docker Desktop 迁移后复验 Monitoring、Logging、Istio、Gatekeeper；NeuVector/Longhorn 完整就绪受限、alerting-drivers arm64 镜像限制、浏览器验收与 P8 前端未完成项见 `docs/PENDING_ACCEPTANCE.md` 与 `docs/P10_IMPLEMENTATION_NOTES.md`。
 
 ---
 

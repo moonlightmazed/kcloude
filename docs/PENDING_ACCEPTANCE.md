@@ -87,6 +87,24 @@
 - [ ] **C08 集群级 `enableNetworkPolicy` 开关**：原排期 P9，未实现，仍只有项目级默认 `np-default` 网络策略。
 - [ ] **多实例控制器协调**：协调循环与数据库原子刷新 claim 已实现，但运行时仅按单实例验收；多副本并发执行 create/update/delete 任务与 leader 选主未实现/未验收。
 
+## P10 未完成与未验收项
+
+### 已实现、尚未真实验收
+
+- [ ] **P10 前端浏览器验收**：集群工具、Istio VirtualService/DestinationRule、Gatekeeper ConstraintTemplate/Constraint 页面与菜单/路由已实现并通过 `npm run build`；未在浏览器逐项点击验收安装/升级/配置/卸载/删除 CRD/打开工具 UI 与表单交互。
+- [ ] **NeuVector 完整就绪与真实安全能力**：chart 安装、工具目录状态、launch 票据与 `/v1/tool-proxy` 代理（经 Kubernetes Service proxy 访问 NeuVector Manager UI 返回 200）已在 OrbStack 验证；本轮 `106.0.0+up2.8.5` chart 内置 `neuvector-internal-certs` 的 `ca.crt` 到期时间为 2026-05-17，当前日期下 controller 因证书校验失败无法 Ready，安装 10 分钟超时；需在有效证书/真实环境复验 controller Ready、enforcer/scanner 与安全策略功能。
+- [ ] **Longhorn 完整安装、状态与 Launch**：已补齐 `longhorn-crd` 前置 chart；OrbStack 单节点上 `longhorn-manager` CrashLoopBackOff、`longhorn-driver-deployer` 未就绪，安装超时；Docker Desktop 迁移后未重新等待完整超时；未在满足 open-iscsi/multipath 等前置条件的多节点集群验收存储、UI Launch 与卷操作。
+- [ ] **Istio 全功能与真实流量**：已在 OrbStack 与 Docker Desktop 验证安装（关闭 Kiali）、VirtualService/DestinationRule CRUD/kubectl 一致、Feature 开关 412；未验证 Kiali、Ingress Gateway 真实流量、mTLS/AuthorizationPolicy 与 Istio 1.22 在新版 Kubernetes 上的完整兼容性（安装日志提示 Istio 1.22 已 EOL）。
+- [ ] **Gatekeeper 版本与策略类型覆盖**：Catalog 无 106.0.0，使用 release-v2.11 Catalog 最新 `104.0.1+up3.13.0`；已验证模板/约束 CRUD 与真实 Pod 拒绝/放行；未逐项验证其他内置策略模板、审计/变更 webhook、dryrun 违规统计回填与高可用副本。
+- [ ] **真实 air-gap 镜像与离线 chart 源**：chart 下载支持 `CLUSTER_TOOL_CHART_BASE_URL` / `OBSERVABILITY_CHART_BASE_URL` 覆盖，本地通过公网 charts.rancher.io 验收；未验证离线镜像与内网 air-gap 环境。
+- [ ] **alerting-drivers 在 Docker Desktop arm64 的安装**：chart 的 `prom2teams`/`sachet` 镜像仅提供 amd64，Docker Desktop Kubernetes 节点为 arm64，kubelet 报 `no match for platform in manifest` 导致安装超时；OrbStack 上已验证 1/1 就绪。需在 amd64 节点或提供 arm64/多架构镜像后复验。
+
+### 尚未实现或能力缺口
+
+- [ ] **P8 前端页面**：供给集群、机器配置、集群模板、机器与快照页面仍未实现（P9 页面仅覆盖托管集群/云凭据/Kontainer 驱动）；相关后端 API 已存在，需补前端页面与浏览器验收。
+- [ ] **多实例工具操作队列**：工具安装/升级/卸载复用 `workload_helm_operations` 落库与进程内队列 worker；多副本同时消费同一操作、跨实例互斥与 leader 选举未实现/未验收。
+- [ ] **P5 旧页面入口收敛**：`/api/observability/stacks*` 已委托到 cluster-tools，Monitoring/Logging 页面 API 已切换到 cluster-tools；页面中的旧组件状态卡片仍保留「安装/卸载」按钮语义，未在浏览器确认与统一集群工具页的导航/文案收敛。
+
 ## 后续阶段（尚未开始）
 
-- [ ] **P10 统一安装器与专属资源页面**：按计划 §8 实施 workload 统一安装器、Monitoring/Logging 入口迁移、专属资源页面与验收。
+- [ ] 暂无新阶段；后续按 `docs/PENDING_ACCEPTANCE.md` 逐项收尾与验收。

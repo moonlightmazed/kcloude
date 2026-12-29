@@ -429,10 +429,12 @@ func runHelmOperation(id uint64) {
 	chart := mapString(op, "chart", "")
 	version := mapString(op, "version", "")
 	if execErr != nil {
-		refreshParent, refreshCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		refreshCtx := helmOperationContext(refreshParent, op)
-		_ = refreshHelmAppFromCluster(refreshCtx, op)
-		refreshCancel()
+		if !strings.HasPrefix(action, "cluster-tool-") {
+			refreshParent, refreshCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			refreshCtx := helmOperationContext(refreshParent, op)
+			_ = refreshHelmAppFromCluster(refreshCtx, op)
+			refreshCancel()
+		}
 		_ = mutateHelmOperation(id, func(current map[string]any) error {
 			current["status"] = "Failed"
 			current["progress"] = 0
@@ -629,6 +631,9 @@ func executeHelmOperation(ctx context.Context, op map[string]any) (map[string]an
 		}
 		return map[string]any{"appId": appID, "uninstalled": !dryRun, "dryRun": dryRun, "release": mapString(current, "name", "")}, nil
 	default:
+		if strings.HasPrefix(action, "cluster-tool-") {
+			return executeClusterToolOperation(ctx, action, payload)
+		}
 		return nil, fmt.Errorf("不支持的 Helm 操作 %s", action)
 	}
 }
@@ -1006,10 +1011,16 @@ func cloneMap(source map[string]any) map[string]any {
 }
 
 func auditHelmOperation(actor, action, cluster, namespace, release, chart, version, result, detail string) {
+	resource := "helm-apps"
+	auditAction := "helm." + action
+	if strings.HasPrefix(action, "cluster-tool-") {
+		resource = "cluster-tools"
+		auditAction = action
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"actor":    actor,
-		"action":   "helm." + action,
-		"resource": "helm-apps",
+		"action":   auditAction,
+		"resource": resource,
 		"cluster":  cluster,
 		"detail":   strings.TrimSpace(fmt.Sprintf("%s/%s chart=%s version=%s: %s", namespace, release, chart, version, detail)),
 		"result":   result,

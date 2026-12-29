@@ -117,6 +117,8 @@ var resources = []*crud.Resource{
 }
 
 func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
+	h.Use(istioFeatureMiddleware())
+	registerIstioLiveResources(h)
 	h.GET("/api/network/services/:id/endpoints", func(ctx context.Context, c *app.RequestContext) {
 		id, err := strconv.ParseUint(strings.TrimSpace(string(c.Param("id"))), 10, 64)
 		if err != nil {

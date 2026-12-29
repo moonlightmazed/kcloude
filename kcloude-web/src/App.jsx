@@ -41,6 +41,9 @@ import { PlatformBackup, ClusterScan, Certificates, PSATemplates } from './pages
 import { Releases } from './pages/delivery.jsx'
 import { Fleet } from './pages/fleet.jsx'
 import Provisioning from './pages/provisioning.jsx'
+import ClusterTools from './pages/cluster_tools.jsx'
+import { IstioVirtualServices, IstioDestinationRules } from './pages/istio.jsx'
+import { GatekeeperTemplates, GatekeeperConstraints } from './pages/gatekeeper.jsx'
 import { Billing, Tickets } from './pages/operation.jsx'
 import Settings from './pages/Settings.jsx'
 import { useAppStore } from './store/useAppStore.js'
@@ -77,9 +80,12 @@ export default function App() {
         <Route path="/workloads/jobs" element={<Jobs />} />
         <Route path="/workloads/helm" element={<HelmApps />} />
         <Route path="/workloads/catalog" element={<HelmCatalog />} />
+        <Route path="/workloads/cluster-tools" element={<ClusterTools />} />
         <Route path="/network/services" element={<Services />} />
         <Route path="/network/ingress" element={<Ingresses />} />
         <Route path="/network/policies" element={<NetworkPolicies />} />
+        <Route path="/network/istio-virtual-services" element={<IstioVirtualServices />} />
+        <Route path="/network/istio-destination-rules" element={<IstioDestinationRules />} />
         <Route path="/storage/volumes" element={<PersistentVolumes />} />
         <Route path="/storage/persistent-volumes" element={<PersistentVolumeInventory />} />
         <Route path="/storage/classes" element={<StorageClasses />} />
@@ -89,6 +95,8 @@ export default function App() {
         <Route path="/config/autoscaling" element={<Autoscaling />} />
         <Route path="/config/policies" element={<ConfigPolicies />} />
         <Route path="/config/project-resources" element={<ProjectCredentials />} />
+        <Route path="/config/gatekeeper-templates" element={<GatekeeperTemplates />} />
+        <Route path="/config/gatekeeper-constraints" element={<GatekeeperConstraints />} />
         <Route path="/security/users" element={<Users />} />
         <Route path="/security/role-templates" element={<RoleTemplates />} />
         <Route path="/security/global-roles" element={<GlobalRoles />} />
