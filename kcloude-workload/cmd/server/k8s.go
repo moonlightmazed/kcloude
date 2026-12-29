@@ -13,12 +13,14 @@ import (
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/pmezard/go-difflib/difflib"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -26,6 +28,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 	"kcloude/kcloude-common/response"
+	sigsyaml "sigs.k8s.io/yaml"
 
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
@@ -178,17 +181,27 @@ func deploymentState(d *appsv1.Deployment, cluster string) map[string]any {
 		}
 	}
 	image, cpu, mem := firstContainerImage(d.Spec.Template.Spec)
+	conditions := make([]map[string]any, 0, len(d.Status.Conditions))
+	for _, cond := range d.Status.Conditions {
+		conditions = append(conditions, map[string]any{
+			"type": string(cond.Type), "status": string(cond.Status), "reason": cond.Reason,
+			"message": cond.Message, "lastTransitionTime": formatTime(cond.LastUpdateTime.Time),
+		})
+	}
 	return map[string]any{
-		"name":      d.Name,
-		"namespace": d.Namespace,
-		"cluster":   cluster,
-		"status":    status,
-		"replicas":  fmt.Sprintf("%d/%d", d.Status.ReadyReplicas, desired),
-		"image":     image,
-		"cpu":       cpu,
-		"mem":       mem,
-		"revision":  deploymentRevisionNumber(d),
-		"updated":   updated,
+		"name":          d.Name,
+		"namespace":     d.Namespace,
+		"cluster":       cluster,
+		"status":        status,
+		"replicas":      fmt.Sprintf("%d/%d", d.Status.ReadyReplicas, desired),
+		"image":         image,
+		"cpu":           cpu,
+		"mem":           mem,
+		"revision":      deploymentRevisionNumber(d),
+		"updated":       updated,
+		"readyReplicas": d.Status.ReadyReplicas, "availableReplicas": d.Status.AvailableReplicas,
+		"updatedReplicas": d.Status.UpdatedReplicas, "unavailableReplicas": d.Status.UnavailableReplicas,
+		"conditions": conditions,
 	}
 }
 
@@ -202,14 +215,23 @@ func statefulSetState(s *appsv1.StatefulSet, cluster string) map[string]any {
 		status = "Updating"
 	}
 	image, _, _ := firstContainerImage(s.Spec.Template.Spec)
+	conditions := make([]map[string]any, 0, len(s.Status.Conditions))
+	for _, cond := range s.Status.Conditions {
+		conditions = append(conditions, map[string]any{
+			"type": string(cond.Type), "status": string(cond.Status), "reason": cond.Reason,
+			"message": cond.Message, "lastTransitionTime": formatTime(cond.LastTransitionTime.Time),
+		})
+	}
 	return map[string]any{
-		"name":      s.Name,
-		"namespace": s.Namespace,
-		"cluster":   cluster,
-		"status":    status,
-		"replicas":  fmt.Sprintf("%d/%d", s.Status.ReadyReplicas, desired),
-		"image":     image,
-		"updated":   formatTime(s.CreationTimestamp.Time),
+		"name":          s.Name,
+		"namespace":     s.Namespace,
+		"cluster":       cluster,
+		"status":        status,
+		"replicas":      fmt.Sprintf("%d/%d", s.Status.ReadyReplicas, desired),
+		"image":         image,
+		"updated":       formatTime(s.CreationTimestamp.Time),
+		"readyReplicas": s.Status.ReadyReplicas, "currentReplicas": s.Status.CurrentReplicas,
+		"updatedReplicas": s.Status.UpdatedReplicas, "conditions": conditions,
 	}
 }
 
@@ -219,14 +241,22 @@ func daemonSetState(d *appsv1.DaemonSet, cluster string) map[string]any {
 		status = "Updating"
 	}
 	image, _, _ := firstContainerImage(d.Spec.Template.Spec)
+	conditions := make([]map[string]any, 0, len(d.Status.Conditions))
+	for _, cond := range d.Status.Conditions {
+		conditions = append(conditions, map[string]any{
+			"type": string(cond.Type), "status": string(cond.Status), "reason": cond.Reason,
+			"message": cond.Message, "lastTransitionTime": formatTime(cond.LastTransitionTime.Time),
+		})
+	}
 	return map[string]any{
-		"name":      d.Name,
-		"namespace": d.Namespace,
-		"cluster":   cluster,
-		"status":    status,
-		"desired":   d.Status.DesiredNumberScheduled,
-		"ready":     d.Status.NumberReady,
-		"image":     image,
+		"name":       d.Name,
+		"namespace":  d.Namespace,
+		"cluster":    cluster,
+		"status":     status,
+		"desired":    d.Status.DesiredNumberScheduled,
+		"ready":      d.Status.NumberReady,
+		"image":      image,
+		"conditions": conditions,
 	}
 }
 
@@ -1441,6 +1471,8 @@ func applyWorkloadYAML(ctx context.Context, c *app.RequestContext) {
 	var body struct {
 		YAML    string `json:"yaml"`
 		Cluster string `json:"cluster"`
+		DryRun  bool   `json:"dryRun"`
+		Diff    bool   `json:"diff"`
 	}
 	raw, err := c.Body()
 	if err != nil || json.Unmarshal(raw, &body) != nil || strings.TrimSpace(body.YAML) == "" {
@@ -1541,52 +1573,88 @@ func applyWorkloadYAML(ctx context.Context, c *app.RequestContext) {
 			}
 		}
 	}
+	dryRun := body.DryRun || body.Diff
 	applied := 0
 	results := make([]string, 0, len(manifests))
+	diffResults := make([]map[string]any, 0, len(manifests))
 	for _, m := range manifests {
 		payload, _ := json.Marshal(m.obj)
 		force := true
 		options := metav1.PatchOptions{FieldManager: "kcloudde-yaml", Force: &force}
+		if dryRun {
+			options.DryRun = []string{"All"}
+		}
 		gvr := schema.GroupVersionResource{Group: m.group, Version: m.version, Resource: m.resourceName}
-		if workloadProjectPolicyKind(m.kind) {
-			var getErr error
-			if m.namespaced {
-				existing, err := clients.Dynamic.Resource(gvr).Namespace(m.namespace).Get(ctx, m.name, metav1.GetOptions{})
-				if err == nil {
-					getErr = workloadProjectPolicyGuard(m.kind, m.name, existing.Object)
-				} else if !apierrors.IsNotFound(err) {
-					getErr = err
-				}
-			} else {
-				existing, err := clients.Dynamic.Resource(gvr).Get(ctx, m.name, metav1.GetOptions{})
-				if err == nil {
-					getErr = workloadProjectPolicyGuard(m.kind, m.name, existing.Object)
-				} else if !apierrors.IsNotFound(err) {
-					getErr = err
-				}
+		var existingObj map[string]any
+		var getErr error
+		if m.namespaced {
+			existing, err := clients.Dynamic.Resource(gvr).Namespace(m.namespace).Get(ctx, m.name, metav1.GetOptions{})
+			if err == nil {
+				existingObj = existing.Object
+			} else if !apierrors.IsNotFound(err) {
+				getErr = err
 			}
-			if getErr != nil {
-				response.Fail(c, http.StatusForbidden, getErr.Error())
+		} else {
+			existing, err := clients.Dynamic.Resource(gvr).Get(ctx, m.name, metav1.GetOptions{})
+			if err == nil {
+				existingObj = existing.Object
+			} else if !apierrors.IsNotFound(err) {
+				getErr = err
+			}
+		}
+		if getErr != nil {
+			response.Fail(c, http.StatusBadGateway, fmt.Sprintf("读取 %s %s 失败: %v", m.kind, m.name, getErr))
+			return
+		}
+		if workloadProjectPolicyKind(m.kind) && existingObj != nil {
+			if guardErr := workloadProjectPolicyGuard(m.kind, m.name, existingObj); guardErr != nil {
+				response.Fail(c, http.StatusForbidden, guardErr.Error())
 				return
 			}
 		}
+		var appliedObj *unstructured.Unstructured
 		if m.namespaced {
-			_, err = clients.Dynamic.Resource(gvr).Namespace(m.namespace).Patch(ctx, m.name, types.ApplyPatchType, payload, options)
+			appliedObj, err = clients.Dynamic.Resource(gvr).Namespace(m.namespace).Patch(ctx, m.name, types.ApplyPatchType, payload, options)
 		} else {
-			_, err = clients.Dynamic.Resource(gvr).Patch(ctx, m.name, types.ApplyPatchType, payload, options)
+			appliedObj, err = clients.Dynamic.Resource(gvr).Patch(ctx, m.name, types.ApplyPatchType, payload, options)
 		}
 		if err != nil {
 			response.Fail(c, http.StatusBadRequest, fmt.Sprintf("应用 %s %s/%s 失败（其前 %d 个已应用）: %v", m.kind, m.namespace, m.name, applied, err))
-			break
+			return
+		}
+		resourceLabel := fmt.Sprintf("%s %s/%s", m.kind, m.namespace, m.name)
+		if !m.namespaced {
+			resourceLabel = fmt.Sprintf("%s %s", m.kind, m.name)
+		}
+		if dryRun || body.Diff {
+			action := "unchanged"
+			diffText := ""
+			if existingObj == nil {
+				action = "create"
+				diffText = yamlDiffText(nil, appliedObj.Object)
+			} else {
+				action = "update"
+				diffText = yamlDiffText(existingObj, appliedObj.Object)
+				if diffText == "" {
+					action = "unchanged"
+				}
+			}
+			diffResults = append(diffResults, map[string]any{
+				"kind": m.kind, "namespace": m.namespace, "name": m.name,
+				"action": action, "diff": diffText,
+			})
+			results = append(results, resourceLabel)
+			continue
 		}
 		applied++
-		if m.namespaced {
-			results = append(results, fmt.Sprintf("%s %s/%s", m.kind, m.namespace, m.name))
-		} else {
-			results = append(results, fmt.Sprintf("%s %s", m.kind, m.name))
-		}
+		results = append(results, resourceLabel)
+	}
+	if dryRun {
+		response.OK(c, map[string]any{"dryRun": true, "validated": len(manifests), "resources": results, "results": diffResults})
+		return
 	}
 	if applied == 0 {
+		response.Fail(c, http.StatusBadRequest, "YAML 中没有可应用的资源")
 		return
 	}
 	// 触发一次后台同步，让平台列表尽快反映 YAML 导入的真实结果。
@@ -1596,6 +1664,31 @@ func applyWorkloadYAML(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	response.OK(c, map[string]any{"applied": applied, "resources": results})
+}
+
+func yamlDiffText(before, after map[string]any) string {
+	toYAML := func(value map[string]any) string {
+		raw, err := sigsyaml.Marshal(value)
+		if err != nil {
+			return ""
+		}
+		return string(raw)
+	}
+	oldText, newText := toYAML(before), toYAML(after)
+	if oldText == newText {
+		return ""
+	}
+	diff, err := difflib.GetUnifiedDiffString(difflib.UnifiedDiff{
+		A:        difflib.SplitLines(oldText),
+		B:        difflib.SplitLines(newText),
+		FromFile: "cluster",
+		ToFile:   "manifest",
+		Context:  3,
+	})
+	if err != nil {
+		return ""
+	}
+	return diff
 }
 
 func isSystemNamespaceValue(namespace string) bool {

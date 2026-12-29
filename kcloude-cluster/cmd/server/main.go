@@ -31,6 +31,7 @@ import (
 	"kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
 	"kcloude/kcloude-common/middleware"
+	"kcloude/kcloude-common/notifyclient"
 	"kcloude/kcloude-common/response"
 )
 
@@ -1831,6 +1832,17 @@ func syncClusterNow(ctx context.Context, conn *sql.DB, name string, clients *k8s
 		if phase == "Failed" {
 			status = "False"
 			reason = "UpgradeFailed"
+			go func(clusterName, message string) {
+				notifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if notifyErr := notifyclient.Send(notifyCtx, notifyclient.Event{
+					Title: "Kubernetes 升级失败", Content: "集群 " + clusterName + " 升级失败：" + message,
+					Component: "upgrade", Severity: "critical", Cluster: clusterName,
+					EventID: "upgrade-failed:" + clusterName + ":" + message,
+				}); notifyErr != nil {
+					logger.Printf("[cluster] 发送升级失败通知失败: %v", notifyErr)
+				}
+			}(targetName(cluster["name"]), targetName(upgradeState["message"]))
 		}
 		cluster["conditions"] = updateClusterConditionList(cluster["conditions"], map[string]any{
 			"type": "Upgraded", "status": status, "reason": reason, "message": targetName(upgradeState["message"]),
@@ -1850,6 +1862,8 @@ func syncClusterNow(ctx context.Context, conn *sql.DB, name string, clients *k8s
 	cluster["cpu"] = averageNodeMetric(nodes, "cpu")
 	cluster["mem"] = averageNodeMetric(nodes, "mem")
 	cluster["disk"] = 0
+	cluster["resourceStats"] = computeClusterResourceStats(ctx, clients)
+	cluster["componentStatus"] = computeComponentStatus(ctx, clients, cluster)
 	cluster["updatedAt"] = crud.Now()
 	cluster["lastSyncAt"] = crud.Now()
 	cluster["syncStatus"] = "Success"
@@ -2009,12 +2023,20 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	h.POST("/api/k8s/resources/diff", genericDiffHandler)
 	h.Any("/api/k8s/resources/:group/:version/:resource", genericListHandler)
 	h.Any("/api/k8s/resources/:group/:version/:resource/:name", genericItemHandler)
+	h.GET("/api/k8s/crds", crdListHandler)
+	h.POST("/api/k8s/crds", crdWriteHandler)
+	h.GET("/api/k8s/crds/:name", crdGetHandler)
+	h.PUT("/api/k8s/crds/:name", crdWriteHandler)
+	h.DELETE("/api/k8s/crds/:name", crdDeleteHandler)
+	h.GET("/api/k8s/apiservices", apiServiceListHandler)
 	h.POST("/api/cluster/import", agentImportHandler(conn, invalidateClusterCache))
 	h.POST("/v1/agent/register", agentRegisterHandler(conn))
 	h.GET("/v1/agent/connect", agentConnectHandler(conn, clusterAgentRegistry))
 	h.GET("/v1/import/:clusterId/:file", publicRegistrationManifest(conn))
 	h.Any("/internal/k8s-proxy/:clusterRef/*target", runtime.internalK8sProxy)
 	h.GET("/api/cluster/clusters/:id/kubeconfigs", clusterKubeconfigsHandler(conn))
+	h.GET("/api/cluster/clusters/:id/exportYaml", clusterExportYAMLHandler(conn))
+	h.POST("/api/cluster/clusters/importYaml", clusterImportYAMLHandler(conn, invalidateClusterCache))
 	h.GET("/v1/cluster-shell", clusterShellHandler(conn, clusterAgentRegistry))
 	h.GET("/v1/k8s-events", clusterEventsWSHandler())
 	h.POST("/api/cluster/import-kubeconfig", func(ctx context.Context, c *app.RequestContext) {

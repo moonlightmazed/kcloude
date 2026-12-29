@@ -9,6 +9,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -38,6 +39,9 @@ func startDownstreamReconcile(conn *sql.DB) {
 func reconcileDownstreamState(ctx context.Context, conn *sql.DB) error {
 	if err := reconcileBindingCleanupTasks(ctx, conn); err != nil {
 		return err
+	}
+	if err := reconcilePlatformAdminBindings(ctx, conn); err != nil {
+		logger.Printf("[auth] 同步平台管理员下游绑定失败: %v", err)
 	}
 	if err := reconcileDefaultProjects(ctx, conn); err != nil {
 		return err
@@ -331,7 +335,7 @@ func reconcileClusterRoleTemplateBindings(ctx context.Context, conn *sql.DB) err
 		return err
 	}
 	for _, binding := range rows {
-		syncErr := syncClusterRoleTemplateBinding(ctx, binding)
+		syncErr := syncClusterRoleTemplateBinding(ctx, conn, binding)
 		_ = markBindingSync(ctx, conn, "security_cluster_role_template_bindings", uint64ValueAny(binding["_id"]), syncErr)
 		if syncErr != nil {
 			logger.Printf("[auth] 同步集群角色绑定 %s 失败: %v", crud.TextField(binding, "name"), syncErr)
@@ -427,6 +431,101 @@ func cleanupLegacyProjectQuotas(ctx context.Context, conn *sql.DB, projectID uin
 	for _, item := range items.Items {
 		if err := clients.Kube.CoreV1().ResourceQuotas(namespace).Delete(ctx, item.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			return err
+		}
+	}
+	return nil
+}
+
+func platformAdminUsernames(ctx context.Context, conn *sql.DB) ([]string, error) {
+	seen := map[string]bool{}
+	rows, err := conn.QueryContext(ctx, "SELECT data FROM `security_global_role_bindings` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.globalRoleName')) = 'admin'")
+	if err == nil {
+		for rows.Next() {
+			var raw []byte
+			if err := rows.Scan(&raw); err != nil {
+				continue
+			}
+			data := map[string]any{}
+			if json.Unmarshal(raw, &data) == nil {
+				if u := crud.TextField(data, "userName"); u != "" {
+					seen[u] = true
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+	users, err := queryDataRows(ctx, conn, "security_users", "")
+	if err == nil {
+		for _, user := range users {
+			if crud.TextField(user, "status") != "Active" {
+				continue
+			}
+			roles := user["roles"]
+			items, _ := roles.([]any)
+			for _, item := range items {
+				if s := strings.ToLower(strings.TrimSpace(fmt.Sprint(item))); s == "admin" || s == "platform-admin" {
+					if u := crud.TextField(user, "username"); u != "" {
+						seen[u] = true
+					}
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for u := range seen {
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func reconcilePlatformAdminBindings(ctx context.Context, conn *sql.DB) error {
+	clusters, err := fetchClusterNames(ctx)
+	if err != nil {
+		return err
+	}
+	admins, err := platformAdminUsernames(ctx, conn)
+	if err != nil {
+		return err
+	}
+	subjects := make([]rbacv1.Subject, 0, len(admins))
+	for _, admin := range admins {
+		subjects = append(subjects, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: admin})
+	}
+	for _, cluster := range clusters {
+		clients, err := kubeutil.ClientsForCluster(ctx, cluster)
+		if err != nil {
+			continue
+		}
+		existing, err := clients.Kube.RbacV1().ClusterRoleBindings().Get(ctx, "kcloude-platform-admin", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			binding := &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "kcloude-platform-admin", Labels: map[string]string{downstreamManagedLabel: "true"}},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"},
+				Subjects:   subjects,
+			}
+			if _, err := clients.Kube.RbacV1().ClusterRoleBindings().Create(ctx, binding, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+				logger.Printf("[auth] 创建集群 %s 平台管理员绑定失败: %v", cluster, err)
+			}
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if len(existing.Subjects) == len(subjects) {
+			same := true
+			for i := range subjects {
+				if existing.Subjects[i] != subjects[i] {
+					same = false
+					break
+				}
+			}
+			if same {
+				continue
+			}
+		}
+		existing.Subjects = subjects
+		if _, err := clients.Kube.RbacV1().ClusterRoleBindings().Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+			logger.Printf("[auth] 更新集群 %s 平台管理员绑定失败: %v", cluster, err)
 		}
 	}
 	return nil

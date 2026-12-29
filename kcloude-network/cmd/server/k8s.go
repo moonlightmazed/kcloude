@@ -160,6 +160,10 @@ func serviceBeforeCreate(ctx context.Context, body map[string]any) error {
 		return err
 	}
 	headless := strings.EqualFold(svcTypeRaw, "Headless")
+	externalName := fieldString(body, "externalName", "")
+	if serviceType == corev1.ServiceTypeExternalName && strings.TrimSpace(externalName) == "" {
+		return fmt.Errorf("ExternalName 类型的 Service 必须填写 externalName")
+	}
 	var ports []corev1.ServicePort
 	var portText string
 	if rawPortSpecs, ok := body["portSpecs"]; ok {
@@ -168,7 +172,7 @@ func serviceBeforeCreate(ctx context.Context, body map[string]any) error {
 			return err
 		}
 		portText = servicePortsText(ports)
-	} else {
+	} else if fieldString(body, "ports", "") != "" || serviceType != corev1.ServiceTypeExternalName {
 		ports, portText, err = parseServicePorts(fieldString(body, "ports", ""))
 		if err != nil {
 			return err
@@ -179,13 +183,26 @@ func serviceBeforeCreate(ctx context.Context, body map[string]any) error {
 	if err != nil {
 		return err
 	}
+	labels := map[string]string{}
+	if rawLabels, ok := body["labels"].(map[string]any); ok {
+		for k, v := range rawLabels {
+			labels[k] = fmt.Sprint(v)
+		}
+	}
+	if len(labels) == 0 {
+		labels = nil
+	}
 	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: selector},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
 		Spec: corev1.ServiceSpec{
-			Type:     serviceType,
-			Selector: selector,
-			Ports:    ports,
+			Type:         serviceType,
+			Selector:     selector,
+			Ports:        ports,
+			ExternalName: externalName,
 		},
+	}
+	if serviceType == corev1.ServiceTypeExternalName {
+		svc.Spec.Selector = nil
 	}
 	if headless {
 		svc.Spec.ClusterIP = corev1.ClusterIPNone
@@ -230,6 +247,8 @@ func parseServiceType(raw string) (corev1.ServiceType, error) {
 		return corev1.ServiceTypeNodePort, nil
 	case "LoadBalancer":
 		return corev1.ServiceTypeLoadBalancer, nil
+	case "ExternalName":
+		return corev1.ServiceTypeExternalName, nil
 	case "ClusterIP":
 		return corev1.ServiceTypeClusterIP, nil
 	}
@@ -298,6 +317,19 @@ func serviceBeforeUpdate(ctx context.Context, id uint64, current, body map[strin
 			return fmt.Errorf("Headless Service 不能直接转换为 %s", typeRaw)
 		}
 		svc.Spec.Type = serviceType
+	}
+	if _, has := body["externalName"]; has {
+		svc.Spec.ExternalName = fieldString(body, "externalName", "")
+	}
+	if svc.Spec.Type == corev1.ServiceTypeExternalName && strings.TrimSpace(svc.Spec.ExternalName) == "" {
+		return fmt.Errorf("ExternalName 类型的 Service 必须填写 externalName")
+	}
+	if rawLabels, has := body["labels"].(map[string]any); has {
+		labels := map[string]string{}
+		for k, v := range rawLabels {
+			labels[k] = fmt.Sprint(v)
+		}
+		svc.Labels = labels
 	}
 	if _, has := body["selector"]; has {
 		svc.Spec.Selector = parseSelector(fieldString(body, "selector", ""))
@@ -394,6 +426,11 @@ func ingressBeforeCreate(ctx context.Context, body map[string]any) error {
 		for _, h := range strings.Split(hostsRaw, ",") {
 			if h = strings.TrimSpace(h); h != "" {
 				hosts = append(hosts, h)
+			}
+		}
+		if len(hosts) == 0 {
+			if generated := ingressDefaultDomain(ctx, name, namespace); generated != "" {
+				hosts = append(hosts, generated)
 			}
 		}
 		if len(hosts) == 0 {

@@ -9,10 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"kcloude/kcloude-common/auditlog"
 	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/logger"
 	"kcloude/kcloude-common/middleware"
@@ -28,6 +31,73 @@ type auditForwardCache struct {
 }
 
 var forwardCache auditForwardCache
+
+type auditRuntimeCache struct {
+	mu         sync.Mutex
+	level      int
+	maxAge     int
+	maxBackups int
+	maxSizeMB  int
+	checkedAt  time.Time
+}
+
+var auditRuntime auditRuntimeCache
+
+func auditRuntimeConfig() (level, maxAge, maxBackups, maxSizeMB int) {
+	auditRuntime.mu.Lock()
+	if time.Since(auditRuntime.checkedAt) < 30*time.Second {
+		level, maxAge, maxBackups, maxSizeMB = auditRuntime.level, auditRuntime.maxAge, auditRuntime.maxBackups, auditRuntime.maxSizeMB
+		auditRuntime.mu.Unlock()
+		return
+	}
+	auditRuntime.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	level = 1
+	if raw := strings.TrimSpace(fetchSettingRaw(ctx, "audit-log-level")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 && n <= 3 {
+			level = n
+		}
+	}
+	maxAge, maxBackups, maxSizeMB = 10, 10, 100
+	if n, err := strconv.Atoi(strings.TrimSpace(fetchSettingRaw(ctx, "audit-log-maxage"))); err == nil && n >= 0 {
+		maxAge = n
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(fetchSettingRaw(ctx, "audit-log-maxbackup"))); err == nil && n >= 0 {
+		maxBackups = n
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(fetchSettingRaw(ctx, "audit-log-maxsize"))); err == nil && n > 0 {
+		maxSizeMB = n
+	}
+	auditRuntime.mu.Lock()
+	auditRuntime.level, auditRuntime.maxAge, auditRuntime.maxBackups, auditRuntime.maxSizeMB = level, maxAge, maxBackups, maxSizeMB
+	auditRuntime.checkedAt = time.Now()
+	auditRuntime.mu.Unlock()
+	return
+}
+
+// AuditLevel returns the configured audit level (0-3); default 1.
+func AuditLevel(ctx context.Context) int {
+	level, _, _, _ := auditRuntimeConfig()
+	_ = ctx
+	return level
+}
+
+// WriteAuditFile appends an audit entry to the configured rotating JSONL file.
+func WriteAuditFile(entry map[string]any) {
+	_, maxAge, maxBackups, maxSizeMB := auditRuntimeConfig()
+	path := strings.TrimSpace(os.Getenv("AUDIT_LOG_FILE"))
+	if path == "" {
+		path = "/tmp/kcloude-audit/audit.log"
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	if err := auditlog.WriteRotatingFile(path, raw, int64(maxSizeMB)*1024*1024, maxBackups, maxAge); err != nil {
+		logger.Printf("[security] 写入审计文件失败: %v", err)
+	}
+}
 
 func fetchSettingRaw(ctx context.Context, key string) string {
 	target := strings.TrimRight(config.Get("SVC_SYSTEM", "http://127.0.0.1:9011"), "/")
@@ -87,6 +157,11 @@ func currentAuditForwardConfig() (enabled bool, forwardType, forwardURL string) 
 	forwardCache.checkedAt = time.Now()
 	forwardCache.mu.Unlock()
 	return
+}
+
+// ForwardAuditEntry 按系统设置异步转发审计日志（Webhook/SIEM 通过 HTTP POST，Syslog 通过 UDP）。
+func ForwardAuditEntry(entry map[string]any) {
+	forwardAuditEntry(entry)
 }
 
 // forwardAuditEntry 按系统设置异步转发审计日志（Webhook/SIEM 通过 HTTP POST，Syslog 通过 UDP）。

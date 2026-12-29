@@ -10,6 +10,9 @@ import (
 // StatusMFARequired 表示平台强制 MFA 而用户尚未绑定：令牌有效，但网关只放行个人中心接口用于完成绑定。
 const StatusMFARequired = "MFARequired"
 
+// StatusMustChangePassword 表示管理员要求用户下次登录后修改密码：网关只放行个人中心改密接口。
+const StatusMustChangePassword = "MustChangePassword"
+
 type Claims struct {
 	Username string   `json:"username"`
 	Name     string   `json:"name"`

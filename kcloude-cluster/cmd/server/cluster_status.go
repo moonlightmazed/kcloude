@@ -11,6 +11,7 @@ import (
 
 	"kcloude/kcloude-common/crud"
 	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/notifyclient"
 )
 
 func updateClusterRecord(ctx context.Context, conn *sql.DB, clusterID string, mutate func(map[string]any)) (map[string]any, error) {
@@ -112,7 +113,11 @@ func markAgentHeartbeat(ctx context.Context, conn *sql.DB, clusterID string, inf
 
 func markAgentDisconnected(ctx context.Context, conn *sql.DB, clusterID, reason, message string) error {
 	now := crud.Now()
+	var clusterName string
+	wasConnected := false
 	_, err := updateClusterRecord(ctx, conn, clusterID, func(cluster map[string]any) {
+		clusterName = targetName(cluster["name"])
+		wasConnected = targetName(cluster["agentStatus"]) != "Disconnected"
 		cluster["agentStatus"] = "Disconnected"
 		cluster["status"] = "Disconnected"
 		cluster["syncStatus"] = "Disconnected"
@@ -121,6 +126,19 @@ func markAgentDisconnected(ctx context.Context, conn *sql.DB, clusterID, reason,
 			"type": "AgentConnected", "status": "False", "reason": reason, "message": message,
 		}, now)
 	})
+	if err == nil && wasConnected && clusterName != "" {
+		go func() {
+			notifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if notifyErr := notifyclient.Send(notifyCtx, notifyclient.Event{
+				Title: "集群 Agent 断连", Content: "集群 " + clusterName + " Agent 已断开：" + message,
+				Component: "agent", Severity: "critical", Cluster: clusterName,
+				EventID: "agent-disconnected:" + clusterID + ":" + now,
+			}); notifyErr != nil {
+				logger.Printf("[cluster] 发送 Agent 断连通知失败: %v", notifyErr)
+			}
+		}()
+	}
 	return err
 }
 

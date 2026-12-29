@@ -485,7 +485,7 @@ export function Pods() {
         return (
           <div style={{ display: 'flex' }}>
             <Button type="link" size="small" onClick={() => setTerminalPod(r)}>交互终端</Button>
-            <Button type="link" size="small" onClick={() => showLogs('workload', 'pods', r, 'terminal', '容器信息（执行只读命令 id; hostname）')}>容器信息</Button>
+            <Button type="link" size="small" onClick={() => showLogs('workload', 'pods', r, 'exec', '容器信息（执行只读命令 id; hostname）')}>容器信息</Button>
             <Button type="link" size="small" onClick={() => showLogs('workload', 'pods', r, 'logs', 'Pod 日志（最近 200 行）')}>日志</Button>
             <RowActions
               items={['查看 YAML', '查看事件', '重启 Pod', '删除']}
@@ -901,7 +901,7 @@ function PodTerminalModal({ pod, onClose }) {
         'workload',
         'pods',
         pod,
-        'terminalTicket',
+        'execTicket',
         containerName ? { container: containerName } : {},
       )
       if (generationRef.current !== generation) return

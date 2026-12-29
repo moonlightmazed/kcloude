@@ -147,6 +147,15 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
   --bootstrap-server kafka:9092 --topic kcloudde.audit --from-beginning
 ```
 
+## P7 系统设置、Feature Flag、通知与审计
+
+- 设置注册表：`kcloude-system/cmd/server/settings_registry.go`；`PUT /api/system/settings/:key` 统一校验；Rancher 键逐项定级见 `docs/P7_SETTINGS_CLASSIFICATION.md`。
+- Feature Flag：`system_features` 表与 `GET/PUT /api/system/features/:name`，26 个内置 Feature、依赖校验与锁定项（`token-hashing`）。
+- API Token：`km_` Token 只存哈希，继承创建者权限与组，可指定 `clusterId` 与 `ttlMinutes`；旧版角色列表 Token 启动失效，手工清理 SQL 见 `backend/deploy/mysql/migrations/20261229_p7.sql`。
+- 用户通知：`GET /api/system/notifications?unread=`、`POST /:id/markRead`、`POST /markAllRead`；证书临期/CIS 扫描失败/备份 Stalled/升级失败/Agent 断连经 `/internal/notify` 写入。
+- 审计：`audit-log-level` 0–3；网关审计中间件覆盖 `/api/*`、`/k8s/clusters/*`、`/v1/cluster-shell`、`/v1/pod-terminal`、`/v1/tool-proxy`；`AUDIT_LOG_FILE` 默认 `/tmp/kcloude-audit/audit.log`，按 `audit-log-maxage/maxbackup/maxsize` 轮换；支持 Kafka/Webhook/Syslog 转发。
+- P7 迁移：已有库执行 `backend/deploy/mysql/migrations/20261229_p7.sql`；种子由 `gen-seed.mjs` 重新生成。
+
 ## 环境变量
 
 完整清单与默认值见 [`backend/.env.example`](.env.example)。常用项：
@@ -167,6 +176,8 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 | `SECURITY_RPC_ADDR` | `127.0.0.1:8881` | 安全服务 Kitex 地址 |
 | `REDIS_ADDR` | 空 | Redis 地址，设置后启用列表缓存 |
 | `CLUSTER_SYNC_INTERVAL` | `5m` | 集群资源定时同步间隔，`0` 关闭定时同步 |
+| `AUDIT_LOG_FILE` | `/tmp/kcloude-audit/audit.log` | 审计 JSONL 文件路径，轮换由 `audit-log-*` 设置控制 |
+| `NO_DEFAULT_ADMIN` | 空 | 非空时启动不创建内置 admin（也可通过系统设置 `no-default-admin` 控制） |
 
 ### `.env` 文件
 

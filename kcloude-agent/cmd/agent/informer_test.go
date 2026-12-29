@@ -16,6 +16,7 @@ func TestInformerResourcesCoverP2Domains(t *testing.T) {
 		"configmaps", "secrets", "persistentvolumeclaims", "persistentvolumes", "storageclasses",
 		"volumesnapshots", "volumesnapshotclasses", "horizontalpodautoscalers",
 		"poddisruptionbudgets", "limitranges", "resourcequotas",
+		"namespaces", "serviceaccounts", "endpoints",
 	} {
 		if !got[resource] {
 			t.Errorf("missing informer for %s", resource)
@@ -36,5 +37,11 @@ func TestAgentEventSenderThrottlesRepeatedWatchErrors(t *testing.T) {
 	sender.Notify("watch-error", "volumesnapshots")
 	if len(sender.events) != 2 {
 		t.Fatalf("queued watch errors after minute = %d, want 2", len(sender.events))
+	}
+}
+
+func TestInformerResyncPeriodIsConfigured(t *testing.T) {
+	if informerResyncPeriod <= 0 || informerResyncPeriod != 5*time.Minute {
+		t.Fatalf("informer resync period = %v, want 5m", informerResyncPeriod)
 	}
 }

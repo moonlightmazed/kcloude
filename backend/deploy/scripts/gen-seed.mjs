@@ -69,6 +69,10 @@ const TABLES = [
   'operation_tickets',
   'system_settings',
   'system_token_secrets',
+  'system_features',
+  'system_notifications',
+  'security_user_preferences',
+  'security_user_attributes',
 ]
 
 const IDENTITY_FIELDS = {
@@ -132,6 +136,10 @@ const IDENTITY_FIELDS = {
   operation_tickets: ['id'],
   system_settings: ['key'],
   system_token_secrets: ['name'],
+  system_features: ['name'],
+  system_notifications: ['name'],
+  security_user_preferences: ['name'],
+  security_user_attributes: ['name'],
 }
 
 const SEED_ROWS = [
@@ -149,9 +157,7 @@ const SEED_ROWS = [
   ['system_settings', 'key', { key: 'autoRefresh', value: true, category: 'basic' }],
   ['system_settings', 'key', { key: 'passwordPolicy', value: '强', category: 'auth' }],
   ['system_settings', 'key', { key: 'mfa', value: true, category: 'auth' }],
-  ['system_settings', 'key', { key: 'oidc', value: true, category: 'auth' }],
   ['system_settings', 'key', { key: 'notifyChannels', value: [], category: 'notify' }],
-  ['system_settings', 'key', { key: 'apiTokens', value: [], category: 'api' }],
 ]
 
 function ddl(table) {

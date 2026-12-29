@@ -483,6 +483,11 @@ func notifyInternalHandler(conn *sql.DB) app.HandlerFunc {
 			valueString(body["eventId"]),
 		)
 		result := sendConfiguredNotifications(requestCtx, conn, title, content, valueString(body["channel"]))
+		if notification, err := createUserNotification(ctx, conn, title, content, valueString(body["componentName"]), valueString(body["severity"]), valueString(body["eventId"]), valueString(body["cluster"]), valueString(body["actor"])); err != nil {
+			logger.Printf("[system] 保存用户通知失败: %v", err)
+		} else {
+			result["notification"] = notification
+		}
 		response.OK(c, result)
 	}
 }

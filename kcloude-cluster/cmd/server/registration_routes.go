@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
 
@@ -30,15 +31,77 @@ func publicManifestBaseURL() string {
 	return strings.TrimRight(raw, "/")
 }
 
-func registrationManifestPayload(clusterID, clusterName, rawToken, expiresAt string) (string, string, error) {
-	manifest, err := renderAgentManifest(agentManifestOptions{
-		ServerURL:         agentServerURL(),
-		Image:             agentManifestImage(),
-		ClusterID:         clusterID,
-		ClusterName:       clusterName,
-		RegistrationToken: rawToken,
-		Production:        config.IsProd(),
-	})
+func agentManifestOptionsFromSettings(ctx context.Context, cluster map[string]any, clusterID, clusterName, rawToken string) agentManifestOptions {
+	options := agentManifestOptions{
+		ServerURL: agentServerURL(), Image: agentManifestImage(), ClusterID: clusterID,
+		ClusterName: clusterName, RegistrationToken: rawToken, Production: config.IsProd(),
+	}
+	if value, ok := systemSettingValue(ctx, "agent-image"); ok && value != "" && value != "<nil>" {
+		options.Image = value
+	}
+	if value, ok := systemSettingValue(ctx, "agent-image-pull-policy"); ok && value != "" {
+		options.ImagePullPolicy = value
+	}
+	if value, ok := systemSettingValue(ctx, "agent-tls-mode"); ok && value != "" {
+		options.TLSMode = value
+	}
+	if value, ok := systemSettingValue(ctx, "cacerts"); ok && value != "" {
+		options.CACerts = value
+	}
+	if value, ok := systemSettingValue(ctx, "cluster-agent-default-affinity"); ok && value != "" {
+		options.Affinity = value
+	}
+	if value, ok := systemSettingValue(ctx, "cluster-agent-default-priority-class"); ok && value != "" {
+		options.PriorityClassName = value
+	}
+	if value, ok := systemSettingValue(ctx, "cluster-agent-default-pod-disruption-budget"); ok && value != "" {
+		options.PodDisruptionBudget = value
+	}
+	options.SchedulingCustomization = systemFeatureEnabled(ctx, "cluster-agent-scheduling-customization")
+	if cluster != nil {
+		if customization, ok := cluster["agentDeploymentCustomization"].(map[string]any); ok {
+			if value, ok := customization["affinity"].(string); ok && strings.TrimSpace(value) != "" {
+				options.Affinity = value
+			}
+			if value, ok := customization["priorityClassName"].(string); ok && strings.TrimSpace(value) != "" {
+				options.PriorityClassName = value
+			}
+			if value, ok := customization["imagePullPolicy"].(string); ok && strings.TrimSpace(value) != "" {
+				options.ImagePullPolicy = value
+			}
+		}
+	}
+	return options
+}
+
+func systemFeatureEnabled(ctx context.Context, name string) bool {
+	target := strings.TrimRight(config.Get("SVC_SYSTEM", "http://127.0.0.1:9011"), "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target+"/internal/features?name="+name, nil)
+	if err != nil {
+		return false
+	}
+	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return false
+	}
+	var parsed struct {
+		Data struct {
+			Value bool `json:"value"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&parsed) != nil {
+		return false
+	}
+	return parsed.Data.Value
+}
+
+func registrationManifestPayload(ctx context.Context, clusterID, clusterName, rawToken, expiresAt string, cluster map[string]any) (string, string, error) {
+	manifest, err := renderAgentManifest(agentManifestOptionsFromSettings(ctx, cluster, clusterID, clusterName, rawToken))
 	if err != nil {
 		return "", "", err
 	}
@@ -85,7 +148,7 @@ func agentImportHandler(conn *sql.DB, invalidate func()) app.HandlerFunc {
 		clusterID := targetName(result["clusterId"])
 		rawToken := targetName(result["registrationToken"])
 		cluster, _ := result["cluster"].(map[string]any)
-		manifest, manifestURL, err := registrationManifestPayload(clusterID, targetName(cluster["name"]), rawToken, targetName(result["registrationExpiresAt"]))
+		manifest, manifestURL, err := registrationManifestPayload(ctx, clusterID, targetName(cluster["name"]), rawToken, targetName(result["registrationExpiresAt"]), cluster)
 		if err != nil {
 			if invalidate != nil {
 				invalidate()
@@ -115,7 +178,7 @@ func resetRegistrationAction(ctx context.Context, a *crud.ActionContext) (map[st
 	disconnectAgentSession(clusterAgentRegistry, clusterID)
 	cluster, _ := result["cluster"].(map[string]any)
 	manifest, manifestURL, err := registrationManifestPayload(
-		clusterID, targetName(cluster["name"]), targetName(result["registrationToken"]), targetName(result["registrationExpiresAt"]),
+		ctx, clusterID, targetName(cluster["name"]), targetName(result["registrationToken"]), targetName(result["registrationExpiresAt"]), cluster,
 	)
 	if err != nil {
 		return nil, err
@@ -154,14 +217,7 @@ func publicRegistrationManifest(conn *sql.DB) app.HandlerFunc {
 			c.String(http.StatusNotFound, "manifest not found")
 			return
 		}
-		manifest, err := renderAgentManifest(agentManifestOptions{
-			ServerURL:         agentServerURL(),
-			Image:             agentManifestImage(),
-			ClusterID:         clusterID,
-			ClusterName:       targetName(cluster["name"]),
-			RegistrationToken: rawToken,
-			Production:        config.IsProd(),
-		})
+		manifest, err := renderAgentManifest(agentManifestOptionsFromSettings(ctx, cluster, clusterID, targetName(cluster["name"]), rawToken))
 		if err != nil {
 			logger.Printf("[cluster] 生成注册 manifest 失败: %v", err)
 			c.String(http.StatusServiceUnavailable, "manifest unavailable")

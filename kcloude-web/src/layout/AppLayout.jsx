@@ -20,6 +20,7 @@ export default function AppLayout() {
   const navigate = useNavigate()
   const { collapsed, toggleCollapsed, sidebarOpen, setSidebarOpen, clusterId, setClusterId, user, logout, autoRefresh } = useAppStore()
   const [platformName, setPlatformName] = useState('KubeMan')
+  const [brand, setBrand] = useState({ sub: 'Kubernetes 管理平台', logo: '', headerBanner: '', footerBanner: '', links: [] })
   const [clusters, setClusters] = useState([])
   const [firingCount, setFiringCount] = useState(0)
   const [profileOpen, setProfileOpen] = useState(false)
@@ -144,9 +145,31 @@ export default function AppLayout() {
     loadSettings()
       .then((map) => {
         if (!alive) return
-        const name = map.platformName?.value || 'KubeMan'
+        const name = map['ui-brand']?.value || map.platformName?.value || 'KubeMan'
         setPlatformName(name)
-        document.title = `${name} · Kubernetes 管理平台`
+        document.title = `${name} · ${map['ui-pl']?.value || 'Kubernetes 管理平台'}`
+        let links = []
+        const rawLinks = map['ui-custom-links']?.value
+        if (typeof rawLinks === 'string' && rawLinks.trim()) {
+          try {
+            const parsed = JSON.parse(rawLinks)
+            if (Array.isArray(parsed)) links = parsed.filter((item) => item && item.url)
+          } catch {
+            links = rawLinks.split(/\n+/).map((line) => line.trim()).filter(Boolean).map((line) => {
+              const [label, url] = line.split(/\s*[|,，]\s*/)
+              return url ? { label, url } : { label: line, url: line }
+            })
+          }
+        }
+        setBrand({
+          sub: map['ui-pl']?.value || 'Kubernetes 管理平台',
+          logo: map['ui-logo-light']?.value || map['ui-logo-dark']?.value || '',
+          headerBanner: map['ui-banner-header']?.value || map['ui-banners']?.value || '',
+          footerBanner: map['ui-banner-footer']?.value || '',
+          links,
+        })
+        if (map['ui-theme']?.value) document.documentElement.dataset.uiTheme = String(map['ui-theme'].value)
+        if (map['ui-offline-preferred']?.value) window.localStorage.setItem('kcloude.ui.offlinePreferred', 'true')
         const auto = map.autoRefresh?.value
         if (typeof auto === 'boolean') useAppStore.setState({ autoRefresh: auto })
         const def = map.defaultCluster?.value
@@ -265,12 +288,12 @@ export default function AppLayout() {
       <aside className={`sidebar ${collapsed ? 'collapsed' : ''} ${sidebarOpen ? 'mobile-open' : ''}`}>
         <div className="brand">
           <div className="brand-logo">
-            <CloudServerOutlined />
+            {brand.logo ? <img src={brand.logo} alt="logo" style={{ maxHeight: 28, maxWidth: 28, objectFit: 'contain' }} /> : <CloudServerOutlined />}
           </div>
           {!collapsed && (
             <div>
               <div className="brand-name">{platformName}</div>
-              <div className="brand-sub">Kubernetes 管理平台</div>
+              <div className="brand-sub">{brand.sub}</div>
             </div>
           )}
         </div>
@@ -293,6 +316,7 @@ export default function AppLayout() {
       </aside>
 
       <div className="main">
+        {brand.headerBanner && <div style={{ padding: '6px 16px', background: '#fff7e6', color: '#ad6800', fontSize: 12 }}>{brand.headerBanner}</div>}
         <header className="topbar">
           <div className="topbar-left">
             <MenuUnfoldOutlined className="menu-trigger" onClick={() => setSidebarOpen(true)} />
@@ -354,6 +378,12 @@ export default function AppLayout() {
             <Outlet />
           )}
         </main>
+        {(brand.footerBanner || brand.links.length > 0) && (
+          <footer style={{ padding: '8px 16px', borderTop: '1px solid #edf0f3', fontSize: 12, display: 'flex', gap: 12, flexWrap: 'wrap', color: '#6b7785' }}>
+            {brand.footerBanner && <span>{brand.footerBanner}</span>}
+            {brand.links.map((link, index) => <a key={index} href={link.url} target="_blank" rel="noreferrer">{link.label || link.url}</a>)}
+          </footer>
+        )}
       </div>
       <Modal title="个人中心" open={profileOpen} onCancel={() => setProfileOpen(false)} onOk={submitProfile} confirmLoading={savingProfile} okText="保存" cancelText="取消" width={460}>
         <Form form={profileForm} layout="vertical" style={{ marginTop: 12 }}>

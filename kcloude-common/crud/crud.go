@@ -779,7 +779,7 @@ func (rg *Registry) Get(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusNotFound, "资源不存在")
 		return
 	}
-	id, ok := parseID(c)
+	id, ok := rg.resolveID(ctx, c, r)
 	if !ok {
 		response.Fail(c, http.StatusBadRequest, "无效的 ID")
 		return
@@ -918,7 +918,7 @@ func (rg *Registry) Update(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusNotFound, "资源不存在")
 		return
 	}
-	id, ok := parseID(c)
+	id, ok := rg.resolveID(ctx, c, r)
 	if !ok {
 		response.Fail(c, http.StatusBadRequest, "无效的 ID")
 		return
@@ -1042,7 +1042,7 @@ func (rg *Registry) Delete(ctx context.Context, c *app.RequestContext) {
 		response.Fail(c, http.StatusNotFound, "资源不存在")
 		return
 	}
-	id, ok := parseID(c)
+	id, ok := rg.resolveID(ctx, c, r)
 	if !ok {
 		response.Fail(c, http.StatusBadRequest, "无效的 ID")
 		return
@@ -1121,6 +1121,23 @@ func (rg *Registry) Delete(ctx context.Context, c *app.RequestContext) {
 func parseID(c *app.RequestContext) (uint64, bool) {
 	id, err := strconv.ParseUint(string(c.Param("id")), 10, 64)
 	return id, err == nil && id > 0
+}
+
+// resolveID 优先按数字主键解析；设置类资源允许使用业务键（如 settings/:key）。
+func (rg *Registry) resolveID(ctx context.Context, c *app.RequestContext, r *Resource) (uint64, bool) {
+	if id, ok := parseID(c); ok {
+		return id, true
+	}
+	key := strings.TrimSpace(string(c.Param("id")))
+	if key == "" || r.NameField == "" || r.NameField == "name" || !safeFieldPattern.MatchString(r.NameField) {
+		return 0, false
+	}
+	var id uint64
+	query := fmt.Sprintf("SELECT id FROM `%s` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.%s')) = ? OR name = ? ORDER BY id LIMIT 1", r.table(), r.NameField)
+	if err := rg.db.QueryRowContext(ctx, query, key, key).Scan(&id); err != nil {
+		return 0, false
+	}
+	return id, true
 }
 
 func decodeBody(c *app.RequestContext) (map[string]any, error) {

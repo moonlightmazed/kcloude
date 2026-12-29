@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/x509"
 	"database/sql"
@@ -19,11 +18,10 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"kcloude/kcloude-common/config"
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
 	"kcloude/kcloude-common/logger"
-	"kcloude/kcloude-common/middleware"
+	"kcloude/kcloude-common/notifyclient"
 	"kcloude/kcloude-common/response"
 )
 
@@ -308,26 +306,12 @@ func clusterConditionState(existing any, conditionType string) (string, string) 
 }
 
 func notifyCertificateExpiry(ctx context.Context, cluster, message string) {
-	payload, _ := json.Marshal(map[string]any{
-		"title": "集群证书即将到期", "content": message, "cluster": cluster, "actor": "system",
+	err := notifyclient.Send(ctx, notifyclient.Event{
+		Title: "集群证书即将到期", Content: message, Component: "certificates",
+		Severity: "warning", Cluster: cluster, EventID: "cert-expiry:" + cluster + ":" + message,
 	})
-	target := strings.TrimRight(config.Get("SVC_SYSTEM", "http://127.0.0.1:9011"), "/") + "/internal/notify"
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(payload))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
 		logger.Printf("[cluster] 发送集群 %s 证书到期通知失败: %v", cluster, err)
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		logger.Printf("[cluster] 发送集群 %s 证书到期通知失败: HTTP %d", cluster, resp.StatusCode)
 	}
 }
 

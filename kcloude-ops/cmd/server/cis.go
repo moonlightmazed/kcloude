@@ -22,6 +22,8 @@ import (
 
 	"kcloude/kcloude-common/crud"
 	kubeclient "kcloude/kcloude-common/k8s"
+	"kcloude/kcloude-common/logger"
+	"kcloude/kcloude-common/notifyclient"
 	"kcloude/kcloude-common/response"
 )
 
@@ -659,6 +661,7 @@ func syncClusterScans(ctx context.Context, conn *sql.DB) {
 		}
 		status, _ := obj.Object["status"].(map[string]any)
 		if status != nil {
+			oldStatus := crud.TextField(item.data, "status")
 			if display, ok := status["display"].(map[string]any); ok {
 				item.data["display"] = display
 			}
@@ -684,6 +687,24 @@ func syncClusterScans(ctx context.Context, conn *sql.DB) {
 			}
 			item.data["updatedAt"] = crud.Now()
 			_ = updatePlatformRecord(ctx, conn, "ops_cluster_scans", item.id, item.data)
+			newStatus := crud.TextField(item.data, "status")
+			if (strings.EqualFold(newStatus, "Failed") || strings.EqualFold(newStatus, "Error")) && !strings.EqualFold(oldStatus, newStatus) {
+				message := crud.TextField(item.data, "display")
+				if display, ok := item.data["display"].(map[string]any); ok {
+					if m := crud.TextField(display, "message"); m != "" {
+						message = m
+					}
+				}
+				notifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if notifyErr := notifyclient.Send(notifyCtx, notifyclient.Event{
+					Title: "集群 CIS 扫描失败", Content: "集群 " + cluster + " 扫描 " + name + " 失败：" + message,
+					Component: "cis", Severity: "critical", Cluster: cluster,
+					EventID: "scan-failed:" + cluster + ":" + name + ":" + crud.TextField(item.data, "lastRunTimestamp"),
+				}); notifyErr != nil {
+					logger.Printf("[ops] 发送扫描失败通知失败: %v", notifyErr)
+				}
+				cancel()
+			}
 		}
 		reports, err := clients.Dynamic.Resource(gvrClusterScanReports).List(ctx, metav1.ListOptions{})
 		if err == nil {
@@ -827,4 +848,16 @@ func ensureBuiltinScanBenchmarks(ctx context.Context, conn *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func notifyBackupStalled(ctx context.Context, cluster, name, message string) {
+	notifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := notifyclient.Send(notifyCtx, notifyclient.Event{
+		Title: "备份任务失败（Stalled）", Content: "备份 " + name + " 进入 Stalled：" + message,
+		Component: "backup", Severity: "critical", Cluster: cluster,
+		EventID: "backup-stalled:" + name + ":" + message,
+	}); err != nil {
+		logger.Printf("[ops] 发送备份失败通知失败: %v", err)
+	}
 }

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { Button, Form, Input, Modal, Select, message } from 'antd'
 import { CloudServerOutlined, UserOutlined, LockOutlined, KeyOutlined } from '@ant-design/icons'
 import { fetchProfile, login, request, setAuth as persistAuth } from '../api/client'
+import { loadSettings } from '../api/settings.js'
 import { useAppStore } from '../store/useAppStore'
 
 export default function Login() {
@@ -13,6 +14,7 @@ export default function Login() {
   const [ldapOpen, setLdapOpen] = useState(false)
   const [ldapLoading, setLdapLoading] = useState(false)
   const [ldapForm] = Form.useForm()
+  const [brand, setBrand] = useState({ name: 'KubeMan', sub: 'Kubernetes 管理平台', logo: '', banner: '', consent: '' })
 
   useEffect(() => {
     const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''))
@@ -39,6 +41,15 @@ export default function Login() {
           message.error(err.message || '单点登录失败')
         })
     }
+    loadSettings().then((map) => {
+      setBrand({
+        name: map['ui-brand']?.value || map.platformName?.value || 'KubeMan',
+        sub: map['ui-pl']?.value || 'Kubernetes 管理平台',
+        logo: map['ui-logo-light']?.value || '',
+        banner: map['ui-banner-login']?.value || map['ui-banner-header']?.value || '',
+        consent: map['ui-login-consent']?.value || '',
+      })
+    }).catch(() => {})
     request('/auth/providers')
       .then((res) => setProviders(res.data?.providers || []))
       .catch(() => {})
@@ -101,13 +112,14 @@ export default function Login() {
       }}
     >
       <div className="panel" style={{ width: 380, padding: '32px 28px' }}>
+        {brand.banner && <div style={{ marginBottom: 16, padding: '8px 12px', borderRadius: 8, background: '#fff7e6', color: '#ad6800', fontSize: 12 }}>{brand.banner}</div>}
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 24 }}>
           <div className="brand-logo">
-            <CloudServerOutlined />
+            {brand.logo ? <img src={brand.logo} alt="logo" style={{ maxHeight: 28, maxWidth: 28, objectFit: 'contain' }} /> : <CloudServerOutlined />}
           </div>
           <div>
-            <div style={{ fontSize: 18, fontWeight: 700 }}>KubeMan</div>
-            <div className="muted" style={{ fontSize: 12 }}>Kubernetes 管理平台</div>
+            <div style={{ fontSize: 18, fontWeight: 700 }}>{brand.name}</div>
+            <div className="muted" style={{ fontSize: 12 }}>{brand.sub}</div>
           </div>
         </div>
         <Form layout="vertical" onFinish={onFinish} initialValues={{ username: 'admin', password: '' }} requiredMark={false}>
@@ -136,6 +148,7 @@ export default function Login() {
             </div>
           </div>
         )}
+        {brand.consent && <div className="muted" style={{ fontSize: 12, marginTop: 14, textAlign: 'center', whiteSpace: 'pre-wrap' }}>{brand.consent}</div>}
         {import.meta.env.DEV && (
           <div className="muted" style={{ fontSize: 12, marginTop: 14, textAlign: 'center' }}>
             首次启动请从安全服务日志获取 admin 一次性随机密码

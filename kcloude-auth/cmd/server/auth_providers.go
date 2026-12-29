@@ -1204,6 +1204,9 @@ func issueExternalLoginToken(ctx context.Context, conn *sql.DB, provider, loginN
 	if err := replaceProviderGroupMemberships(ctx, conn, provider, username, groups); err != nil {
 		return nil, err
 	}
+	if err := upsertUserAttributes(ctx, conn, username, groups, nil); err != nil {
+		logger.Printf("[auth] 更新外部用户 %s 属性失败: %v", username, err)
+	}
 	identity, err := rbac.EffectiveIdentity(ctx, conn, username, nil, "")
 	if err != nil {
 		return nil, err
@@ -1381,6 +1384,9 @@ func refreshProviderGroups(ctx context.Context, conn *sql.DB, provider, username
 	}
 	if err := replaceProviderGroupMemberships(ctx, conn, provider, username, groups); err != nil {
 		return nil, err
+	}
+	if err := upsertUserAttributes(ctx, conn, username, groups, nil); err != nil {
+		logger.Printf("[auth] 更新用户 %s 属性失败: %v", username, err)
 	}
 	return groups, nil
 }

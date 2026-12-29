@@ -86,10 +86,7 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 	namespacesByCluster := map[string]map[string]bool{}
 	allNamespaces := false
 	globalMatched := false
-	legacyBusiness := false
 	projectMatched := false
-	legacyClusters := splitList(req.LegacyClusters)
-	legacyAllClusters := isAllScope(req.LegacyClusters)
 
 	addClusterWide := func(cluster string) {
 		if cluster == "" {
@@ -109,38 +106,6 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 		namespacesByCluster[cluster][ns] = true
 	}
 
-	// Legacy Kcloude developer/viewer roles are kept as real GlobalRole
-	// bindings after migration. They only apply to the user's cluster scope.
-	hasLegacyBusinessRole := containsFold(req.LegacyRoles, "developer") || containsFold(req.LegacyRoles, "viewer")
-	for _, b := range globalBindings {
-		if strings.EqualFold(b.GlobalRoleName, "developer") || strings.EqualFold(b.GlobalRoleName, "viewer") {
-			hasLegacyBusinessRole = true
-		}
-	}
-	if hasLegacyBusinessRole && permissionInResources(perm.Resource, businessResources) {
-		verb := "read"
-		if containsFold(req.LegacyRoles, "developer") || hasGlobalRole(globalBindings, "developer") {
-			verb = "write"
-		}
-		if verbAllowedForLegacy(verb, perm.Verb) {
-			if legacyAllClusters {
-				allNamespaces = true
-				decision.AllClusters = true
-				return Decision{
-					Allowed:       true,
-					AllClusters:   true,
-					AllNamespaces: true,
-				}, nil
-			}
-			if len(legacyClusters) > 0 {
-				for _, c := range legacyClusters {
-					addClusterWide(c)
-				}
-				legacyBusiness = true
-			}
-		}
-	}
-
 	// Global roles apply to global resources. Management roles such as
 	// users-manage/roles-manage are ordinary global RBAC roles.
 	for _, b := range globalBindings {
@@ -158,13 +123,40 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 			globalMatched = true
 			continue
 		}
-		// Non-legacy global roles may grant a resource but still cannot
-		// bypass cluster/project membership for cluster-scoped data.
-		if strings.EqualFold(b.GlobalRoleName, "developer") || strings.EqualFold(b.GlobalRoleName, "viewer") {
-			continue
-		}
 		if perm.Resource == "clusters" || perm.Resource == "projects" || perm.Resource == "namespaces" {
 			globalMatched = true
+		}
+	}
+
+	// GlobalRole.inheritedClusterRoles grants the inherited cluster role in
+	// every cluster. This is how Rancher grants cluster-wide access without
+	// per-cluster ClusterRoleTemplateBindings.
+	if perm.Scope == ScopeCluster || perm.Scope == ScopeProject {
+		inheritedRules := make([]Rule, 0)
+		for _, b := range globalBindings {
+			role, err := loadGlobalRole(ctx, conn, b.GlobalRoleName)
+			if err != nil {
+				if isNoRows(err) {
+					continue
+				}
+				return decision, err
+			}
+			for _, inheritedName := range role.InheritedClusterRoles {
+				sub, err := collectRules(ctx, conn, inheritedName, ContextCluster, map[string]bool{})
+				if err != nil {
+					if isNoRows(err) {
+						continue
+					}
+					return decision, err
+				}
+				inheritedRules = append(inheritedRules, sub...)
+			}
+		}
+		if len(inheritedRules) > 0 && matchesRule(inheritedRules, perm.Resource, perm.Verb) {
+			decision.Allowed = true
+			decision.AllClusters = true
+			decision.AllNamespaces = true
+			return decision, nil
 		}
 	}
 
@@ -257,7 +249,7 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 			}
 		}
 		if req.Cluster != "" {
-			if clusterWide[req.Cluster] || legacyBusiness && containsFold(legacyClusters, req.Cluster) {
+			if clusterWide[req.Cluster] {
 				selectedClusters[req.Cluster] = true
 				allNamespaces = true
 			} else if nsSet := namespacesByCluster[req.Cluster]; len(nsSet) > 0 || projectMatched {
@@ -280,10 +272,10 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 		}
 
 		if len(selectedClusters) == 0 {
-			decision.Reason = "当前角色无权访问目标资源或集群/项目范围"
+			decision.Reason = deniedReason(req, "当前角色无权访问目标资源或集群/项目范围")
 			return decision, nil
 		}
-		if req.ProjectID == 0 && !hasClusterWideGrant && !globalMatched && !legacyBusiness {
+		if req.ProjectID == 0 && !hasClusterWideGrant && !globalMatched {
 			switch perm.Resource {
 			case "projectroletemplatebindings", "resourcequotas":
 				decision.Reason = "Project 角色访问该资源需要指定 projectId"
@@ -301,7 +293,7 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 				return decision, nil
 			}
 		}
-		if allNamespaces || (req.Cluster != "" && (clusterWide[req.Cluster] || legacyBusiness && containsFold(legacyClusters, req.Cluster))) {
+		if allNamespaces || (req.Cluster != "" && clusterWide[req.Cluster]) {
 			decision.AllNamespaces = true
 			return decision, nil
 		}
@@ -346,7 +338,7 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 		return decision, nil
 	}
 
-	decision.Reason = "当前角色无权执行该操作"
+	decision.Reason = deniedReason(req, "当前角色无权执行该操作")
 	return decision, nil
 }
 
@@ -532,11 +524,25 @@ func matchesRule(rules []Rule, resource, verb string) bool {
 	return false
 }
 
-func verbAllowedForLegacy(access, verb string) bool {
-	if access == "write" {
-		return true
+// RetiredGlobalRoles 是已下线的历史全局角色，绑定不再生效。
+var RetiredGlobalRoles = []string{"developer", "viewer", "standard-user"}
+
+// IsRetiredGlobalRole 判断角色名是否属于已下线的历史角色。
+func IsRetiredGlobalRole(name string) bool {
+	return containsFold(RetiredGlobalRoles, name)
+}
+
+func deniedReason(req AuthorizeRequest, fallback string) string {
+	retired := make([]string, 0)
+	for _, role := range req.LegacyRoles {
+		if IsRetiredGlobalRole(role) {
+			retired = append(retired, strings.TrimSpace(role))
+		}
 	}
-	return verb == "get" || verb == "list" || verb == "watch"
+	if len(retired) > 0 {
+		return "角色 " + strings.Join(retired, ", ") + " 已下线，请联系管理员改绑新角色"
+	}
+	return fallback
 }
 
 func projectNamespaceNames(ctx context.Context, conn *sql.DB, projectID uint64) ([]string, error) {

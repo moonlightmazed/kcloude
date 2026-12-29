@@ -235,7 +235,85 @@ func applyWorkloadPodSpec(body map[string]any, pod *corev1.PodSpec, container *c
 	if raw, exists := body["priorityClassName"]; exists {
 		pod.PriorityClassName = workloadText(raw)
 	}
+	if raw, exists := body["containers"]; exists {
+		if raw == nil {
+			return fmt.Errorf("containers 不能为空")
+		}
+		list, err := decodeWorkloadValue[[]corev1.Container](raw)
+		if err != nil {
+			return fmt.Errorf("containers 格式无效: %w", err)
+		}
+		if len(list) == 0 {
+			return fmt.Errorf("containers 至少需要包含一个容器")
+		}
+		mainCopy := *container
+		mainIndex := -1
+		seen := map[string]bool{}
+		for i := range list {
+			name := strings.TrimSpace(list[i].Name)
+			if name == "" {
+				return fmt.Errorf("containers[%d] 缺少 name", i)
+			}
+			if seen[name] {
+				return fmt.Errorf("containers 中容器名 %s 重复", name)
+			}
+			seen[name] = true
+			if name == mainCopy.Name {
+				mainIndex = i
+			}
+		}
+		if mainIndex < 0 {
+			if seen[mainCopy.Name] {
+				return fmt.Errorf("容器名 %s 重复", mainCopy.Name)
+			}
+			list = append([]corev1.Container{mainCopy}, list...)
+		} else {
+			list[mainIndex] = mainCopy
+		}
+		for i := range list {
+			if strings.TrimSpace(list[i].Image) == "" {
+				return fmt.Errorf("容器 %s 缺少镜像地址", list[i].Name)
+			}
+		}
+		pod.Containers = list
+	}
+	if err := validateWorkloadPlatform(pod); err != nil {
+		return err
+	}
 	_ = updateOnly
+	return nil
+}
+
+func validateWorkloadPlatform(pod *corev1.PodSpec) error {
+	osValue := strings.ToLower(strings.TrimSpace(pod.NodeSelector["kubernetes.io/os"]))
+	if osValue != "" && osValue != "linux" && osValue != "windows" {
+		return fmt.Errorf("nodeSelector kubernetes.io/os 只支持 linux 或 windows")
+	}
+	windowsFieldUsed := false
+	if pod.SecurityContext != nil && pod.SecurityContext.WindowsOptions != nil {
+		windowsFieldUsed = true
+	}
+	for _, container := range pod.Containers {
+		if container.SecurityContext != nil && container.SecurityContext.WindowsOptions != nil {
+			windowsFieldUsed = true
+		}
+	}
+	for _, container := range pod.InitContainers {
+		if container.SecurityContext != nil && container.SecurityContext.WindowsOptions != nil {
+			windowsFieldUsed = true
+		}
+	}
+	if windowsFieldUsed && osValue != "windows" {
+		return fmt.Errorf("Windows 专属字段要求 nodeSelector 设置 kubernetes.io/os=windows")
+	}
+	if osValue == "windows" && !windowsFieldUsed {
+		return fmt.Errorf("Windows 工作负载需要配置 Windows 专属字段（如 windowsOptions）")
+	}
+	for _, toleration := range pod.Tolerations {
+		if strings.TrimSpace(toleration.Key) == "" && toleration.Operator != corev1.TolerationOpExists {
+			return fmt.Errorf("toleration 缺少 key 时必须使用 Exists 操作符")
+		}
+	}
 	return nil
 }
 
@@ -348,6 +426,11 @@ func validateResourceRequirements(resources corev1.ResourceRequirements) error {
 	for name, quantity := range resources.Limits {
 		if quantity.Sign() < 0 {
 			return fmt.Errorf("资源限制 %s 不能为负数", name)
+		}
+	}
+	for name, request := range resources.Requests {
+		if limit, ok := resources.Limits[name]; ok && request.Cmp(limit) > 0 {
+			return fmt.Errorf("资源请求 %s 不能大于资源限制", name)
 		}
 	}
 	return nil

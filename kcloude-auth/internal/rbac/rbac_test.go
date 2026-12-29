@@ -2,6 +2,7 @@ package rbac
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -258,13 +259,18 @@ func TestBuiltinRolesContainRancherCoreRoles(t *testing.T) {
 	if len(global["admin"].Rules) == 0 || !matchesRule(global["admin"].Rules, "settings", "delete") {
 		t.Fatal("admin 全局角色必须拥有全部资源权限")
 	}
-	for _, name := range []string{"user", "standard-user", "developer", "viewer"} {
+	for _, name := range []string{"user", "user-base"} {
 		if !matchesRule(global[name].Rules, "catalog-repos", "get") {
 			t.Errorf("global role %s should be able to read Helm catalogs", name)
 		}
 	}
-	if matchesRule(global["developer"].Rules, "catalog-repos", "create") {
-		t.Fatal("developer should not manage global catalog repositories")
+	for _, retired := range []string{"developer", "viewer", "standard-user"} {
+		if _, exists := global[retired]; exists {
+			t.Errorf("已下线角色 %s 不应再作为内置全局角色", retired)
+		}
+		if !IsRetiredGlobalRole(retired) {
+			t.Errorf("IsRetiredGlobalRole(%q) = false", retired)
+		}
 	}
 	if !matchesRule(global["catalog-manage"].Rules, "catalog-repos", "create") {
 		t.Fatal("catalog-manage should manage global catalog repositories")
@@ -363,15 +369,14 @@ func TestFleetWorkspaceInheritedPermissions(t *testing.T) {
 	}
 }
 
-func TestLegacyVerbCompatibility(t *testing.T) {
-	if !verbAllowedForLegacy("write", "delete") {
-		t.Fatal("developer 应允许写操作")
+func TestLegacyRolesRetiredReason(t *testing.T) {
+	req := AuthorizeRequest{LegacyRoles: []string{"developer"}}
+	reason := deniedReason(req, "默认拒绝")
+	if !strings.Contains(reason, "已下线") || !strings.Contains(reason, "developer") {
+		t.Fatalf("旧角色拒绝原因 = %q", reason)
 	}
-	if verbAllowedForLegacy("read", "create") {
-		t.Fatal("viewer 不应允许 create")
-	}
-	if !verbAllowedForLegacy("read", "list") {
-		t.Fatal("viewer 应允许 list")
+	if got := deniedReason(AuthorizeRequest{LegacyRoles: []string{"user"}}, "默认拒绝"); got != "默认拒绝" {
+		t.Fatalf("新角色拒绝原因 = %q", got)
 	}
 }
 

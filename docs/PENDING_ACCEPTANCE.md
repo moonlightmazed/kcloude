@@ -1,0 +1,54 @@
+# 未完成与未验收清单
+
+> 规则：只记录尚未完成或尚未真实验收的事项；后续阶段的新增项继续追加到本文件；某项完成并验证后，从本文件删除对应记录，并在阶段实施记录中保留验收证据。
+
+## P6 残余项
+
+- [ ] **真实 rke2 CIS 未验证**：本轮仅用真实 k3s（k3d + k3s v1.32.5+k3s1）验证 CIS provider、扫描与报告链路，尚未在真实 rke2 集群复验。
+- [ ] **k3s 标准扫描结果语义未逐项分析**：`k3s-cis-1.11` 扫描 132 项全部 fail；报告生成、同步与下载链路正常，但尚未逐项核对 kube-bench 失败原因是否均为环境/基准差异。
+- [ ] **外部通知渠道未端到端验证**：证书到期通知已通过本地 Webhook 验证；短信、邮件、企业微信、钉钉、Slack、PagerDuty 等渠道仍需真实凭据后验证。
+- [ ] **OrbStack 原生 VolumeSnapshot 能力未验收**：OrbStack 本身不提供 VolumeSnapshot CRD；本轮通过临时安装 external-snapshotter + csi-driver-host-path 验证真实快照与跨命名空间恢复，测试组件已卸载，原生能力仍受环境限制。
+
+## P7 未完成与未验收项
+
+### 9.1 用户、Token 与认证
+
+- [ ] `first-login` 首登管理员路径、`no-default-admin` 启动路径、不活跃用户清理定时/dry-run、`mustChangePassword` 重置密码后登录拦截、用户删除级联清理（Token/偏好/属性/Provider token）尚未逐项运行时验收（代码已实现）。
+- [ ] `kubeconfig-default-token-ttl-minutes` 与 `kubeconfig-generate-token=false` 的真实 kubeconfig 生成流程尚未运行时验收。
+
+### 9.2 RBAC 补齐
+
+- [ ] `restricted-admin` 细粒度限制矩阵未逐项验证；`aggregatedroletemplates` 下游聚合 ClusterRole 未在 OrbStack 真实创建/绑定验收；GlobalRole `inheritedClusterRoles` 与全局命名空间访问未补单测；系统账号动作白名单未实现。
+- [ ] webhook 27 条规则尚未逐条对照 Rancher v2.11.0 源码补齐，`docs/P7_WEBHOOK_RULES.md` 目前只记录已落位的校验。
+
+### 9.3 集群管理补齐
+
+- [ ] `agentDeploymentCustomization`、`agent-tls-mode`（strict/system-store）、`cacerts`、Agent 调度 Feature manifest 仅单测，未在 OrbStack 各验一次。
+- [ ] `managed-system-upgrade-controller` 自动安装 system-upgrade-controller chart 尚未实现（当前 `upgradeKubernetes` 仍要求集群预装 SUC）。
+- [ ] `importYaml` 未运行时验收；D23 集群认证 Token/用户属性下发等价性测试未补；P04 多活隧道仅记录为 HA 设计项，未实现。
+
+### 9.4 资源面补齐
+
+- [ ] Service selector `matchExpressions` 未支持：Kubernetes Service spec 只有 `selector` map，当前仍只支持 `k=v`；需确认是否改为在表单/策略层校验或明确不纳入。
+- [ ] Ingress 空 host 自动生成、PVC `volumeMode`/`dataSource`/`selector`、StorageClass `mountOptions`/`allowedTopologies`/默认类原子切换尚未在 OrbStack 真实验收。
+- [ ] Windows 工作负载仅单测校验，未在真实 Windows 节点验收；Agent informer 新增资源与 5 分钟 resync 仅单测，断线重连后全量对齐未验收。
+- [ ] C09 命名空间删除保护核对记录未写入矩阵文档；Secret `values` 按 `secrets get` 授权仅管理员验证，普通用户/项目角色权限矩阵未验证。
+- [ ] 工作负载 `terminal` 旧动作名仍保留作为兼容别名（前端已改用 `exec`/`execTicket`），是否彻底下线需确认。
+
+### 9.5 设置与 Feature Flag
+
+- [ ] 品牌、横幅、Logo、链接前端仅 `npm run build` 通过，未在浏览器截图留档；`auditRetention`/`mfa`/`license` 前后端默认值一致性未逐项核对。
+- [ ] `authorization-cache-ttl-seconds`、`authorization-deny-cache-ttl-seconds` 等已登记设置尚无真实消费方，需要接线或明确标为不纳入。
+
+### 9.6 用户通知（H14）
+
+- [ ] 5 类通知已通过 `/internal/notify` 验证创建与已读，但真实事件源（真实扫描失败、真实备份 Stalled、真实升级失败、真实 Agent 断连、真实证书临期）未逐一触发验收；通知按 admin/集群 owner 的可见范围权限矩阵未验证。
+
+### 9.7 审计对齐
+
+- [ ] kubeconfig 代理 `/k8s/clusters/*` 与 `/v1/cluster-shell`、`/v1/pod-terminal`、`/v1/tool-proxy` 的审计覆盖未逐条验收；401/403 全部拒绝路径未逐条核对。
+- [ ] Syslog 与 Kafka 审计转发未真实验证（Webhook 已真实验证）；审计文件轮换仅单测，未做真实轮换；DB/ES 按 `auditRetention` 的时间推进留存清理未验收。
+
+### 9.9 清理与总回归
+
+- [ ] 假成功全量检查未完成（目前只做了旧设置键/旧角色/占位定向扫描）；权限矩阵全量回归未执行；最终版矩阵与下线清单（表、接口、页面、菜单、RBAC、环境变量）未汇总。

@@ -105,6 +105,42 @@ func volumeBeforeCreate(ctx context.Context, body map[string]any) error {
 	if sc := fieldText(body, "storageClass", ""); sc != "" {
 		spec.StorageClassName = &sc
 	}
+	if modeRaw := strings.TrimSpace(fieldText(body, "volumeMode", "")); modeRaw != "" {
+		mode := corev1.PersistentVolumeFilesystem
+		switch strings.ToLower(modeRaw) {
+		case "filesystem":
+			mode = corev1.PersistentVolumeFilesystem
+		case "block":
+			mode = corev1.PersistentVolumeBlock
+		default:
+			return fmt.Errorf("不支持的 volumeMode: %s", modeRaw)
+		}
+		spec.VolumeMode = &mode
+	}
+	if rawSelector, ok := body["selector"].(map[string]any); ok && len(rawSelector) > 0 {
+		selector := map[string]string{}
+		for k, v := range rawSelector {
+			selector[k] = fmt.Sprint(v)
+		}
+		spec.Selector = &metav1.LabelSelector{MatchLabels: selector}
+	}
+	if rawDS, ok := body["dataSource"].(map[string]any); ok && len(rawDS) > 0 {
+		kind := strings.TrimSpace(fieldText(rawDS, "kind", ""))
+		dsName := strings.TrimSpace(fieldText(rawDS, "name", ""))
+		if kind == "" || dsName == "" {
+			return fmt.Errorf("dataSource 需要 kind 与 name")
+		}
+		group := strings.TrimSpace(fieldText(rawDS, "apiGroup", ""))
+		if group == "" {
+			if strings.EqualFold(kind, "VolumeSnapshot") {
+				group = "snapshot.storage.k8s.io"
+			} else if strings.EqualFold(kind, "PersistentVolumeClaim") {
+				group = ""
+			}
+		}
+		apiGroup := group
+		spec.DataSource = &corev1.TypedLocalObjectReference{APIGroup: &apiGroup, Kind: kind, Name: dsName}
+	}
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec:       spec,
@@ -266,6 +302,55 @@ func expandVolumeAction(ctx context.Context, a *crud.ActionContext) (map[string]
 	return a.Save(ctx)
 }
 
+func parseStringListField(raw any) []string {
+	switch t := raw.(type) {
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, item := range t {
+			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		return t
+	case string:
+		parts := strings.FieldsFunc(t, func(r rune) bool { return r == ',' || r == '\n' || r == ';' })
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func parseTopologyField(raw any) []corev1.TopologySelectorTerm {
+	if raw == nil {
+		return nil
+	}
+	var decoded []corev1.TopologySelectorTerm
+	switch t := raw.(type) {
+	case string:
+		if strings.TrimSpace(t) == "" {
+			return nil
+		}
+		if err := json.Unmarshal([]byte(t), &decoded); err != nil {
+			return nil
+		}
+	case []any:
+		buf, _ := json.Marshal(t)
+		if err := json.Unmarshal(buf, &decoded); err != nil {
+			return nil
+		}
+	case []corev1.TopologySelectorTerm:
+		return t
+	}
+	return decoded
+}
+
 func classBeforeCreate(ctx context.Context, body map[string]any) error {
 	name := fieldText(body, "name", "")
 	cluster := fieldText(body, "cluster", "")
@@ -309,6 +394,12 @@ func classBeforeCreate(ctx context.Context, body map[string]any) error {
 		return err
 	}
 	sc.Parameters = parameters
+	if mountOptions := parseStringListField(body["mountOptions"]); len(mountOptions) > 0 {
+		sc.MountOptions = mountOptions
+	}
+	if allowed := parseTopologyField(body["allowedTopologies"]); len(allowed) > 0 {
+		sc.AllowedTopologies = allowed
+	}
 	clients, err := kubeclient.ClientsForClusterFromContext(ctx, cluster)
 	if err != nil {
 		return err
@@ -434,6 +525,12 @@ func classBeforeUpdate(ctx context.Context, id uint64, current, body map[string]
 			return err
 		}
 		sc.Parameters = parameters
+	}
+	if _, has := body["mountOptions"]; has {
+		sc.MountOptions = parseStringListField(body["mountOptions"])
+	}
+	if _, has := body["allowedTopologies"]; has {
+		sc.AllowedTopologies = parseTopologyField(body["allowedTopologies"])
 	}
 	isDefault := boolField(merged, "isDefault", false)
 	if sc.Annotations == nil {

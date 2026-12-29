@@ -31,14 +31,18 @@ type Rule struct {
 }
 
 type RoleTemplate struct {
-	Name        string   `json:"name"`
-	DisplayName string   `json:"displayName,omitempty"`
-	Context     string   `json:"context"`
-	Rules       []Rule   `json:"rules,omitempty"`
-	Inherited   []string `json:"inheritedRoleTemplates,omitempty"`
-	Builtin     bool     `json:"builtin,omitempty"`
-	Locked      bool     `json:"locked,omitempty"`
-	Description string   `json:"description,omitempty"`
+	Name                  string            `json:"name"`
+	DisplayName           string            `json:"displayName,omitempty"`
+	Context               string            `json:"context"`
+	Rules                 []Rule            `json:"rules,omitempty"`
+	Inherited             []string          `json:"inheritedRoleTemplates,omitempty"`
+	Builtin               bool              `json:"builtin,omitempty"`
+	Locked                bool              `json:"locked,omitempty"`
+	Description           string            `json:"description,omitempty"`
+	Hidden                bool              `json:"hidden,omitempty"`
+	Labels                map[string]string `json:"labels,omitempty"`
+	ProjectCreatorDefault bool              `json:"projectCreatorDefault,omitempty"`
+	ClusterCreatorDefault bool              `json:"clusterCreatorDefault,omitempty"`
 }
 
 type GlobalRole struct {
@@ -78,20 +82,26 @@ type FleetWorkspaceBinding struct {
 }
 
 type ClusterRoleTemplateBinding struct {
-	Name               string `json:"name"`
-	ClusterName        string `json:"clusterName"`
-	RoleTemplateName   string `json:"roleTemplateName"`
-	UserName           string `json:"userName,omitempty"`
-	GroupPrincipalName string `json:"groupPrincipalName,omitempty"`
+	Name                    string `json:"name"`
+	ClusterName             string `json:"clusterName"`
+	RoleTemplateName        string `json:"roleTemplateName"`
+	UserName                string `json:"userName,omitempty"`
+	GroupPrincipalName      string `json:"groupPrincipalName,omitempty"`
+	ServiceAccount          string `json:"serviceAccount,omitempty"`
+	ServiceAccountName      string `json:"serviceAccountName,omitempty"`
+	ServiceAccountNamespace string `json:"serviceAccountNamespace,omitempty"`
 }
 
 type ProjectRoleTemplateBinding struct {
-	Name               string `json:"name"`
-	ProjectID          uint64 `json:"projectId"`
-	ClusterName        string `json:"clusterName,omitempty"`
-	RoleTemplateName   string `json:"roleTemplateName"`
-	UserName           string `json:"userName,omitempty"`
-	GroupPrincipalName string `json:"groupPrincipalName,omitempty"`
+	Name                    string `json:"name"`
+	ProjectID               uint64 `json:"projectId"`
+	ClusterName             string `json:"clusterName,omitempty"`
+	RoleTemplateName        string `json:"roleTemplateName"`
+	UserName                string `json:"userName,omitempty"`
+	GroupPrincipalName      string `json:"groupPrincipalName,omitempty"`
+	ServiceAccount          string `json:"serviceAccount,omitempty"`
+	ServiceAccountName      string `json:"serviceAccountName,omitempty"`
+	ServiceAccountNamespace string `json:"serviceAccountNamespace,omitempty"`
 }
 
 type AuthorizeRequest struct {

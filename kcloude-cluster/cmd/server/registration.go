@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -34,12 +36,19 @@ const (
 )
 
 type agentManifestOptions struct {
-	ServerURL         string
-	Image             string
-	ClusterID         string
-	ClusterName       string
-	RegistrationToken string
-	Production        bool
+	ServerURL               string
+	Image                   string
+	ImagePullPolicy         string
+	TLSMode                 string
+	CACerts                 string
+	Affinity                string
+	PriorityClassName       string
+	PodDisruptionBudget     string
+	SchedulingCustomization bool
+	ClusterID               string
+	ClusterName             string
+	RegistrationToken       string
+	Production              bool
 }
 
 func parseRegistrationTTL(raw, configuredDefault string) (time.Duration, error) {
@@ -544,8 +553,29 @@ func renderAgentManifest(options agentManifestOptions) (string, error) {
 		strings.TrimSpace(options.ClusterName) == "" || !strings.HasPrefix(options.RegistrationToken, registrationTokenPrefix) {
 		return "", fmt.Errorf("生成 Agent manifest 缺少必要参数")
 	}
+	if err := validateAgentTLSMode(options); err != nil {
+		return "", err
+	}
 	quoted := yamlScalar
-	return fmt.Sprintf(`apiVersion: v1
+	imagePullPolicy := strings.TrimSpace(options.ImagePullPolicy)
+	if imagePullPolicy == "" {
+		imagePullPolicy = "IfNotPresent"
+	}
+	extraSpec := ""
+	if strings.TrimSpace(options.PriorityClassName) != "" {
+		extraSpec += "      priorityClassName: " + quoted(strings.TrimSpace(options.PriorityClassName)) + "\n"
+	}
+	if strings.TrimSpace(options.Affinity) != "" {
+		extraSpec += "      affinity:\n" + indentYAML(strings.TrimSpace(options.Affinity), 8)
+	}
+	extraEnv := ""
+	if strings.TrimSpace(options.TLSMode) != "" {
+		extraEnv += "            - name: KCLOUDE_TLS_MODE\n              value: " + quoted(strings.TrimSpace(options.TLSMode)) + "\n"
+	}
+	if strings.TrimSpace(options.CACerts) != "" {
+		extraEnv += "            - name: KCLOUDE_CA_CERTS\n              value: " + quoted(strings.TrimSpace(options.CACerts)) + "\n"
+	}
+	manifest := fmt.Sprintf(`apiVersion: v1
 kind: Namespace
 metadata:
   name: %s
@@ -603,10 +633,10 @@ spec:
         kcloude.io/cluster-id: %s
     spec:
       serviceAccountName: %s
-      containers:
+%s      containers:
         - name: agent
           image: %s
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: %s
           env:
             - name: KCLOUDE_CLUSTER_ID
               value: %s
@@ -618,7 +648,7 @@ spec:
                   fieldPath: metadata.namespace
             - name: KCLOUDE_CLUSTER_NAME
               value: %s
-`,
+%s`,
 		quoted(agentNamespace),
 		quoted(agentServiceAccount),
 		quoted(agentNamespace),
@@ -634,11 +664,59 @@ spec:
 		quoted(options.ClusterID),
 		quoted(options.ClusterID),
 		quoted(agentServiceAccount),
+		extraSpec,
 		quoted(options.Image),
+		quoted(imagePullPolicy),
 		quoted(options.ClusterID),
 		quoted(wsURL),
 		quoted(options.ClusterName),
-	), nil
+		extraEnv,
+	)
+	if options.SchedulingCustomization && strings.TrimSpace(options.PriorityClassName) != "" {
+		manifest += "---\napiVersion: scheduling.k8s.io/v1\nkind: PriorityClass\nmetadata:\n  name: " + quoted(strings.TrimSpace(options.PriorityClassName)) + "\n  labels:\n    kcloude.io/managed: \"true\"\nvalue: 1000000\nglobalDefault: false\ndescription: Kcloude Agent PriorityClass\n"
+	}
+	if options.SchedulingCustomization && strings.TrimSpace(options.PodDisruptionBudget) != "" {
+		minAvailable := strings.TrimSpace(options.PodDisruptionBudget)
+		manifest += "---\napiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: kcloude-agent\n  namespace: " + quoted(agentNamespace) + "\n  labels:\n    kcloude.io/managed: \"true\"\nspec:\n  minAvailable: " + quoted(minAvailable) + "\n  selector:\n    matchLabels:\n      app.kubernetes.io/name: kcloude-agent\n"
+	}
+	return manifest, nil
+}
+
+func validateAgentTLSMode(options agentManifestOptions) error {
+	mode := strings.ToLower(strings.TrimSpace(options.TLSMode))
+	if mode == "" {
+		mode = "strict"
+	}
+	if mode != "strict" && mode != "system-store" {
+		return fmt.Errorf("agent-tls-mode 只支持 strict 或 system-store")
+	}
+	if strings.TrimSpace(options.CACerts) != "" {
+		rest := []byte(options.CACerts)
+		parsed := 0
+		for len(rest) > 0 {
+			block, next := pem.Decode(rest)
+			if block == nil {
+				return fmt.Errorf("cacerts 不是有效的 PEM 证书")
+			}
+			if block.Type == "CERTIFICATE" {
+				if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+					return fmt.Errorf("cacerts 证书解析失败: %v", err)
+				}
+				parsed++
+			}
+			rest = next
+		}
+		if parsed == 0 {
+			return fmt.Errorf("cacerts 未包含有效 CERTIFICATE")
+		}
+	}
+	if mode == "strict" {
+		lower := strings.ToLower(strings.TrimSpace(options.ServerURL))
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "ws://") {
+			return fmt.Errorf("agent-tls-mode=strict 要求 HTTPS/WSS 服务地址")
+		}
+	}
+	return nil
 }
 
 // yamlScalar quotes only values that are not already plain YAML-safe scalars,
@@ -657,6 +735,17 @@ func yamlScalar(value string) string {
 		return value
 	}
 	return strconv.Quote(value)
+}
+
+func indentYAML(raw string, spaces int) string {
+	padding := strings.Repeat(" ", spaces)
+	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "" {
+			lines[i] = padding + line
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 // updateClusterConditionList updates Rancher-style conditions while preserving

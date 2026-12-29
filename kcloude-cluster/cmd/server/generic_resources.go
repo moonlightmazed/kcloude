@@ -87,6 +87,35 @@ func genericManifestAllowed(kind, namespace string, admin bool) error {
 	return nil
 }
 
+func genericManagedRBACKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "role", "rolebinding", "clusterrole", "clusterrolebinding":
+		return true
+	}
+	return false
+}
+
+func genericManagedRBACProtected(ctx context.Context, clients *kubeclient.Clients, meta genericResourceMeta, namespace, name string) (bool, error) {
+	if !genericManagedRBACKind(meta.Kind) {
+		return false, nil
+	}
+	var object *unstructured.Unstructured
+	var err error
+	if meta.Namespaced {
+		object, err = clients.Dynamic.Resource(meta.GVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	} else {
+		object, err = clients.Dynamic.Resource(meta.GVR).Get(ctx, name, metav1.GetOptions{})
+	}
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	labels := object.GetLabels()
+	return strings.EqualFold(strings.TrimSpace(labels["kcloude.io/managed"]), "true"), nil
+}
+
 func genericProjectPolicyKind(kind string) bool {
 	return strings.EqualFold(strings.TrimSpace(kind), "ResourceQuota") ||
 		strings.EqualFold(strings.TrimSpace(kind), "LimitRange")
@@ -452,6 +481,13 @@ func genericItemHandler(ctx context.Context, c *app.RequestContext) {
 			response.Fail(c, http.StatusForbidden, err.Error())
 			return
 		}
+		if managed, managedErr := genericManagedRBACProtected(ctx, clients, meta, namespace, name); managedErr != nil {
+			writeKubeError(c, managedErr)
+			return
+		} else if managed {
+			response.Fail(c, http.StatusForbidden, "该下游 RBAC 资源由平台托管（kcloude.io/managed=true），不能通过通用资源接口修改")
+			return
+		}
 		protected, err := genericProjectPolicyExistingProtected(ctx, clients, meta, namespace, name)
 		if err != nil {
 			writeKubeError(c, err)
@@ -471,6 +507,13 @@ func genericItemHandler(ctx context.Context, c *app.RequestContext) {
 	case http.MethodDelete:
 		if err := genericManifestAllowed(meta.Kind, namespace, admin); err != nil {
 			response.Fail(c, http.StatusForbidden, err.Error())
+			return
+		}
+		if managed, managedErr := genericManagedRBACProtected(ctx, clients, meta, namespace, name); managedErr != nil {
+			writeKubeError(c, managedErr)
+			return
+		} else if managed {
+			response.Fail(c, http.StatusForbidden, "该下游 RBAC 资源由平台托管（kcloude.io/managed=true），不能通过通用资源接口删除")
 			return
 		}
 		protected, err := genericProjectPolicyExistingProtected(ctx, clients, meta, namespace, name)
@@ -498,11 +541,32 @@ func genericItemHandler(ctx context.Context, c *app.RequestContext) {
 	}
 }
 
+func validateGenericNamespaceObject(meta genericResourceMeta, object map[string]any) error {
+	if meta.Kind != "Namespace" {
+		return nil
+	}
+	metadata, _ := object["metadata"].(map[string]any)
+	rawAnnotations, _ := metadata["annotations"].(map[string]any)
+	annotations := map[string]string{}
+	for key, value := range rawAnnotations {
+		if value != nil {
+			annotations[key] = fmt.Sprint(value)
+		}
+	}
+	if err := kubeclient.ValidateContainerDefaultResourceLimit(annotations); err != nil {
+		return apierrors.NewBadRequest(err.Error())
+	}
+	return nil
+}
+
 func writeGenericObject(ctx context.Context, clients *kubeclient.Clients, meta genericResourceMeta, namespace, name string, body map[string]any, create, admin, mergePatch bool) (*unstructured.Unstructured, error) {
 	if err := genericManifestAllowed(meta.Kind, namespace, admin); err != nil {
 		return nil, err
 	}
 	delete(body, "status")
+	if err := validateGenericNamespaceObject(meta, body); err != nil {
+		return nil, err
+	}
 	if create {
 		if body["apiVersion"] == nil {
 			apiVersion := meta.GVR.Version
@@ -632,6 +696,13 @@ func genericApplyHandler(ctx context.Context, c *app.RequestContext) {
 			response.Fail(c, http.StatusForbidden, err.Error())
 			return
 		}
+		if managed, managedErr := genericManagedRBACProtected(ctx, clients, meta, manifest.Namespace, manifest.Name); managedErr != nil {
+			writeKubeError(c, managedErr)
+			return
+		} else if managed {
+			response.Fail(c, http.StatusForbidden, "该下游 RBAC 资源由平台托管（kcloude.io/managed=true），不能通过通用资源接口 Apply")
+			return
+		}
 		protected, err := genericProjectPolicyExistingProtected(ctx, clients, meta, manifest.Namespace, manifest.Name)
 		if err != nil {
 			writeKubeError(c, err)
@@ -642,6 +713,10 @@ func genericApplyHandler(ctx context.Context, c *app.RequestContext) {
 			return
 		}
 		delete(manifest.Object, "status")
+		if err := validateGenericNamespaceObject(meta, manifest.Object); err != nil {
+			response.Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
 		raw, _ := json.Marshal(manifest.Object)
 		if meta.Namespaced {
 			if _, err := clients.Dynamic.Resource(meta.GVR).Namespace(manifest.Namespace).Patch(ctx, manifest.Name, types.ApplyPatchType, raw, metav1.PatchOptions{FieldManager: "kcloude-generic", Force: boolPtr(true), DryRun: dryRunOptions(true)}); err != nil {

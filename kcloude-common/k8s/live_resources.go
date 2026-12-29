@@ -311,6 +311,12 @@ func liveResourceCreateHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			response.Fail(c, http.StatusForbidden, "系统命名空间只允许管理员修改")
 			return
 		}
+		if cfg.Kind == "Namespace" {
+			if err := ValidateContainerDefaultResourceLimit(object.GetAnnotations()); err != nil {
+				response.Fail(c, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		if cfg.WriteGuard != nil {
 			if guardErr := cfg.WriteGuard(object, nil, "create"); guardErr != nil {
 				response.Fail(c, http.StatusForbidden, guardErr.Error())
@@ -393,6 +399,12 @@ func liveResourceUpdateHandler(cfg LiveResourceConfig) app.HandlerFunc {
 			return
 		}
 		preserveLiveResourceMetadata(desired, existing)
+		if cfg.Kind == "Namespace" {
+			if err := ValidateContainerDefaultResourceLimit(desired.GetAnnotations()); err != nil {
+				response.Fail(c, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		if cfg.WriteGuard != nil {
 			if guardErr := cfg.WriteGuard(desired, existing, "update"); guardErr != nil {
 				response.Fail(c, http.StatusForbidden, guardErr.Error())

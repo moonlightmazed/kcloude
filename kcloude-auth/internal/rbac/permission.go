@@ -95,6 +95,15 @@ func PermissionForRequest(method, path string) permission {
 	if path == "/api/k8s/discovery" || path == "/api/k8s/openapi" || strings.HasPrefix(path, "/api/k8s/openapi/") {
 		return permission{Resource: "clusters", Verb: "get", Scope: ScopeCluster, SelfKubeconfig: true}
 	}
+	if method == http.MethodPost && strings.HasPrefix(path, "/api/config/secrets/") && strings.HasSuffix(path, "/values") {
+		return permission{Resource: "secrets", Verb: "get", Scope: ScopeProject}
+	}
+	if strings.HasPrefix(path, "/api/k8s/crds") {
+		return permission{Resource: "crds", Verb: methodVerb(method, len(strings.Split(strings.Trim(path, "/"), "/")) > 3, false, nil), Scope: ScopeCluster}
+	}
+	if path == "/api/k8s/apiservices" {
+		return permission{Resource: "apiservices", Verb: "get", Scope: ScopeCluster}
+	}
 	if path == "/api/k8s/events" || path == "/api/k8s/events/ticket" {
 		return permission{Resource: "events", Verb: "list", Scope: ScopeProject}
 	}
@@ -117,6 +126,7 @@ func PermissionForRequest(method, path string) permission {
 	if method == http.MethodGet && strings.HasPrefix(path, "/api/cluster/clusters/") && strings.HasSuffix(path, "/certificates") {
 		return permission{Resource: "certificates", Verb: "get", Scope: ScopeCluster}
 	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
 	switch path {
 	case "/api/security/profile":
 		return permission{Resource: "profile", Verb: methodVerbSelf(method), Scope: ScopeSelf}
@@ -143,9 +153,23 @@ func PermissionForRequest(method, path string) permission {
 	case "/api/system/notifications/test", "/api/system/webhook/test":
 		return permission{Resource: "notifications", Verb: "update", Scope: ScopeGlobal}
 	case "/api/system/tokens/revoke":
-		return permission{Resource: "tokens", Verb: "delete", Scope: ScopeGlobal}
+		return permission{Resource: "tokens", Verb: "delete", Scope: ScopeSelf}
 	}
-	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if strings.HasPrefix(path, "/api/system/tokens") {
+		return permission{Resource: "tokens", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeSelf}
+	}
+	if strings.HasPrefix(path, "/api/system/notifications") {
+		return permission{Resource: "notifications", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeSelf}
+	}
+	if strings.HasPrefix(path, "/api/system/features") {
+		if method == http.MethodGet {
+			return permission{Resource: "features", Verb: "get", Scope: ScopeSelf}
+		}
+		return permission{Resource: "features", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}
+	}
+	if path == "/api/system/settings-registry" {
+		return permission{Resource: "settings", Verb: "get", Scope: ScopeGlobal}
+	}
 	if len(parts) < 3 || parts[0] != "api" {
 		return permission{}
 	}

@@ -94,7 +94,20 @@ func createKubeconfigToken(ctx context.Context, conn *sql.DB, req kubeconfigToke
 	if req.Username == "" || req.ClusterID == "" {
 		return "", nil, fmt.Errorf("缺少用户名或 clusterId")
 	}
-	ttl, err := kubeconfigTokenTTL(req.TTL)
+	if _, data, err := settingData(ctx, conn, "kubeconfig-generate-token"); err == nil && data != nil {
+		if enabled, ok := settingBool(data["value"]); ok && !enabled {
+			return "", nil, fmt.Errorf("平台已禁用 kubeconfig 内嵌 Token（kubeconfig-generate-token=false）")
+		}
+	}
+	rawTTL := strings.TrimSpace(req.TTL)
+	if rawTTL == "" {
+		if _, data, err := settingData(ctx, conn, "kubeconfig-default-token-ttl-minutes"); err == nil && data != nil {
+			if minutes, ok := settingInt(data["value"]); ok && minutes > 0 {
+				rawTTL = fmt.Sprintf("%dm", minutes)
+			}
+		}
+	}
+	ttl, err := kubeconfigTokenTTL(rawTTL)
 	if err != nil {
 		return "", nil, err
 	}

@@ -30,6 +30,7 @@ var clusterResources = []string{
 	"clusterroletemplatebindings", "projectroletemplatebindings", "persistentvolumes",
 	"storageclasses", "snapshotclasses", "ingressclasses",
 	"clusterscans", "scanprofiles", "scanbenchmarks", "scanreports", "certificates",
+	"crds", "apiservices",
 }
 
 var businessResources = append(append([]string{}, projectResources...), clusterResources...)
@@ -67,45 +68,15 @@ func DefaultGlobalRoles() []GlobalRole {
 			Builtin:     true,
 		},
 		{
-			Name:        "developer",
-			DisplayName: "Developer",
-			Description: "兼容 Kcloude 原 developer 角色：可读写业务资源，仅作用于可访问集群",
-			Rules: []Rule{
-				ruleFor(businessResources, writeVerbs),
-				ruleFor([]string{"catalog-repos"}, readVerbs),
-			},
-			Builtin: true,
-		},
-		{
-			Name:        "viewer",
-			DisplayName: "Viewer",
-			Description: "兼容 Kcloude 原 viewer 角色：业务资源只读，仅作用于可访问集群",
-			Rules: []Rule{
-				ruleFor(businessResources, readVerbs),
-				ruleFor([]string{"catalog-repos"}, readVerbs),
-			},
-			Builtin: true,
-		},
-		{
-			Name:        "standard-user",
-			DisplayName: "Standard User",
-			Description: "可登录平台并读取基础设置，实际集群/项目权限由集群和项目角色绑定决定",
-			Rules: []Rule{
-				ruleFor([]string{"overview", "profile", "authsettings"}, readVerbs),
-				ruleFor([]string{"settings", "catalog-repos"}, readVerbs),
-				ruleFor([]string{"projects", "clusters"}, readVerbs),
-			},
-			Builtin: true,
-		},
-		{
 			Name:        "user",
 			DisplayName: "User",
 			Description: "Rancher 基础用户角色",
 			Rules: []Rule{
 				ruleFor([]string{"overview", "profile", "authsettings"}, readVerbs),
-				ruleFor([]string{"settings", "catalog-repos"}, readVerbs),
+				ruleFor([]string{"settings", "catalog-repos", "notifications"}, readVerbs),
 			},
-			Builtin: true,
+			NewUserDefault: true,
+			Builtin:        true,
 		},
 		{
 			Name:        "users-manage",
@@ -214,6 +185,68 @@ func DefaultGlobalRoles() []GlobalRole {
 				WorkspaceVerbs: append([]string{}, readVerbs...),
 			},
 			Builtin: true,
+		},
+		{
+			Name:        "restricted-admin",
+			DisplayName: "Restricted Administrator",
+			Description: "受限管理员：可管理业务资源与集群，但不能管理全局管理员与全局角色",
+			Rules: []Rule{
+				ruleFor(businessResources, allVerbs),
+				ruleFor([]string{"settings", "features", "psatemplates", "catalog-repos", "notifications", "auditlogs", "tokens", "license", "operations", "overview", "profile", "authsettings", "principals", "groups", "groupmembers", "authconfigs", "fleet-settings", "fleet-workspaces", "fleet-gitrepos", "fleet-bundles", "fleet-bundle-deployments", "fleet-cluster-groups", "fleet-clusters", "resourcesets", "platformbackups", "platformrestores"}, allVerbs),
+				ruleFor([]string{"users", "globalroles", "globalrolebindings", "roletemplates"}, readVerbs),
+			},
+			Builtin: true,
+		},
+		{
+			Name:        "user-base",
+			DisplayName: "User Base",
+			Description: "基础登录用户角色",
+			Rules: []Rule{
+				ruleFor([]string{"overview", "profile", "authsettings", "settings", "catalog-repos", "notifications"}, readVerbs),
+			},
+			Builtin: true,
+		},
+		{
+			Name:        "clusters-create",
+			DisplayName: "Create Clusters",
+			Description: "创建和读取集群",
+			Rules:       []Rule{ruleFor([]string{"clusters"}, writeVerbs)},
+			Builtin:     true,
+		},
+		{
+			Name:        "nodedrivers-manage",
+			DisplayName: "Manage Node Drivers",
+			Description: "管理节点驱动",
+			Rules:       []Rule{ruleFor([]string{"nodedrivers"}, allVerbs)},
+			Builtin:     true,
+		},
+		{
+			Name:        "kontainerdrivers-manage",
+			DisplayName: "Manage Kontainer Drivers",
+			Description: "管理托管集群驱动",
+			Rules:       []Rule{ruleFor([]string{"kontainerdrivers"}, allVerbs)},
+			Builtin:     true,
+		},
+		{
+			Name:        "features-manage",
+			DisplayName: "Manage Features",
+			Description: "管理 Feature Flag",
+			Rules:       []Rule{ruleFor([]string{"features"}, allVerbs)},
+			Builtin:     true,
+		},
+		{
+			Name:        "clustertemplates-create",
+			DisplayName: "Create Cluster Templates",
+			Description: "管理集群模板",
+			Rules:       []Rule{ruleFor([]string{"clustertemplates"}, allVerbs)},
+			Builtin:     true,
+		},
+		{
+			Name:        "clustertemplaterevisions-create",
+			DisplayName: "Create Cluster Template Revisions",
+			Description: "管理集群模板修订",
+			Rules:       []Rule{ruleFor([]string{"clustertemplaterevisions"}, allVerbs)},
+			Builtin:     true,
 		},
 	}
 }
@@ -377,6 +410,78 @@ func DefaultRoleTemplates() []RoleTemplate {
 				ruleFor([]string{"deployments", "replicasets", "pods", "statefulsets", "daemonsets", "jobs", "cronjobs", "workloadyaml"}, allVerbs),
 			},
 			Builtin: true,
+		},
+		{
+			Name: "create-ns", DisplayName: "Create Namespaces", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"namespaces"}, writeVerbs)}, Builtin: true,
+		},
+		{
+			Name: "workloads-view", DisplayName: "View Workloads", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"deployments", "replicasets", "pods", "statefulsets", "daemonsets", "jobs", "cronjobs", "workloadyaml"}, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "ingress-manage", DisplayName: "Manage Ingresses", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"ingresses"}, allVerbs)}, Builtin: true,
+		},
+		{
+			Name: "ingress-view", DisplayName: "View Ingresses", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"ingresses"}, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "services-manage", DisplayName: "Manage Services", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"services"}, allVerbs)}, Builtin: true,
+		},
+		{
+			Name: "services-view", DisplayName: "View Services", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"services"}, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "secrets-manage", DisplayName: "Manage Secrets", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"secrets"}, allVerbs)}, Builtin: true,
+		},
+		{
+			Name: "secrets-view", DisplayName: "View Secrets", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"secrets"}, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "configmaps-manage", DisplayName: "Manage ConfigMaps", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"configmaps"}, allVerbs)}, Builtin: true,
+		},
+		{
+			Name: "configmaps-view", DisplayName: "View ConfigMaps", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"configmaps"}, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "persistentvolumeclaims-manage", DisplayName: "Manage PVCs", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"persistentvolumeclaims"}, allVerbs)}, Builtin: true,
+		},
+		{
+			Name: "persistentvolumeclaims-view", DisplayName: "View PVCs", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"persistentvolumeclaims"}, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "serviceaccounts-manage", DisplayName: "Manage ServiceAccounts", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"serviceaccounts"}, allVerbs)}, Builtin: true,
+		},
+		{
+			Name: "serviceaccounts-view", DisplayName: "View ServiceAccounts", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"serviceaccounts"}, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "projectroletemplatebindings-manage", DisplayName: "Manage Project Members", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"projectroletemplatebindings"}, allVerbs)}, Builtin: true,
+		},
+		{
+			Name: "projectroletemplatebindings-view", DisplayName: "View Project Members", Context: ContextProject,
+			Rules: []Rule{ruleFor([]string{"projectroletemplatebindings"}, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "project-monitoring-readonly", DisplayName: "Project Monitoring Read-only", Context: ContextProject,
+			Rules: []Rule{ruleFor(monitoringReadResources, readVerbs)}, Builtin: true,
+		},
+		{
+			Name: "events-view", DisplayName: "View Events", Context: ContextCluster,
+			Rules: []Rule{ruleFor([]string{"events"}, readVerbs)}, Builtin: true,
 		},
 	}
 }

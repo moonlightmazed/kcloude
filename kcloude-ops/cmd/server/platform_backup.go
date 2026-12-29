@@ -1018,6 +1018,7 @@ func processPlatformBackupJobs(ctx context.Context, conn *sql.DB) {
 		backup["updatedAt"] = now
 		job["status"] = "Failed"
 		job["error"] = runErr.Error()
+		notifyBackupStalled(context.Background(), "", crud.TextField(backup, "name"), runErr.Error())
 	} else {
 		backup["status"] = "Ready"
 		backup["conditions"] = []any{

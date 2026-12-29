@@ -27,8 +27,6 @@ export function Users() {
   const [addOpen, setAddOpen] = useState(false)
   const [addForm] = Form.useForm()
   const [submitting, setSubmitting] = useState(false)
-  const [idpOpen, setIdpOpen] = useState(false)
-  const [idpForm] = Form.useForm()
   const [resetRow, setResetRow] = useState(null)
   const [resetPwd, setResetPwd] = useState('')
   const [resetting, setResetting] = useState(false)
@@ -92,7 +90,7 @@ export function Users() {
         username: v.username,
         name: v.name,
         email: v.email || '',
-        roles: String(v.roles || 'developer').split(',').map((x) => x.trim()).filter(Boolean),
+        roles: String(v.roles || 'user').split(',').map((x) => x.trim()).filter(Boolean),
         clusters: v.clusters || '全部',
         mfa: false,
         status: 'Active',
@@ -104,40 +102,6 @@ export function Users() {
       addForm.resetFields()
     } catch (err) {
       message.error(err.message || '创建用户失败')
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  const openIdp = async () => {
-    try {
-      const map = await loadSettings()
-      idpForm.setFieldsValue({
-        oidc: map.oidc?.value ?? true,
-        ldap: map.ldap?.value ?? false,
-        saml: map.saml?.value ?? false,
-        oidcIssuer: map.oidcIssuer?.value || '',
-      })
-    } catch {
-      // ignore
-    }
-    setIdpOpen(true)
-  }
-
-  const submitIdp = async () => {
-    let v
-    try {
-      v = await idpForm.validateFields()
-    } catch {
-      return
-    }
-    setSubmitting(true)
-    try {
-      await saveSettings({ oidc: v.oidc, ldap: v.ldap, saml: v.saml, oidcIssuer: v.oidcIssuer }, 'auth')
-      message.success('身份源配置已保存')
-      setIdpOpen(false)
-    } catch (err) {
-      message.error(err.message || '保存失败')
     } finally {
       setSubmitting(false)
     }
@@ -221,21 +185,13 @@ export function Users() {
         </Form>
       </Modal>
       <Modal title="添加用户" open={addOpen} onCancel={() => setAddOpen(false)} onOk={submitAddUser} confirmLoading={submitting} okText="创建" cancelText="取消" destroyOnClose>
-        <Form form={addForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ roles: 'developer', clusters: '全部', mfa: false }}>
+        <Form form={addForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ roles: 'user', clusters: '全部', mfa: false }}>
           <Form.Item label="用户名" name="username" rules={[{ required: true, message: '请输入用户名' }]}><Input /></Form.Item>
           <Form.Item label="显示名称" name="name" rules={[{ required: true, message: '请输入显示名称' }]}><Input /></Form.Item>
           <Form.Item label="邮箱" name="email"><Input /></Form.Item>
           <Form.Item label="密码" name="password" rules={[{ required: true, message: '请输入密码' }]}><Input.Password /></Form.Item>
-          <Form.Item label="角色（逗号分隔）" name="roles"><Input placeholder="developer, viewer" /></Form.Item>
+          <Form.Item label="角色（逗号分隔）" name="roles"><Input placeholder="user" /></Form.Item>
           <Form.Item label="可访问集群" name="clusters"><Input /></Form.Item>
-        </Form>
-      </Modal>
-      <Modal title="身份源配置（尚未接入，仅保存配置）" open={idpOpen} onCancel={() => setIdpOpen(false)} onOk={submitIdp} confirmLoading={submitting} okText="保存" cancelText="取消" destroyOnClose>
-        <Form form={idpForm} layout="vertical" style={{ marginTop: 12 }}>
-          <Form.Item label="OIDC / SSO" name="oidc"><Select options={[{ label: '启用', value: true }, { label: '停用', value: false }]} /></Form.Item>
-          <Form.Item label="OIDC Issuer URL" name="oidcIssuer"><Input /></Form.Item>
-          <Form.Item label="LDAP" name="ldap"><Select options={[{ label: '启用', value: true }, { label: '停用', value: false }]} /></Form.Item>
-          <Form.Item label="SAML" name="saml"><Select options={[{ label: '启用', value: true }, { label: '停用', value: false }]} /></Form.Item>
         </Form>
       </Modal>
       <Modal title={`重置密码 · ${resetRow?.username || ''}`} open={Boolean(resetRow)} onCancel={() => setResetRow(null)} onOk={submitReset} confirmLoading={resetting} okText="重置" cancelText="取消" destroyOnClose>

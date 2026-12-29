@@ -129,7 +129,6 @@ func (gw *Gateway) login(ctx context.Context, c *app.RequestContext) {
 	res, err := gw.Security.Login(rpcCtx, &security.LoginRequest{Username: body.Username, Password: body.Password, Otp: body.Otp})
 	if err != nil {
 		logger.Printf("[gateway] Login RPC 失败: %v", err)
-		gw.auditLogin(body.Username, c.ClientIP(), "失败", "安全服务暂不可用")
 		response.Fail(c, http.StatusServiceUnavailable, "安全服务暂不可用")
 		return
 	}
@@ -137,7 +136,6 @@ func (gw *Gateway) login(ctx context.Context, c *app.RequestContext) {
 		if gw.Limiter != nil {
 			gw.Limiter.Failure(rateKey)
 		}
-		gw.auditLogin(body.Username, c.ClientIP(), "失败", res.Message)
 		status := http.StatusUnauthorized
 		if res.Code == errcode.Forbidden {
 			status = http.StatusForbidden
@@ -152,7 +150,6 @@ func (gw *Gateway) login(ctx context.Context, c *app.RequestContext) {
 	if gw.Limiter != nil {
 		gw.Limiter.Reset(rateKey)
 	}
-	gw.auditLogin(body.Username, c.ClientIP(), "成功", "用户登录")
 	response.OK(c, map[string]any{
 		"token": res.Token,
 		"user":  userToMap(res.User),
@@ -267,23 +264,15 @@ func (gw *Gateway) proxy(ctx context.Context, c *app.RequestContext) {
 	if err != nil {
 		logger.Printf("[gateway] 转发 %s %s 失败: %v", method, targetURL, err)
 		response.Fail(c, http.StatusBadGateway, "后端服务暂不可用")
-		gw.recordDeniedAudit(c, method, path, http.StatusBadGateway, "后端服务暂不可用")
 		return
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		response.Fail(c, http.StatusBadGateway, "读取后端响应失败")
-		gw.recordDeniedAudit(c, method, path, http.StatusBadGateway, "读取后端响应失败")
 		return
 	}
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && (method != http.MethodGet || sensitiveReadPath(path)) {
-		gw.recordAudit(c, method, path, resp.StatusCode, "成功")
-	}
-	if resp.StatusCode >= 400 {
-		gw.recordDeniedAudit(c, method, path, resp.StatusCode, string(respBody))
-	}
 	// 外部认证流程的 3xx（OAuth/OIDC/SAML 跳转）必须原样透传给浏览器，
 	// 不能按业务错误信封改写，否则浏览器无法继续跳转到 IdP。
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
@@ -335,7 +324,6 @@ func proxyRequestTimeout(method, path string) time.Duration {
 // hiddenSettingKeys 是不对非管理员展示的系统设置项（通知渠道、Webhook、审计转发、许可证等）。
 var hiddenSettingKeys = map[string]bool{
 	"notifyChannels":   true,
-	"apiTokens":        true,
 	"webhookUrl":       true,
 	"auditForward":     true,
 	"auditForwardType": true,

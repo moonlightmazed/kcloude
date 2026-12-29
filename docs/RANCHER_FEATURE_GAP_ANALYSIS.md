@@ -995,3 +995,8 @@ Kcloude 已有 RoleTemplate：cluster-admin、cluster-owner、cluster-member、c
 | D3 删除清理 | CONFIRMED | `kcloude-cluster/cmd/server/cleanup_p2.go:23-47`（重试 3 次）、`:56-58` 删除 Agent CRB | — |
 | D4 drain | CONFIRMED | `kcloude-cluster/cmd/server/k8s.go:150-173`（blockedReasons、429/Conflict 退避） | — |
 | D5 K3s/RKE2 升级 | CONFIRMED | `kcloude-cluster/cmd/server/upgrade_actions.go:25-30,142,162,228`（未装 system-upgrade-controller 明确报错） | Rancher 在开启 managed-system-upgrade-controller 时会自动安装，Kcloude 只拒绝（见 D21） |
+
+## P7 进展摘要（2026-12-29）
+
+- 已实现并验收：设置注册表（81 键）与 6 个旧键清理、26 个 Feature Flag 及依赖/锁定、Rancher 设置键逐项定级（`docs/P7_SETTINGS_CLASSIFICATION.md`）、API Token 继承/集群范围/TTL/禁用删除、用户偏好与属性、RoleTemplate 字段与内置角色补齐、PRTB ServiceAccount 主体、管理员 impersonation 与 `kcloude-platform-admin` 绑定、托管 RBAC 资源保护、旧角色 `developer/viewer/standard-user` 下线、集群 `resourceStats`/`componentStatus` 与 `exportYaml`、CRD/APIService、工作负载 sidecar/exec 别名/YAML 服务端 dry-run+diff/健康条件/公共端点、Agent informer 新增资源与 5 分钟 resync、Service ExternalName 与端点视图、Secret values 按 `secrets get` 授权、C10 默认资源限制校验、C12 Project 删除解除归属、通知中心与 5 类通知创建、审计级别 0–3/脱敏/轮换/Webhook 转发、品牌设置前端渲染。
+- 仍待完成/未验收项见 `docs/PENDING_ACCEPTANCE.md`，包括：真实 rke2、restricted-admin 细粒度矩阵、aggregatedroletemplates 下游验收、SUC 自动安装、webhook 27 条逐条对照、Service matchExpressions、PVC/StorageClass 与 Ingress 自动域名 OrbStack 验收、真实通知事件源触发、Kafka/Syslog 审计转发、假成功全量检查与权限矩阵总回归。

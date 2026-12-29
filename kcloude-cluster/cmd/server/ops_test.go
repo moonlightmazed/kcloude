@@ -73,7 +73,7 @@ func TestOpsBeforeCreateFillsDefaultsAndKeepsCustomID(t *testing.T) {
 	}
 }
 
-func TestNodeActionClientsUsesCallerIdentityOnlyForNonAdmin(t *testing.T) {
+func TestNodeActionClientsUsesCallerIdentityForAllUsers(t *testing.T) {
 	dir := t.TempDir()
 	kubeconfig := filepath.Join(dir, "config")
 	if err := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
@@ -124,7 +124,10 @@ users:
 	if err != nil {
 		t.Fatalf("nodeActionClients for admin failed: %v", err)
 	}
-	if got := adminClients.RestConfig.Impersonate.UserName; got != "" {
-		t.Fatalf("admin impersonated user = %q, want server identity", got)
+	if got := adminClients.RestConfig.Impersonate.UserName; got != "root" {
+		t.Fatalf("admin impersonated user = %q, want root", got)
+	}
+	if groups := adminClients.RestConfig.Impersonate.Groups; len(groups) != 1 || groups[0] != "system:authenticated" {
+		t.Fatalf("admin impersonated groups = %v, want [system:authenticated]", groups)
 	}
 }

@@ -51,7 +51,25 @@ func Install(ctx context.Context, conn *sql.DB) error {
 			return fmt.Errorf("seed role template %s: %w", role.Name, err)
 		}
 	}
+	if err := retireLegacyRoles(ctx, conn); err != nil {
+		return err
+	}
 	return migrateLegacyBindings(ctx, conn)
+}
+
+func retireLegacyRoles(ctx context.Context, conn *sql.DB) error {
+	for _, role := range RetiredGlobalRoles {
+		if _, err := conn.ExecContext(ctx, "DELETE FROM `"+tableGlobalRoles+"` WHERE name = ?", role); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "DELETE FROM `security_roles` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.role')) = ?", role); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "DELETE FROM `"+tableGlobalRoleBindings+"` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.globalRoleName')) = ?", role); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateLegacyBindings(ctx context.Context, conn *sql.DB) error {
@@ -91,14 +109,6 @@ func migrateLegacyBindings(ctx context.Context, conn *sql.DB) error {
 			switch strings.ToLower(strings.TrimSpace(role)) {
 			case "platform-admin", "admin":
 				isAdmin = true
-			case "developer":
-				if err := upsertGlobalBinding(ctx, conn, "developer", u.username, ""); err != nil {
-					return err
-				}
-			case "viewer":
-				if err := upsertGlobalBinding(ctx, conn, "viewer", u.username, ""); err != nil {
-					return err
-				}
 			}
 		}
 		if isAdmin {
@@ -476,20 +486,11 @@ func EffectiveIdentity(ctx context.Context, conn *sql.DB, username string, legac
 		return result, err
 	}
 	clusters := map[string]bool{}
-	hasLegacyAllClusters := false
 	for _, b := range globalBindings {
 		result.Roles = append(result.Roles, b.GlobalRoleName)
 		switch strings.ToLower(b.GlobalRoleName) {
 		case "admin":
 			result.Admin = true
-		case "developer", "viewer":
-			if isAllScope(legacyClusters) || strings.TrimSpace(legacyClusters) == "" {
-				hasLegacyAllClusters = true
-			} else {
-				for _, c := range splitList(legacyClusters) {
-					clusters[c] = true
-				}
-			}
 		}
 	}
 	for _, b := range clusterBindings {
@@ -508,7 +509,7 @@ func EffectiveIdentity(ctx context.Context, conn *sql.DB, username string, legac
 		}
 	}
 	result.Roles = dedupe(result.Roles)
-	if result.Admin || hasLegacyAllClusters {
+	if result.Admin {
 		result.Clusters = "全部"
 	} else if len(clusters) == 0 {
 		result.Clusters = "-"

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -127,7 +128,7 @@ func markBindingSync(ctx context.Context, conn *sql.DB, table string, id uint64,
 }
 
 func syncClusterRoleTemplateBindingDeferred(ctx context.Context, conn *sql.DB, id uint64, body map[string]any) error {
-	syncErr := syncClusterRoleTemplateBinding(ctx, body)
+	syncErr := syncClusterRoleTemplateBinding(ctx, conn, body)
 	if err := markBindingSync(ctx, conn, "security_cluster_role_template_bindings", id, syncErr); err != nil {
 		logger.Printf("[auth] 更新集群角色绑定 %d 同步状态失败: %v", id, err)
 	}
@@ -174,6 +175,38 @@ func downstreamSubject(user, group string) (rbacv1.Subject, error) {
 	return rbacv1.Subject{}, fmt.Errorf("绑定缺少用户或用户组")
 }
 
+func downstreamServiceAccount(binding map[string]any) (rbacv1.Subject, bool, error) {
+	raw := strings.TrimSpace(crud.TextField(binding, "serviceAccount"))
+	name := strings.TrimSpace(crud.TextField(binding, "serviceAccountName"))
+	namespace := strings.TrimSpace(crud.TextField(binding, "serviceAccountNamespace"))
+	if raw != "" {
+		if i := strings.IndexAny(raw, ":/"); i > 0 {
+			if namespace == "" {
+				namespace = strings.TrimSpace(raw[:i])
+			}
+			if name == "" {
+				name = strings.TrimSpace(raw[i+1:])
+			}
+		} else if name == "" {
+			name = raw
+		}
+	}
+	if name == "" && raw == "" {
+		return rbacv1.Subject{}, false, nil
+	}
+	if name == "" || namespace == "" {
+		return rbacv1.Subject{}, true, fmt.Errorf("serviceAccount 需要 namespace 与 name（格式 namespace/name 或填写 serviceAccountNamespace）")
+	}
+	return rbacv1.Subject{Kind: "ServiceAccount", Name: name, Namespace: namespace}, true, nil
+}
+
+func downstreamSubjectForBinding(binding map[string]any) (rbacv1.Subject, error) {
+	if subject, ok, err := downstreamServiceAccount(binding); ok || err != nil {
+		return subject, err
+	}
+	return downstreamSubject(crud.TextField(binding, "userName"), crud.TextField(binding, "groupPrincipalName"))
+}
+
 func ensureClusterRole(ctx context.Context, client kubernetes.Interface, roleName string) error {
 	rules, ok := customClusterRoleRules(roleName)
 	if !ok {
@@ -208,6 +241,65 @@ func ensureReferencedClusterRole(ctx context.Context, client kubernetes.Interfac
 		return fmt.Errorf("准备下游 ClusterRole %s 失败: %w", roleName, err)
 	}
 	return nil
+}
+
+func aggregatedRoleTemplateClusterRoleName(roleTemplate string) string {
+	sum := sha1.Sum([]byte("role-template:" + roleTemplate))
+	return "kcloude-rt-" + hex.EncodeToString(sum[:])[:12]
+}
+
+func ensureAggregatedRoleTemplateRole(ctx context.Context, conn *sql.DB, cluster, roleTemplateName string) (string, error) {
+	roleTemplate, err := rbac.RoleTemplateByName(ctx, conn, roleTemplateName)
+	if err != nil {
+		return "", fmt.Errorf("角色模板 %s 不存在: %w", roleTemplateName, err)
+	}
+	if roleTemplate.Context != rbac.ContextCluster && roleTemplate.Context != rbac.ContextProject {
+		return "", fmt.Errorf("角色模板 %s context 无效", roleTemplateName)
+	}
+	clients, err := kubeutil.ClientsForCluster(ctx, cluster)
+	if err != nil {
+		return "", fmt.Errorf("连接集群 %s 失败: %w", cluster, err)
+	}
+	roleName := aggregatedRoleTemplateClusterRoleName(roleTemplateName)
+	labelKey := "kcloude.io/aggregate-to-" + roleTemplateName
+	desired := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: roleName,
+			Labels: map[string]string{
+				downstreamManagedLabel:     "true",
+				"kcloude.io/role-template": roleTemplateName,
+			},
+		},
+		AggregationRule: &rbacv1.AggregationRule{
+			ClusterRoleSelectors: []metav1.LabelSelector{{MatchLabels: map[string]string{labelKey: "true"}}},
+		},
+	}
+	existing, err := clients.Kube.RbacV1().ClusterRoles().Get(ctx, roleName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = clients.Kube.RbacV1().ClusterRoles().Create(ctx, desired, metav1.CreateOptions{})
+		return roleName, err
+	}
+	if err != nil {
+		return "", err
+	}
+	existing.Labels = desired.Labels
+	existing.AggregationRule = desired.AggregationRule
+	_, err = clients.Kube.RbacV1().ClusterRoles().Update(ctx, existing, metav1.UpdateOptions{})
+	if err != nil {
+		return "", err
+	}
+	return roleName, nil
+}
+
+func resolveDownstreamRole(ctx context.Context, conn *sql.DB, cluster, roleTemplateName string) (string, error) {
+	role, err := kubernetesRoleForTemplate(roleTemplateName)
+	if err == nil {
+		return role, nil
+	}
+	if featureEnabled(ctx, "aggregatedroletemplates") {
+		return ensureAggregatedRoleTemplateRole(ctx, conn, cluster, roleTemplateName)
+	}
+	return "", err
 }
 
 func ensureClusterRoleBinding(ctx context.Context, cluster, bindingName, roleName string, subject rbacv1.Subject, sourceName string, projectID uint64) error {
@@ -303,18 +395,18 @@ func deleteRoleBinding(ctx context.Context, cluster, namespace, bindingName, sou
 
 // syncClusterRoleTemplateBinding creates or updates one downstream
 // ClusterRoleBinding for a ClusterRoleTemplateBinding.
-func syncClusterRoleTemplateBinding(ctx context.Context, binding map[string]any) error {
+func syncClusterRoleTemplateBinding(ctx context.Context, conn *sql.DB, binding map[string]any) error {
 	cluster := crud.TextField(binding, "clusterName")
 	roleTemplate := crud.TextField(binding, "roleTemplateName")
 	sourceName := crud.TextField(binding, "name")
 	if cluster == "" || roleTemplate == "" || sourceName == "" {
 		return fmt.Errorf("集群角色绑定缺少必要字段")
 	}
-	role, err := kubernetesRoleForTemplate(roleTemplate)
+	role, err := resolveDownstreamRole(ctx, conn, cluster, roleTemplate)
 	if err != nil {
 		return err
 	}
-	subject, err := downstreamSubject(crud.TextField(binding, "userName"), crud.TextField(binding, "groupPrincipalName"))
+	subject, err := downstreamSubjectForBinding(binding)
 	if err != nil {
 		return err
 	}
@@ -350,11 +442,7 @@ func syncProjectRoleTemplateBinding(ctx context.Context, conn *sql.DB, binding m
 	if projectID == 0 || roleTemplate == "" || sourceName == "" {
 		return fmt.Errorf("项目角色绑定缺少必要字段")
 	}
-	role, err := kubernetesRoleForTemplate(roleTemplate)
-	if err != nil {
-		return err
-	}
-	subject, err := downstreamSubject(crud.TextField(binding, "userName"), crud.TextField(binding, "groupPrincipalName"))
+	subject, err := downstreamSubjectForBinding(binding)
 	if err != nil {
 		return err
 	}
@@ -363,6 +451,10 @@ func syncProjectRoleTemplateBinding(ctx context.Context, conn *sql.DB, binding m
 		return fmt.Errorf("Project 不存在")
 	}
 	cluster := crud.TextField(project, "cluster")
+	role, err := resolveDownstreamRole(ctx, conn, cluster, roleTemplate)
+	if err != nil {
+		return err
+	}
 	namespaces, err := projectNamespaceRecords(ctx, conn, projectID)
 	if err != nil {
 		return err

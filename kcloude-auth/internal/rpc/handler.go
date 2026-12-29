@@ -16,6 +16,7 @@ import (
 	"kcloude/kcloude-api/kitex_gen/common"
 	"kcloude/kcloude-api/kitex_gen/security"
 	"kcloude/kcloude-auth/internal/rbac"
+	"kcloude/kcloude-common/auditlog"
 	"kcloude/kcloude-common/auth"
 	"kcloude/kcloude-common/cache"
 	"kcloude/kcloude-common/errcode"
@@ -246,10 +247,13 @@ func (h *Handler) effectiveStatus(ctx context.Context, user map[string]any, mfaE
 	if status != "Active" {
 		return status
 	}
-	if mfaEnabled || !h.mfaEnforcedCached(ctx) {
-		return status
+	if !mfaEnabled && h.mfaEnforcedCached(ctx) {
+		return auth.StatusMFARequired
 	}
-	return auth.StatusMFARequired
+	if asBool(user["mustChangePassword"]) {
+		return auth.StatusMustChangePassword
+	}
+	return status
 }
 
 // mfaEnforcedCached 读取平台 MFA 强制开关并缓存 30 秒；VerifyToken 每个请求都会调用，避免每次都请求 system 服务。
@@ -276,19 +280,26 @@ func (h *Handler) WriteAudit(ctx context.Context, event *security.AuditEvent) (*
 	if event == nil {
 		return &security.CommonResponse{Code: errcode.BadRequest, Message: "审计事件为空"}, nil
 	}
+	if AuditLevel(ctx) == 0 {
+		return &security.CommonResponse{Code: errcode.OK, Message: "ok"}, nil
+	}
 	now := time.Now()
 	name := fmt.Sprintf("audit-%d", now.UnixNano())
-	entry := map[string]any{
-		"id":       name,
-		"time":     now.Format("2006-01-02 15:04:05"),
-		"user":     event.Actor,
-		"ip":       event.Ip,
-		"action":   event.Action,
-		"resource": event.Resource,
-		"cluster":  event.Cluster,
-		"result":   event.Result_,
-		"detail":   event.Detail,
-	}
+	entry := auditlog.SanitizeEntry(map[string]any{
+		"id":          name,
+		"time":        now.Format("2006-01-02 15:04:05"),
+		"timestamp":   now.Format(time.RFC3339Nano),
+		"user":        event.Actor,
+		"requestUser": event.Actor,
+		"ip":          event.Ip,
+		"sourceIP":    event.Ip,
+		"action":      event.Action,
+		"resource":    event.Resource,
+		"requestURI":  event.Resource,
+		"cluster":     event.Cluster,
+		"result":      event.Result_,
+		"detail":      event.Detail,
+	})
 	raw, _ := json.Marshal(entry)
 	if _, err := h.DB.ExecContext(ctx,
 		"INSERT INTO `security_audit_logs` (name, data) VALUES (?, ?)", name, raw,
@@ -321,6 +332,7 @@ func (h *Handler) WriteAudit(ctx context.Context, event *security.AuditEvent) (*
 		"result":    event.Result_,
 		"timestamp": now.UnixMilli(),
 	})
+	WriteAuditFile(entry)
 	forwardAuditEntry(entry)
 	return &security.CommonResponse{Code: errcode.OK, Message: "ok"}, nil
 }

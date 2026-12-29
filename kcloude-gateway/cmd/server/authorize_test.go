@@ -107,7 +107,7 @@ func TestGatewayObservabilityRequiresClusterAndPassesNamespace(t *testing.T) {
 	h := server.Default()
 	h.GET("/api/observability/monitoring/query",
 		func(ctx context.Context, c *app.RequestContext) {
-			c.Set("user", &common.UserInfo{Username: "project-user", Roles: []string{"developer"}, Clusters: "local"})
+			c.Set("user", &common.UserInfo{Username: "project-user", Roles: []string{"user"}, Clusters: "local"})
 			gw.authorize(ctx, c)
 		},
 		func(_ context.Context, c *app.RequestContext) {

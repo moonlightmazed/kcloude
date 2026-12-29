@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -49,8 +50,65 @@ func currentSystemSetting(ctx context.Context, key string) string {
 	return raw
 }
 
-// sessionTTL 读取“会话超时”设置（支持 X 小时 / X 分钟 / X 天），失败时回退 8 小时。
+func featureEnabled(ctx context.Context, name string) bool {
+	target := strings.TrimRight(config.Get("SVC_SYSTEM", "http://127.0.0.1:9011"), "/")
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target+"/internal/features?name="+url.QueryEscape(name), nil)
+	if err != nil {
+		return false
+	}
+	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return false
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var parsed struct {
+		Code int `json:"code"`
+		Data struct {
+			Value bool `json:"value"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || parsed.Code != 0 {
+		return false
+	}
+	return parsed.Data.Value
+}
+
+func noDefaultAdminEnabled(ctx context.Context) bool {
+	if strings.TrimSpace(os.Getenv("NO_DEFAULT_ADMIN")) != "" {
+		return true
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		if raw, ok := fetchSystemSetting(ctx, "no-default-admin"); ok {
+			return strings.TrimSpace(raw) != ""
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return false
+}
+
+// sessionTTL 优先读取 Rancher 会话 TTL 设置（分钟），其次读取自有“会话超时”设置。
 func sessionTTL(ctx context.Context) time.Duration {
+	if raw, ok := fetchSystemSetting(ctx, "auth-user-session-ttl-minutes"); ok {
+		var minutes int
+		if _, err := fmt.Sscanf(strings.TrimSpace(raw), "%d", &minutes); err == nil && minutes > 0 {
+			ttl := time.Duration(minutes) * time.Minute
+			if idleRaw, idleOK := fetchSystemSetting(ctx, "auth-user-session-idle-ttl-minutes"); idleOK {
+				var idleMinutes int
+				if _, err := fmt.Sscanf(strings.TrimSpace(idleRaw), "%d", &idleMinutes); err == nil && idleMinutes > 0 {
+					if idle := time.Duration(idleMinutes) * time.Minute; idle < ttl {
+						ttl = idle
+					}
+				}
+			}
+			return ttl
+		}
+	}
 	raw, ok := fetchSystemSetting(ctx, "sessionTimeout")
 	if !ok {
 		return 8 * time.Hour

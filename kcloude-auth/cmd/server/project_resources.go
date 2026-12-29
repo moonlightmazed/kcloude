@@ -173,8 +173,27 @@ func projectResource() *crud.Resource {
 			if err != nil {
 				return err
 			}
-			if len(namespaces) > 0 {
-				return fmt.Errorf("Project 仍绑定 %d 个命名空间，请先解除命名空间绑定", len(namespaces))
+			for _, row := range namespaces {
+				cluster := crud.TextField(row, "cluster")
+				namespace := crud.TextField(row, "namespace")
+				projectCode := crud.TextField(row, "projectCode")
+				if projectCode == "" {
+					projectCode = crud.TextField(current, "code")
+				}
+				if cluster != "" && namespace != "" {
+					if err := deleteProjectRoleBindingsForNamespace(ctx, conn, id, cluster, namespace); err != nil {
+						return err
+					}
+					if err := deleteProjectQuotasForNamespace(ctx, cluster, namespace, id); err != nil {
+						return err
+					}
+					if err := detachProjectNamespace(ctx, cluster, namespace, projectCode); err != nil {
+						return fmt.Errorf("解除命名空间 %s/%s 的 Project 归属失败: %w", cluster, namespace, err)
+					}
+				}
+			}
+			if _, err := conn.ExecContext(ctx, "DELETE FROM `security_project_namespaces` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.projectId')) = ?", fmt.Sprint(id)); err != nil {
+				return err
 			}
 			_, _ = conn.ExecContext(ctx, "DELETE FROM `security_project_role_template_bindings` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.projectId')) = ?", fmt.Sprint(id))
 			_, _ = conn.ExecContext(ctx, "DELETE FROM `security_project_quotas` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.projectId')) = ?", fmt.Sprint(id))

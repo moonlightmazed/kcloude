@@ -67,6 +67,7 @@ func main() {
 	h := server.Default(server.WithHostPorts(addr))
 	h.Use(recovery.Recovery())
 	h.Use(gw.observeMetrics)
+	h.Use(gw.auditMiddleware())
 	h.GET("/healthz", func(ctx context.Context, c *app.RequestContext) {
 		c.String(http.StatusOK, "gateway ok")
 	})

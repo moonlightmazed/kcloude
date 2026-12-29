@@ -341,7 +341,7 @@ func (c *Clients) AsPlatform() (*Clients, error) {
 // user-triggered K8s writes are checked by downstream RBAC.
 func ClientsForClusterFromContext(ctx context.Context, clusterName string) (*Clients, error) {
 	identity := middleware.IdentityFromContext(ctx)
-	if identity == nil || strings.TrimSpace(identity.Actor) == "" || middleware.HasAdminRole(identity.Roles) {
+	if identity == nil || strings.TrimSpace(identity.Actor) == "" {
 		return ClientsForCluster(ctx, clusterName)
 	}
 	groups := append([]string{"system:authenticated"}, identity.Groups...)

@@ -44,6 +44,10 @@ func ensureBootstrapAdmin(ctx context.Context, conn *sql.DB) error {
 	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM `security_users`").Scan(&count); err != nil {
 		return err
 	}
+	if count == 0 && noDefaultAdminEnabled(ctx) {
+		logger.Printf("[security] 已配置 no-default-admin，跳过创建内置管理员账号")
+		return nil
+	}
 	password := strings.TrimSpace(os.Getenv("ADMIN_PASSWORD"))
 	if count > 0 {
 		if config.IsProd() {
@@ -135,6 +139,12 @@ func validatePasswordField(ctx context.Context, raw any, required bool) error {
 		return nil
 	}
 	rule := currentPasswordPolicy(ctx)
+	if minRaw, ok := fetchSystemSetting(ctx, "password-min-length"); ok {
+		var minLen int
+		if _, err := fmt.Sscanf(strings.TrimSpace(minRaw), "%d", &minLen); err == nil && minLen > rule.minLength {
+			rule.minLength = minLen
+		}
+	}
 	return validatePasswordAgainstPolicy(pwd, rule)
 }
 
@@ -229,6 +239,7 @@ var resources = []*crud.Resource{
 				}
 				a.Current["passwordHash"] = string(hash)
 				a.Current["tokenVersion"] = bumpTokenVersion(a.Current["tokenVersion"])
+				a.Current["mustChangePassword"] = true
 				return a.Save(ctx)
 			},
 			"resetMfa": func(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
@@ -307,7 +318,24 @@ var resources = []*crud.Resource{
 			if err := ensureAdminRemains(ctx, conn, id, current); err != nil {
 				return err
 			}
+			if err := cleanupUserRelatedData(ctx, conn, strings.TrimSpace(fmt.Sprint(current["username"]))); err != nil {
+				return err
+			}
 			syncRoleUserCounts(ctx, conn, nil, id)
+			return nil
+		},
+		AfterCreate: func(ctx context.Context, conn *sql.DB, id uint64, body map[string]any) error {
+			username := strings.TrimSpace(fmt.Sprint(body["username"]))
+			if username == "" || username == "<nil>" {
+				return nil
+			}
+			for _, role := range rbac.DefaultGlobalRoles() {
+				if role.NewUserDefault {
+					if err := rbac.EnsureGlobalBinding(ctx, conn, role.Name, username, ""); err != nil {
+						return err
+					}
+				}
+			}
 			return nil
 		},
 	},
@@ -729,6 +757,9 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	if err := ensureDefaultAuthConfigs(context.Background(), conn); err != nil {
 		return fmt.Errorf("初始化认证 Provider 配置失败: %w", err)
 	}
+	if err := ensureProfileExtrasTables(context.Background(), conn); err != nil {
+		return fmt.Errorf("初始化用户偏好与属性表失败: %w", err)
+	}
 	startAuthProviderHTTP(h, conn)
 	startSAMLProviderHTTP(h, conn)
 	startAuthProviderRefreshLoop(conn)
@@ -741,7 +772,11 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		cacheClient.Bump(ctx, "kcloudde:crud:security_users:ver")
 	}
 	startAuditRetentionLoop(conn)
+	startInactiveUserRetentionLoop(conn)
 	h.POST("/internal/audit", auditHTTPHandler(conn))
+	h.GET("/api/security/profile/preferences", preferencesHandler(conn))
+	h.PUT("/api/security/profile/preferences", preferencesHandler(conn))
+	h.POST("/api/security/profile/refreshAuthProviderAccess", refreshAuthProviderAccessHandler(conn))
 	registerProjectInternalRoutes(h, conn)
 	h.GET("/api/security/profile", func(ctx context.Context, c *app.RequestContext) {
 		username := strings.TrimSpace(string(c.GetHeader("X-Auth-User")))
@@ -760,6 +795,11 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 			return
 		}
 		profile := publicProfile(data)
+		if attrs, attrErr := userAttributes(ctx, conn, username); attrErr == nil {
+			for key, value := range attrs {
+				profile[key] = value
+			}
+		}
 		identity, identityErr := rbac.EffectiveIdentity(ctx, conn, username, roleNames(data["roles"]), crud.TextField(data, "clusters"))
 		if identityErr == nil {
 			profile["roles"] = identity.Roles
@@ -829,6 +869,7 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 			}
 			data["passwordHash"] = string(hash)
 			data["tokenVersion"] = bumpTokenVersion(data["tokenVersion"])
+			delete(data, "mustChangePassword")
 			delete(data, "mfaSecretPending")
 		}
 		raw, err := json.Marshal(data)
@@ -983,12 +1024,9 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	})
 	h.GET("/api/security/auth-settings", func(ctx context.Context, c *app.RequestContext) {
 		response.OK(c, map[string]any{
-			"oidc":           currentSystemSetting(ctx, "oidc"),
-			"oidcIssuer":     currentSystemSetting(ctx, "oidcIssuer"),
-			"ldap":           currentSystemSetting(ctx, "ldap"),
-			"saml":           currentSystemSetting(ctx, "saml"),
-			"mfaRequired":    currentSystemSetting(ctx, "mfa"),
-			"passwordPolicy": currentPasswordPolicy(ctx).name,
+			"mfaRequired":       currentSystemSetting(ctx, "mfa"),
+			"passwordPolicy":    currentPasswordPolicy(ctx).name,
+			"passwordMinLength": currentSystemSetting(ctx, "password-min-length"),
 		})
 	})
 	h.POST("/api/security/profile/logout", func(ctx context.Context, c *app.RequestContext) {

@@ -171,7 +171,8 @@ var resources = []*crud.Resource{
 				}
 				return a.Save(ctx)
 			},
-			"logs": deploymentLogsAction,
+			"logs":      deploymentLogsAction,
+			"endpoints": workloadEndpointsAction,
 		},
 	},
 	{
@@ -196,7 +197,10 @@ var resources = []*crud.Resource{
 			"logs":           podLogsAction,
 			"terminal":       podTerminalAction,
 			"terminalTicket": podTerminalTicketAction,
+			"exec":           podTerminalAction,
+			"execTicket":     podTerminalTicketAction,
 			"events":         podEventsAction,
+			"endpoints":      workloadEndpointsAction,
 		},
 	},
 	{

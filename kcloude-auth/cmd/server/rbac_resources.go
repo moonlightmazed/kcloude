@@ -55,14 +55,6 @@ func syncUserRBACBindings(ctx context.Context, conn *sql.DB, user map[string]any
 			if err := rbac.EnsureGlobalBinding(ctx, conn, "admin", username, ""); err != nil {
 				return err
 			}
-		case "developer":
-			if err := rbac.EnsureGlobalBinding(ctx, conn, "developer", username, ""); err != nil {
-				return err
-			}
-		case "viewer":
-			if err := rbac.EnsureGlobalBinding(ctx, conn, "viewer", username, ""); err != nil {
-				return err
-			}
 		}
 	}
 	if !hasAdmin {
@@ -96,6 +88,31 @@ func rbacResources() []*crud.Resource {
 	}
 }
 
+func validateRoleTemplateExtras(body map[string]any) error {
+	for _, key := range []string{"hidden", "projectCreatorDefault", "clusterCreatorDefault"} {
+		if v, has := body[key]; has {
+			if _, ok := v.(bool); !ok {
+				return fmt.Errorf("%s 必须是布尔值", key)
+			}
+		}
+	}
+	if v, has := body["labels"]; has && v != nil {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return fmt.Errorf("labels 必须是字符串键值对象")
+		}
+		for k, val := range m {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("labels 键不能为空")
+			}
+			if _, ok := val.(string); !ok {
+				return fmt.Errorf("labels.%s 必须是字符串", k)
+			}
+		}
+	}
+	return nil
+}
+
 func roleTemplateResource() *crud.Resource {
 	return &crud.Resource{
 		Name:           "role-templates",
@@ -122,6 +139,9 @@ func roleTemplateResource() *crud.Resource {
 			} else if err := normalizeRuleField(body, "rules"); err != nil {
 				return err
 			}
+			if err := validateRoleTemplateExtras(body); err != nil {
+				return err
+			}
 			return nil
 		},
 		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
@@ -139,11 +159,17 @@ func roleTemplateResource() *crud.Resource {
 					return err
 				}
 			}
+			if err := validateRoleTemplateExtras(body); err != nil {
+				return err
+			}
 			return nil
 		},
 		BeforeDelete: func(ctx context.Context, current map[string]any) error {
 			if builtin, _ := current["builtin"].(bool); builtin {
 				return fmt.Errorf("内置角色模板不可删除")
+			}
+			if locked, _ := current["locked"].(bool); locked {
+				return fmt.Errorf("锁定角色模板不可删除")
 			}
 			return nil
 		},
@@ -243,10 +269,10 @@ func clusterRoleTemplateBindingResource() *crud.Resource {
 		Name:           "cluster-role-template-bindings",
 		Table:          "security_cluster_role_template_bindings",
 		NameField:      "name",
-		Search:         []string{"name", "clusterName", "roleTemplateName", "userName", "groupPrincipalName"},
-		Filter:         []string{"clusterName", "roleTemplateName", "userName", "groupPrincipalName"},
+		Search:         []string{"name", "clusterName", "roleTemplateName", "userName", "groupPrincipalName", "serviceAccount"},
+		Filter:         []string{"clusterName", "roleTemplateName", "userName", "groupPrincipalName", "serviceAccount"},
 		Sort:           []string{"name", "clusterName", "roleTemplateName", "userName"},
-		IdentityFields: []string{"clusterName", "roleTemplateName", "userName", "groupPrincipalName"},
+		IdentityFields: []string{"clusterName", "roleTemplateName", "userName", "groupPrincipalName", "serviceAccount"},
 		ClusterScoped:  true,
 		ClusterField:   "clusterName",
 		BeforeCreate: func(ctx context.Context, body map[string]any) error {
@@ -260,13 +286,17 @@ func clusterRoleTemplateBindingResource() *crud.Resource {
 			}
 			user := crud.TextField(body, "userName")
 			group := crud.TextField(body, "groupPrincipalName")
-			if user == "" && group == "" {
-				return fmt.Errorf("userName 和 groupPrincipalName 至少填写一个")
+			serviceAccount := crud.TextField(body, "serviceAccount")
+			if user == "" && group == "" && serviceAccount == "" && crud.TextField(body, "serviceAccountName") == "" {
+				return fmt.Errorf("userName、groupPrincipalName、serviceAccount 至少填写一个")
 			}
 			if crud.TextField(body, "name") == "" {
 				subject := user
 				if subject == "" {
 					subject = "group-" + group
+				}
+				if serviceAccount != "" {
+					subject = "sa-" + serviceAccount
 				}
 				body["name"] = crud.GenerateID("crtb-" + subject)
 			}
@@ -274,7 +304,7 @@ func clusterRoleTemplateBindingResource() *crud.Resource {
 			return nil
 		},
 		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
-			for _, key := range []string{"clusterName", "roleTemplateName", "userName", "groupPrincipalName"} {
+			for _, key := range []string{"clusterName", "roleTemplateName", "userName", "groupPrincipalName", "serviceAccount", "serviceAccountName", "serviceAccountNamespace"} {
 				if v, has := body[key]; has && fmt.Sprint(v) != fmt.Sprint(current[key]) {
 					return fmt.Errorf("%s 创建后不可修改，请删除后重新绑定", key)
 				}
@@ -295,10 +325,10 @@ func projectRoleTemplateBindingResource() *crud.Resource {
 		Name:           "project-role-template-bindings",
 		Table:          "security_project_role_template_bindings",
 		NameField:      "name",
-		Search:         []string{"name", "projectId", "clusterName", "roleTemplateName", "userName", "groupPrincipalName"},
-		Filter:         []string{"projectId", "clusterName", "roleTemplateName", "userName", "groupPrincipalName"},
+		Search:         []string{"name", "projectId", "clusterName", "roleTemplateName", "userName", "groupPrincipalName", "serviceAccount"},
+		Filter:         []string{"projectId", "clusterName", "roleTemplateName", "userName", "groupPrincipalName", "serviceAccount"},
 		Sort:           []string{"name", "projectId", "roleTemplateName", "userName"},
-		IdentityFields: []string{"projectId", "roleTemplateName", "userName", "groupPrincipalName"},
+		IdentityFields: []string{"projectId", "roleTemplateName", "userName", "groupPrincipalName", "serviceAccount"},
 		ClusterScoped:  true,
 		ClusterField:   "clusterName",
 		BeforeCreate: func(ctx context.Context, body map[string]any) error {
@@ -321,13 +351,17 @@ func projectRoleTemplateBindingResource() *crud.Resource {
 			}
 			user := crud.TextField(body, "userName")
 			group := crud.TextField(body, "groupPrincipalName")
-			if user == "" && group == "" {
-				return fmt.Errorf("userName 和 groupPrincipalName 至少填写一个")
+			serviceAccount := crud.TextField(body, "serviceAccount")
+			if user == "" && group == "" && serviceAccount == "" && crud.TextField(body, "serviceAccountName") == "" {
+				return fmt.Errorf("userName、groupPrincipalName、serviceAccount 至少填写一个")
 			}
 			if crud.TextField(body, "name") == "" {
 				subject := user
 				if subject == "" {
 					subject = "group-" + group
+				}
+				if serviceAccount != "" {
+					subject = "sa-" + serviceAccount
 				}
 				body["name"] = crud.GenerateID("prtb-" + subject)
 			}
@@ -335,7 +369,7 @@ func projectRoleTemplateBindingResource() *crud.Resource {
 			return nil
 		},
 		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
-			for _, key := range []string{"projectId", "clusterName", "roleTemplateName", "userName", "groupPrincipalName"} {
+			for _, key := range []string{"projectId", "clusterName", "roleTemplateName", "userName", "groupPrincipalName", "serviceAccount", "serviceAccountName", "serviceAccountNamespace"} {
 				if v, has := body[key]; has && fmt.Sprint(v) != fmt.Sprint(current[key]) {
 					return fmt.Errorf("%s 创建后不可修改，请删除后重新绑定", key)
 				}

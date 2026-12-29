@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Button, Form, Input, Switch, Select, Tabs, message, Table, Tag, Modal, Tooltip } from 'antd'
+import { Button, Form, Input, InputNumber, Switch, Select, Tabs, message, Table, Tag, Modal, Tooltip } from 'antd'
 import { SaveOutlined, SafetyCertificateOutlined, ApiOutlined, BellOutlined, SettingOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons'
 import { PageHead, Panel, StatusTag } from '../components/ui.jsx'
 import { loadSettings, saveSettings, testNotification, fetchApiTokens, createApiToken, revokeApiToken, fetchLicense, saveLicense, removeLicense, testWebhook } from '../api/settings.js'
@@ -49,10 +49,13 @@ export default function Settings() {
         authForm.setFieldsValue({
           passwordPolicy: map.passwordPolicy?.value ?? '强',
           mfa: map.mfa?.value ?? true,
-          oidc: map.oidc?.value ?? true,
-          oidcIssuer: map.oidcIssuer?.value ?? '',
-          ldap: map.ldap?.value ?? false,
-          admission: map.admission?.value ?? true,
+          'password-min-length': map['password-min-length']?.value ?? 12,
+          'auth-user-session-ttl-minutes': map['auth-user-session-ttl-minutes']?.value ?? 960,
+          'auth-user-session-idle-ttl-minutes': map['auth-user-session-idle-ttl-minutes']?.value ?? 960,
+          'auth-token-max-ttl-minutes': map['auth-token-max-ttl-minutes']?.value ?? 129600,
+          'kubeconfig-default-token-ttl-minutes': map['kubeconfig-default-token-ttl-minutes']?.value ?? 43200,
+          'kubeconfig-generate-token': map['kubeconfig-generate-token']?.value ?? true,
+          'no-default-admin': map['no-default-admin']?.value ?? '',
         })
         if (Array.isArray(map.notifyChannels?.value)) setChannels(map.notifyChannels.value)
         if (map.webhookUrl?.value) setWebhookUrl(map.webhookUrl.value)
@@ -155,7 +158,7 @@ export default function Settings() {
     }
     setSavingToken(true)
     try {
-      const res = await createApiToken({ name: v.name.trim(), scope: v.scope, clusters: v.clusters || '全部', expires: v.expires || '永不' })
+      const res = await createApiToken({ description: v.description.trim(), clusterId: v.clusterId || '', ttlMinutes: v.ttlMinutes || 0 })
       setTokens(Array.isArray(res.tokens) ? res.tokens : [...tokens, res.token].filter(Boolean))
       setTokenOpen(false)
       tokenForm.resetFields()
@@ -316,16 +319,16 @@ export default function Settings() {
                 <Switch />
               </Form.Item>
             </div>
-            <Tooltip title="单点登录尚未接入，当前仅支持本地账号密码登录">
-              <Form.Item label="OIDC / SSO 单点登录（未接入）" name="oidc" valuePropName="checked"><Switch disabled /></Form.Item>
-            </Tooltip>
-            <Form.Item label="OIDC Issuer URL（未接入）" name="oidcIssuer"><Input disabled /></Form.Item>
-            <Tooltip title="目录服务尚未接入">
-              <Form.Item label="LDAP / SAML（未接入）" name="ldap" valuePropName="checked"><Switch disabled /></Form.Item>
-            </Tooltip>
-            <Tooltip title="准入策略联动尚未接入">
-              <Form.Item label="Kubernetes 准入策略 OPA / Kyverno（未接入）" name="admission" valuePropName="checked"><Switch disabled /></Form.Item>
-            </Tooltip>
+            <div className="grid two-col" style={{ gridTemplateColumns: '1fr 1fr', marginBottom: 0 }}>
+              <Form.Item label="密码最小长度" name="password-min-length"><InputNumber min={8} max={128} style={{ width: '100%' }} /></Form.Item>
+              <Form.Item label="API Token 最大 TTL（分钟）" name="auth-token-max-ttl-minutes"><InputNumber min={1} max={5256000} style={{ width: '100%' }} /></Form.Item>
+              <Form.Item label="用户会话 TTL（分钟）" name="auth-user-session-ttl-minutes"><InputNumber min={1} max={525600} style={{ width: '100%' }} /></Form.Item>
+              <Form.Item label="用户会话空闲 TTL（分钟）" name="auth-user-session-idle-ttl-minutes"><InputNumber min={1} max={525600} style={{ width: '100%' }} /></Form.Item>
+              <Form.Item label="kubeconfig Token 默认 TTL（分钟）" name="kubeconfig-default-token-ttl-minutes"><InputNumber min={1} max={525600} style={{ width: '100%' }} /></Form.Item>
+              <Form.Item label="生成 kubeconfig 内嵌 Token" name="kubeconfig-generate-token" valuePropName="checked"><Switch /></Form.Item>
+            </div>
+            <Form.Item label="no-default-admin（非空则启动不创建内置 admin）" name="no-default-admin"><Input placeholder="留空表示允许创建内置 admin" /></Form.Item>
+            <div className="muted" style={{ fontSize: 12, marginBottom: 12 }}>OIDC、LDAP、SAML 等身份源请在「用户与角色 → 认证源」中管理。</div>
             <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>保存</Button>
           </Form>
         )}
@@ -402,11 +405,11 @@ export default function Settings() {
               pagination={false}
               dataSource={tokens}
               columns={[
-                { title: '名称', dataIndex: 'name', render: (v) => <b>{v}</b> },
+                { title: '描述', dataIndex: 'description', render: (v, r) => <b>{v || r.name}</b> },
                 { title: 'Token', dataIndex: 'token', render: (v) => <span className="mono">{v}</span> },
-                { title: '权限范围', dataIndex: 'scope', render: (v) => <span className="mono" style={{ fontSize: 12 }}>{v}</span> },
+                { title: '集群范围', dataIndex: 'clusterName', render: (v, r) => <span className="mono" style={{ fontSize: 12 }}>{v || r.clusters || '全部'}</span> },
                 { title: '创建时间', dataIndex: 'createdAt', render: (v) => <span className="muted">{v}</span> },
-                { title: '到期时间', dataIndex: 'expires' },
+                { title: '到期时间', dataIndex: 'expires', render: (v, r) => r.expiresAt || v || '永不' },
                 { title: '状态', dataIndex: 'status', render: (v) => <StatusTag value={v} /> },
                 { title: '操作', key: 'op', render: (_, r) => <Button type="link" size="small" danger disabled={r.status === 'Disabled'} onClick={() => revokeToken(r)}>吊销</Button> },
               ]}
@@ -422,19 +425,13 @@ export default function Settings() {
         </div>
       </Modal>
       <Modal title="创建 API Token" open={tokenOpen} onCancel={() => setTokenOpen(false)} onOk={submitToken} confirmLoading={savingToken} okText="创建" cancelText="取消" destroyOnClose>
-        <Form form={tokenForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ name: `API Token ${tokens.length + 1}`, scope: 'developer', clusters: '全部', expires: '永不' }}>
-          <Form.Item label="名称" name="name" rules={[{ required: true, message: '请输入 Token 名称' }]}><Input /></Form.Item>
-          <Form.Item label="权限范围" name="scope" extra="developer 可写业务模块；viewer 为只读；admin / * 为管理员。多个角色用逗号分隔。">
-            <Select
-              mode="tags"
-              options={[{ label: 'developer（业务模块读写）', value: 'developer' }, { label: 'viewer（只读）', value: 'viewer' }, { label: 'admin（管理员）', value: 'admin' }]}
-            />
+        <Form form={tokenForm} layout="vertical" style={{ marginTop: 12 }} initialValues={{ description: `API Token ${tokens.length + 1}`, clusterId: '', ttlMinutes: 0 }}>
+          <Form.Item label="描述" name="description" rules={[{ required: true, message: '请输入 Token 描述' }]}><Input /></Form.Item>
+          <Form.Item label="集群范围（可选）" name="clusterId" extra="留空表示继承创建者全部权限与集群范围；选择集群后 Token 只能访问该集群。">
+            <Select allowClear options={clusters.map((c) => ({ label: c.name, value: c.clusterId || c.id || c.name }))} />
           </Form.Item>
-          <Form.Item label="可访问集群" name="clusters" extra="多个集群用逗号分隔，填“全部”表示不限制。">
-            <Select mode="tags" options={[{ label: '全部', value: '全部' }, ...clusters.map((c) => ({ label: c.name, value: c.name }))]} />
-          </Form.Item>
-          <Form.Item label="有效期" name="expires">
-            <Select options={['永不', '7 天', '30 天', '90 天', '365 天'].map((x) => ({ label: x, value: x }))} />
+          <Form.Item label="TTL（分钟，0 表示永不过期）" name="ttlMinutes" extra="不能超过系统设置中的 API Token 最大 TTL。">
+            <InputNumber min={0} max={5256000} style={{ width: '100%' }} />
           </Form.Item>
         </Form>
       </Modal>

@@ -408,6 +408,7 @@ func startBackupJob(conn *sql.DB, invalidate func(ctx context.Context, table str
 			updated["conditions"] = []any{map[string]any{"type": "Ready", "status": "False", "reason": "BackupFailed", "message": err.Error()}}
 			job["status"] = "Failed"
 			job["error"] = err.Error()
+			notifyBackupStalled(context.Background(), fmt.Sprint(updated["cluster"]), name, err.Error())
 		} else {
 			logger.Printf("[ops] 备份任务 %s 执行完成: %v", name, lines)
 			job["status"] = "Done"

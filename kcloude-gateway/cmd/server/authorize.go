@@ -23,6 +23,9 @@ import (
 // StatusMFARequired 表示平台强制 MFA 而用户尚未绑定，只能访问个人中心完成绑定。
 const StatusMFARequired = auth.StatusMFARequired
 
+// StatusMustChangePassword 表示用户必须先修改密码。
+const StatusMustChangePassword = auth.StatusMustChangePassword
+
 // readOnlyPostActions 走 POST 但只读取信息的动作，允许非管理员调用。
 // 有副作用或可能暴露敏感内容的动作（terminal/values/diff 等）不在此列，需要对应模块的写权限。
 var readOnlyPostActions = map[string]bool{
@@ -42,22 +45,11 @@ var readOnlyPostActions = map[string]bool{
 	"downloadAllReports":   true,
 }
 
-// developerWritePrefixes 是 developer 角色允许写的业务模块。
-var developerWritePrefixes = []string{
-	"/api/workload/",
-	"/api/network/",
-	"/api/storage/",
-	"/api/config/",
-	"/api/ops/",
-	"/api/operation/",
-}
-
 // adminOnlyReadPrefixes 中的只读接口仅管理员可访问，避免普通用户枚举用户、角色、检查项与令牌信息。
 var adminOnlyReadPrefixes = []string{
 	"/api/security/users",
 	"/api/security/roles",
 	"/api/security/tenants",
-	"/api/system/tokens",
 	"/api/system/webhook-config",
 	"/api/system/settings/",
 	"/api/cluster/certificates",
@@ -79,10 +71,6 @@ func hasAnyRole(u *common.UserInfo, names ...string) bool {
 
 func isAdmin(u *common.UserInfo) bool {
 	return hasAnyRole(u, "platform-admin", "admin")
-}
-
-func isDeveloper(u *common.UserInfo) bool {
-	return hasAnyRole(u, "developer")
 }
 
 var modulePermissionAliases = map[string][]string{
@@ -116,16 +104,9 @@ func moduleWriteAllowed(u *common.UserInfo, module string) bool {
 	if isAdmin(u) {
 		return true
 	}
-	if isDeveloper(u) {
-		for _, prefix := range developerWritePrefixes {
-			if strings.HasPrefix("/api/"+module+"/", prefix) {
-				return true
-			}
-		}
-	}
 	for _, role := range u.Roles {
 		role = strings.TrimSpace(role)
-		if role == "" || isDeveloper(u) && strings.EqualFold(role, "developer") {
+		if role == "" {
 			continue
 		}
 		if roleAllowsModuleWrite(role, module) {
@@ -289,6 +270,11 @@ func (gw *Gateway) authorize(ctx context.Context, c *app.RequestContext) {
 	// 平台强制 MFA 且用户尚未绑定：只放行个人中心相关接口。
 	if u.Status == StatusMFARequired && !mfaEnrollmentPath(method, path) {
 		response.Fail(c, http.StatusForbidden, "平台要求绑定多因素认证（MFA），请先在个人中心完成绑定")
+		c.Abort()
+		return
+	}
+	if u.Status == StatusMustChangePassword && !mfaEnrollmentPath(method, path) {
+		response.Fail(c, http.StatusForbidden, "管理员要求先修改密码，请在个人中心完成修改")
 		c.Abort()
 		return
 	}

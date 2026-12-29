@@ -22,9 +22,12 @@ import (
 
 const controlBaseURL = "http://cluster.internal"
 
+const informerResyncPeriod = 5 * time.Minute
+
 func informerGVRs() []schema.GroupVersionResource {
 	return []schema.GroupVersionResource{
 		{Version: "v1", Resource: "nodes"},
+		{Version: "v1", Resource: "namespaces"},
 		{Version: "v1", Resource: "pods"},
 		{Group: "apps", Version: "v1", Resource: "deployments"},
 		{Group: "apps", Version: "v1", Resource: "statefulsets"},
@@ -33,6 +36,8 @@ func informerGVRs() []schema.GroupVersionResource {
 		{Group: "batch", Version: "v1", Resource: "jobs"},
 		{Group: "batch", Version: "v1", Resource: "cronjobs"},
 		{Version: "v1", Resource: "services"},
+		{Version: "v1", Resource: "serviceaccounts"},
+		{Version: "v1", Resource: "endpoints"},
 		{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
 		{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"},
 		{Version: "v1", Resource: "configmaps"},
@@ -175,7 +180,7 @@ func startAgentInformers(ctx context.Context, dyn dynamic.Interface, sender *age
 				return dyn.Resource(gvr).Namespace(metav1.NamespaceAll).Watch(ctx, options)
 			},
 		}
-		informer := cache.NewSharedIndexInformer(listWatch, &unstructured.Unstructured{}, 0, cache.Indexers{
+		informer := cache.NewSharedIndexInformer(listWatch, &unstructured.Unstructured{}, informerResyncPeriod, cache.Indexers{
 			cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 		})
 		_ = informer.SetWatchErrorHandler(func(_ *cache.Reflector, _ error) {

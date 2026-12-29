@@ -31,6 +31,37 @@ var resources = []*crud.Resource{
 		Search:    []string{"key", "value", "category"},
 		Filter:    []string{"category"},
 		Sort:      []string{"key", "category"},
+		BeforeCreate: func(ctx context.Context, body map[string]any) error {
+			key := valueString(body["key"])
+			if key == "" {
+				return fmt.Errorf("设置键不能为空")
+			}
+			if _, has := body["value"]; !has {
+				return fmt.Errorf("缺少设置值")
+			}
+			if err := validateSettingValue(key, body["value"]); err != nil {
+				return err
+			}
+			if valueString(body["category"]) == "" {
+				if spec, ok := findSettingSpec(key); ok {
+					body["category"] = spec.Category
+				}
+			}
+			return nil
+		},
+		ValidateCreate: func(ctx context.Context, conn *sql.DB, body map[string]any) error {
+			return validateSettingValue(valueString(body["key"]), body["value"])
+		},
+		ValidateUpdate: func(ctx context.Context, conn *sql.DB, id uint64, current, body map[string]any) error {
+			key := valueString(current["key"])
+			if key == "" {
+				key = valueString(body["key"])
+			}
+			if v, has := body["value"]; has {
+				return validateSettingValue(key, v)
+			}
+			return nil
+		},
 	},
 }
 
@@ -113,27 +144,7 @@ func readListSetting(ctx context.Context, conn *sql.DB, key string) ([]map[strin
 }
 
 func ensureDefaultSettings(ctx context.Context, conn *sql.DB) error {
-	defaults := []struct {
-		key      string
-		category string
-		value    any
-	}{
-		{"notifyChannels", "notify", defaultChannels()},
-		{"apiTokens", "api", defaultTokens()},
-	}
-	for _, d := range defaults {
-		_, data, err := settingData(ctx, conn, d.key)
-		if err != nil {
-			return err
-		}
-		if data != nil {
-			continue
-		}
-		if err := writeSetting(ctx, conn, d.key, d.category, d.value); err != nil {
-			return err
-		}
-	}
-	return nil
+	return ensureRegisteredSettings(ctx, conn)
 }
 
 func decodeBody(c *app.RequestContext) (map[string]any, error) {
@@ -276,6 +287,16 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	if err := ensureTokenTable(context.Background(), conn); err != nil {
 		return fmt.Errorf("初始化 API Token 表: %w", err)
 	}
+	if err := ensureFeatureTable(context.Background(), conn); err != nil {
+		return fmt.Errorf("初始化 Feature Flag 表: %w", err)
+	}
+	if err := ensureUserNotificationTable(context.Background(), conn); err != nil {
+		return fmt.Errorf("初始化用户通知表: %w", err)
+	}
+	if err := invalidateLegacyAPITokens(context.Background(), conn); err != nil {
+		return fmt.Errorf("失效旧版 API Token: %w", err)
+	}
+	startTokenPurgeLoop(conn)
 	cacheClient := cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0)
 	invalidateSettings := func(ctx context.Context) {
 		cacheClient.Bump(ctx, "kcloudde:crud:system_settings:ver")
@@ -459,10 +480,23 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		response.OK(c, map[string]any{"name": name, "testedAt": crud.Now(), "channels": channels})
 	})
 
+	h.GET("/api/system/settings-registry", func(ctx context.Context, c *app.RequestContext) {
+		response.OK(c, map[string]any{"items": settingSpecList(), "total": len(settingSpecList())})
+	})
+	h.GET("/api/system/features", featuresHandler(conn))
+	h.GET("/api/system/features/:name", featureGetHandler(conn))
+	h.PUT("/api/system/features/:name", featurePutHandler(conn, invalidateSettings))
+	h.GET("/api/system/notifications", notificationListHandler(conn))
+	h.POST("/api/system/notifications/:id/markRead", notificationMarkReadHandler(conn))
+	h.POST("/api/system/notifications/markAllRead", notificationMarkAllReadHandler(conn))
 	h.GET("/api/system/tokens", tokenListHandler(conn))
 	h.POST("/api/system/tokens", tokenCreateHandler(conn, invalidateSettings))
+	h.PUT("/api/system/tokens/:id", tokenUpdateHandler(conn, invalidateSettings))
+	h.DELETE("/api/system/tokens/:id", tokenDeleteHandler(conn, invalidateSettings))
 	h.POST("/api/system/tokens/revoke", tokenRevokeHandler(conn, invalidateSettings))
 	h.POST("/internal/verify-token", verifyTokenInternalHandler(conn))
+	h.GET("/internal/features", featureInternalHandler(conn))
+	h.POST("/internal/tokens/revoke-user", revokeUserTokensHandler(conn))
 	h.POST("/internal/kubeconfig-tokens/create", createKubeconfigTokenInternalHandler(conn))
 	h.POST("/internal/kubeconfig-tokens/revoke", revokeKubeconfigTokenInternalHandler(conn))
 	h.POST("/internal/kubeconfig-tokens/revoke-cluster", revokeClusterKubeconfigTokensInternalHandler(conn))

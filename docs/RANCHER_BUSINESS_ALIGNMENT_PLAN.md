@@ -759,6 +759,10 @@ P2 已按已确认的单活 Agent、平台代理 kubeconfig、一次性注册 To
 3. PSA restricted/baseline 配置后，创建违规 Pod/资源被 K8s 拒绝或记录违规。
 4. Kcloude 现有卷备份、恢复、巡检仍真实可用并受权限约束。
 
+## P7 实施进度（2026-12-29）
+
+> 已按 `docs/superpowers/plans/2026-12-27-remaining-execution-plan.md` §9 推进 P7，并完成设置注册表/Feature Flag、API Token、用户偏好/属性、RBAC 补齐（ServiceAccount 主体、管理员 impersonation、托管 RBAC 保护、旧角色下线）、集群统计/导出、CRD/APIService、工作负载多容器/dry-run/exec、Agent informer、通知中心、审计级别/脱敏/轮换/Webhook 转发、C10/C12 等实现与 OrbStack 验收；详细证据见 `docs/P7_IMPLEMENTATION_NOTES.md`，设置键定级见 `docs/P7_SETTINGS_CLASSIFICATION.md`。尚未完成/未验收项统一维护在 `docs/PENDING_ACCEPTANCE.md`。
+
 ## 10. P7：系统设置、审计、Feature Flags 与收尾
 
 ### 10.1 目标
