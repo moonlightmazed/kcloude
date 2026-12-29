@@ -1960,8 +1960,11 @@ func cleanupClusterData(ctx context.Context, conn *sql.DB, current map[string]an
 		}
 	}
 	if tolerateFailures {
-		if err := deleteAgentSystemNamespace(ctx, cluster, clusterID); err != nil {
-			cleanupErrors = append(cleanupErrors, "kcloude-system: "+err.Error())
+		// 托管集群通过云 API kubeconfig 接入，平台未在其内部部署 Agent 命名空间。
+		if mode != "hosted" {
+			if err := deleteAgentSystemNamespace(ctx, cluster, clusterID); err != nil {
+				cleanupErrors = append(cleanupErrors, "kcloude-system: "+err.Error())
+			}
 		}
 		if len(cleanupErrors) > 0 {
 			warnings := formatCleanupWarnings(cluster, cleanupErrors)

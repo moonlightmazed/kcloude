@@ -55,6 +55,10 @@ func errPrecondition(format string, args ...any) error {
 	return &apiError{status: http.StatusPreconditionFailed, msg: fmt.Sprintf(format, args...)}
 }
 
+func errServiceUnavailable(format string, args ...any) error {
+	return &apiError{status: http.StatusServiceUnavailable, msg: fmt.Sprintf(format, args...)}
+}
+
 func nowRFC() string {
 	return time.Now().UTC().Format(time.RFC3339)
 }
@@ -238,6 +242,7 @@ func (a *provisioningApp) ensureSchema(ctx context.Context) error {
 	ddls := []string{
 		tableDDL("provisioning_cloud_credentials", "name"),
 		tableDDL("provisioning_node_drivers", "name"),
+		tableDDL("provisioning_kontainer_drivers", "name"),
 		tableDDL("provisioning_kdm_cache", "name"),
 		tableDDL("provisioning_machine_configs", "CONCAT_WS('/', COALESCE(JSON_UNQUOTE(JSON_EXTRACT(data, '$.provider')), ''), name)"),
 		tableDDL("provisioning_clusters", "name"),

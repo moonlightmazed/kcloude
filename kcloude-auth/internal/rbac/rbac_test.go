@@ -458,11 +458,16 @@ func TestProvisioningPermissionMapping(t *testing.T) {
 		{"POST", "/api/provisioning/clusters/importYaml", "clusters", "create", ScopeGlobal},
 		{"GET", "/api/provisioning/clusters", "clusters", "list", ScopeCluster},
 		{"POST", "/api/provisioning/clusters/1/pause", "clusters", "update", ScopeCluster},
+		{"POST", "/api/provisioning/clusters/1/refresh", "clusters", "update", ScopeCluster},
 		{"GET", "/api/provisioning/clusters/1/logs", "clusters", "get", ScopeCluster},
 		{"GET", "/api/provisioning/kdm/versions", "kdm", "get", ScopeSelf},
 		{"POST", "/api/provisioning/kdm/refresh", "settings", "update", ScopeGlobal},
 		{"POST", "/api/provisioning/cloud-credentials", "cloudcredentials", "create", ScopeGlobal},
 		{"GET", "/api/provisioning/node-drivers", "nodedrivers", "list", ScopeGlobal},
+		{"GET", "/api/provisioning/kontainer-drivers", "kontainerdrivers", "list", ScopeGlobal},
+		{"POST", "/api/provisioning/kontainer-drivers", "kontainerdrivers", "create", ScopeGlobal},
+		{"POST", "/api/provisioning/kontainer-drivers/1/deactivate", "kontainerdrivers", "update", ScopeGlobal},
+		{"POST", "/api/provisioning/kontainer-drivers/1/delete", "kontainerdrivers", "delete", ScopeGlobal},
 		{"POST", "/api/provisioning/machine-configs/amazonec2", "machineconfigs", "create", ScopeGlobal},
 		{"GET", "/api/provisioning/machines", "machines", "list", ScopeCluster},
 		{"POST", "/api/provisioning/cluster-template-revisions/1/listquestions", "clustertemplaterevisions", "update", ScopeGlobal},
@@ -472,5 +477,22 @@ func TestProvisioningPermissionMapping(t *testing.T) {
 		if got.Resource != tc.resource || got.Verb != tc.verb || got.Scope != tc.scope {
 			t.Errorf("%s %s = %+v, want %s/%s/%s", tc.method, tc.path, got, tc.resource, tc.verb, tc.scope)
 		}
+	}
+	var clustersCreate *GlobalRole
+	for _, role := range DefaultGlobalRoles() {
+		if role.Name == "clusters-create" {
+			copy := role
+			clustersCreate = &copy
+			break
+		}
+	}
+	if clustersCreate == nil {
+		t.Fatal("缺少 clusters-create 内置角色")
+	}
+	if !matchesRule(clustersCreate.Rules, "kontainerdrivers", "list") {
+		t.Error("clusters-create 应可读取 kontainerdrivers")
+	}
+	if matchesRule(clustersCreate.Rules, "kontainerdrivers", "create") {
+		t.Error("clusters-create 不应可写 kontainerdrivers")
 	}
 }

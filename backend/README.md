@@ -25,7 +25,7 @@ gateway（Hertz，8080） ── Kitex RPC ──▶ security（Kitex，8881）
   ├─▶ operation      9010   cost-rows, invoices, tickets
   ├─▶ system         9011   settings
   ├─▶ fleet          9012   fleet-settings, Fleet CRD 资源与 Workspace RBAC
-  └─▶ provisioning   9013   集群供给：云凭据、节点驱动、KDM、机器配置、供给集群/机器/Plan、模板
+  └─▶ provisioning   9013   集群供给：云凭据、节点驱动、KDM、机器配置、供给集群/机器/Plan、模板、托管集群与 Kontainer 驱动
 ```
 
 - 每个模块一个目录、一个可执行进程、一个 HTTP 端口；模块之间不直接访问对方的数据表。
@@ -95,7 +95,7 @@ kcloude-delivery/              应用交付
 kcloude-operation/             运营
 kcloude-system/                系统设置
 kcloude-fleet/                 Rancher Fleet 管理、GitRepo/Bundle/BundleDeployment 与 Workspace RBAC
-kcloude-provisioning/          RKE2/K3s 集群供给（凭据/KDM/驱动/机器配置/节点 Plan/模板/快照与轮换）
+kcloude-provisioning/          RKE2/K3s 集群供给与托管集群（凭据/KDM/驱动/机器配置/节点 Plan/模板/快照与轮换/AKS·EKS·GKE/Kontainer 驱动）
 kcloude-common/                公共库（config/db/cache/mq/search/auth/response/crud/middleware/netguard）
 kcloude-api/                   Thrift IDL 与 Kitex 生成代码
 ```
@@ -157,6 +157,13 @@ docker exec kcloudde-kafka kafka-console-consumer.sh \
 - 用户通知：`GET /api/system/notifications?unread=`、`POST /:id/markRead`、`POST /markAllRead`；证书临期/CIS 扫描失败/备份 Stalled/升级失败/Agent 断连经 `/internal/notify` 写入。
 - 审计：`audit-log-level` 0–3；网关审计中间件覆盖 `/api/*`、`/k8s/clusters/*`、`/v1/cluster-shell`、`/v1/pod-terminal`、`/v1/tool-proxy`；`AUDIT_LOG_FILE` 默认 `/tmp/kcloude-audit/audit.log`，按 `audit-log-maxage/maxbackup/maxsize` 轮换；支持 Kafka/Webhook/Syslog 转发。
 - P7 迁移：已有库执行 `backend/deploy/mysql/migrations/20261229_p7.sql`；种子由 `gen-seed.mjs` 重新生成。
+
+## P9 托管集群与集群驱动
+
+- 托管集群与 Kontainer 驱动复用 `kcloude-provisioning`（9013），不安装 operator chart；托管集群记录复用 `provisioning_clusters`（`hosted=true`），新增 `provisioning_kontainer_drivers` 表。
+- 接口：`GET/POST /api/provisioning/kontainer-drivers`、`POST /:id/activate|deactivate|refresh|delete`、`DELETE /:id`；`POST/GET/PUT/DELETE /api/provisioning/clusters[/:id]`（托管创建/导入/更新/刷新/删除，`DELETE` 支持 `{deleteFromCloud:false}` 仅移出平台）、`POST /api/provisioning/clusters/:id/refresh`。
+- 云适配器通过环境变量覆盖端点用于本地模拟云验收：`AKS_API_BASE_URL`、`AZURE_AUTH_BASE_URL`、`EKS_API_BASE_URL`、`GKE_API_BASE_URL`、`GKE_AUTH_BASE_URL`；真实云凭据与云 API 未验收，详见 `docs/P9_DESIGN.md` 与 `docs/PENDING_ACCEPTANCE.md`。
+- P9 迁移：已有库执行 `backend/deploy/mysql/migrations/20261231_p9.sql`（新增 `provisioning_kontainer_drivers` 表与 `aks-refresh`/`eks-refresh`/`gke-refresh` 设置，默认 300 秒、0 关闭）；`gen-seed.mjs` 已更新并重新生成 `01_schema.sql`。
 
 ## 环境变量
 
@@ -284,6 +291,13 @@ docker exec -i kcloudde-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" kclou
 docker exec -i kcloudde-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" kcloudde' < deploy/mysql/migrations/20261228_p6.sql
 ```
 
+已有数据库升级到 P8/P9 时执行对应迁移脚本（P8 新增 12 张 `provisioning_*` 表；P9 新增 `provisioning_kontainer_drivers` 表与 `aks-refresh`/`eks-refresh`/`gke-refresh` 设置）：
+
+```bash
+docker exec -i kcloudde-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" kcloudde' < deploy/mysql/migrations/20261230_p8.sql
+docker exec -i kcloudde-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" kcloudde' < deploy/mysql/migrations/20261231_p9.sql
+```
+
 P6 相关环境变量：
 
 | 变量 | 默认值 | 说明 |
@@ -300,6 +314,10 @@ P6 相关环境变量：
 | `PROVISIONING_ENC_KEY` | 空 | 供给凭据/Token/Agent manifest 加密密钥；未设置时回退 `KUBECONFIG_ENC_KEY` / `JWT_SECRET` |
 | `KDM_URL` | 空 | KDM 元数据地址；未设置时读系统设置 `rke-metadata-config`，都为空使用内置离线版本 |
 | `PROVISIONING_RECONCILE_INTERVAL` | `5s` | 供给控制器协调间隔 |
+| `PROVISIONING_RETRY_BASE` | `2s` | 托管集群任务失败重试退避基数（最多 3 次） |
+| `AKS_API_BASE_URL` / `AZURE_AUTH_BASE_URL` | 空 | AKS ARM / Azure AD 端点覆盖（本地模拟云验收用；留空使用真实云） |
+| `EKS_API_BASE_URL` | 空 | EKS REST 端点覆盖（本地模拟云验收用） |
+| `GKE_API_BASE_URL` / `GKE_AUTH_BASE_URL` | 空 | GKE REST / OAuth Token 端点覆盖（本地模拟云验收用） |
 
 平台备份加密 Secret 示例（管理集群 `default` 命名空间，键 `key`）：`kubectl create secret generic backup-encryption --from-literal=key='<32+ 字节随机串>'`。S3 凭据 Secret 示例：`minio-access`（键 `accessKey`）与 `minio-secret`（键 `secretKey`）。
 

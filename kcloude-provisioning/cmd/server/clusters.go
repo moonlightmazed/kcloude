@@ -69,10 +69,46 @@ func clusterConditions(cluster map[string]any) []any {
 func clusterView(record map[string]any) map[string]any {
 	out := map[string]any{}
 	for k, v := range record {
-		if k == "joinTokenEnc" || k == "tokenEnc" || k == "registrationTokenEnc" {
+		if k == "joinTokenEnc" || k == "tokenEnc" || k == "registrationTokenEnc" || k == "kubeconfigEnc" {
 			continue
 		}
 		out[k] = v
+	}
+	if isHostedCluster(record) {
+		provider := text(record["provider"])
+		spec := map[string]any{
+			"name": text(record["name"]), "description": text(record["description"]),
+			"labels": mapMap(record, "labels"), "annotations": mapMap(record, "annotations"),
+			"provider": provider, "cloudCredentialName": text(record["cloudCredentialName"]),
+			"fleetWorkspaceName": text(record["fleetWorkspaceName"]),
+			"kubernetesVersion":  text(record["kubernetesVersion"]),
+			"imported":           mapBool(record, "imported", false),
+			"nodePools":          asList(record["nodePools"]),
+		}
+		spec[provider+"Config"] = mapMap(record, "config")
+		out["spec"] = spec
+		status := map[string]any{
+			"phase": text(record["status"]), "status": text(record["status"]),
+			"conditions": clusterConditions(record), "observedGeneration": mapInt(record, "observedGeneration", 0),
+			"generation":        mapInt(record, "generation", 1),
+			"kubernetesVersion": text(record["kubernetesVersion"]), "currentVersion": text(record["currentVersion"]),
+			"endpoint": text(record["endpoint"]), "apiServer": text(record["apiServer"]),
+			"nodePools": asList(record["nodePoolStatus"]), "nodeCount": mapInt(record, "nodeCount", 0),
+			"operation": mapMap(record, "operation"), "imported": mapBool(record, "imported", false),
+			"lastRefreshAt": text(record["lastRefreshAt"]), "lastRefreshError": text(record["lastRefreshError"]),
+			"backendUpdateSynced":  mapBool(record, "backendUpdateSynced", false),
+			"frontendUpdateSynced": mapBool(record, "frontendUpdateSynced", false),
+			"acceptance":           "unverified",
+		}
+		if deleteErr := text(record["deleteError"]); deleteErr != "" {
+			status["deleteError"] = deleteErr
+		}
+		if lastUpdateErr := text(record["lastUpdateError"]); lastUpdateErr != "" {
+			status["lastUpdateError"] = lastUpdateErr
+		}
+		out["status"] = status
+		out["acceptance"] = "unverified"
+		return out
 	}
 	spec := map[string]any{}
 	for _, key := range []string{
@@ -674,6 +710,15 @@ func (a *provisioningApp) createCluster(ctx context.Context, c *app.RequestConte
 		writeError(c, err)
 		return
 	}
+	if hostedConfigKeyCount(body) > 0 {
+		cluster, hostedErr := a.createHostedCluster(ctx, c, body)
+		if hostedErr != nil {
+			writeError(c, hostedErr)
+			return
+		}
+		response.Created(c, cluster)
+		return
+	}
 	cluster, err := a.createClusterInternal(ctx, c, body, false, nil)
 	if err != nil {
 		writeError(c, err)
@@ -712,6 +757,17 @@ func (a *provisioningApp) updateCluster(ctx context.Context, c *app.RequestConte
 	body, err := decodeBody(c)
 	if err != nil {
 		writeError(c, err)
+		return
+	}
+	if isHostedCluster(record) {
+		if err := a.applyHostedUpdate(ctx, c, id, record, body); err != nil {
+			writeError(c, err)
+			return
+		}
+		if latest, loadErr := a.loadByID(ctx, "provisioning_clusters", id); loadErr == nil {
+			record = latest
+		}
+		response.OK(c, clusterView(record))
 		return
 	}
 	if name := strings.TrimSpace(text(body["name"])); name != "" && name != text(record["name"]) {
@@ -855,6 +911,15 @@ func (a *provisioningApp) syncCluster(ctx context.Context, c *app.RequestContext
 	}
 	if err := requireClusterOwner(ctx, a, c, record); err != nil {
 		writeError(c, err)
+		return
+	}
+	if isHostedCluster(record) {
+		view, err := a.refreshHostedClusterState(ctx, id, true)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		response.OK(c, view)
 		return
 	}
 	annotations := mapMap(record, "annotations")
@@ -1169,6 +1234,20 @@ func (a *provisioningApp) deleteCluster(ctx context.Context, c *app.RequestConte
 	}
 	if err := requireClusterOwner(ctx, a, c, record); err != nil {
 		writeError(c, err)
+		return
+	}
+	if isHostedCluster(record) {
+		body, bodyErr := decodeBody(c)
+		if bodyErr != nil {
+			writeError(c, bodyErr)
+			return
+		}
+		result, err := a.deleteHostedCluster(ctx, c, id, record, body)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		response.OK(c, result)
 		return
 	}
 	if err := a.deleteClusterInternal(ctx, id, record, c); err != nil {

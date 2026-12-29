@@ -70,7 +70,23 @@
 - [ ] **Plan 配置消费缺口**：`machineSelectorConfig` 尚未按节点选择器合并进节点 Plan；`agentEnvVars` 已校验/存储并同步到集群记录，但尚未注入 Agent manifest；`agentDeploymentCustomization` 已接入 Agent manifest 生成，未在 OrbStack 逐项验收。
 - [ ] **P8 前端页面**：本轮仅完成后端服务、脚本与文档，未实现 Rancher 风格的供给集群/凭据/驱动/模板/机器/快照前端页面与浏览器验收。
 
+## P9 未完成与未验收项
+
+### 已实现、尚未真实验收
+
+- [ ] **真实 AKS/EKS/GKE 云 API 与凭据**：AKS（Azure AD client credentials + ARM REST）、EKS（SigV4 + EKS REST + 本地 STS 预签名 Token）、GKE（Service Account JWT RS256 + OAuth Token + GKE REST）已通过 `httptest` 单测与本地模拟云 API 验收；真实云端点路径/请求字段/权限、真实凭据轮换、限流与错误码映射尚未在真实云环境验证。
+- [ ] **真实云端 kubeconfig 可用性与资源同步**：AKS/EKS/GKE 创建/导入返回的 kubeconfig 已加密存储、内部接口可解密，EKS/GKE 刷新续期 Token 在模拟环境通过；未用真实托管集群验证 kubeconfig 可连接、Agent 注册、节点/工作负载/监控/负载数据同步与平台全部集群功能。
+- [ ] **真实云删除、导入与升级回滚**：模拟云验收覆盖云端删除、仅移出平台（`deleteFromCloud=false`）、导入已有集群、升级失败重试后回滚期望版本；真实云异步删除/节点池清理、真实导入已有集群（含 AKS 凭据列表/EKS describe/GKE describe）、真实升级与失败回滚行为未验收。
+- [ ] **高级配置字段真实生效**：AKS/EKS/GKE 网络、私有集群、节点池自动伸缩/标签/污点、监控/日志等配置已完成校验与透传/归一化存储，未逐项在真实云端验证实际生效；AKS/EKS/GKE 驱动元数据仅内置模拟数据，未接入真实 Rancher kontainer-driver 元数据源验证。
+- [ ] **P9 前端浏览器验收**：托管集群、云凭据、Kontainer 驱动三 Tab 页面与路由/菜单已实现，`npm run build` 通过；未在浏览器逐项验收创建/导入/更新/刷新/删除/驱动管理与「未验收」提示展示。
+
+### 尚未实现或能力缺口
+
+- [ ] **M06/M08 operator 方案**：按 Q7 采用自研控制器，不安装 Rancher operator chart 与 `aks/eks/gke.cattle.io` CRD；operator 权限下发与 operator 生命周期未实现（由 provisioning 控制器直接解密云凭据并执行协调等价覆盖）。
+- [ ] **M05 命令式 API 扩展与配置字段全集**：已实现 `PUT /api/provisioning/clusters/:id` 期望状态、generation、条件与控制器下发；未实现 Rancher `imperative-api-extension` 的独立 API 扩展，配置字段未逐项对齐 `aks.cattle.io/v1`、`eks.cattle.io/v1`、`gke.cattle.io/v1` 全量表单。
+- [ ] **C08 集群级 `enableNetworkPolicy` 开关**：原排期 P9，未实现，仍只有项目级默认 `np-default` 网络策略。
+- [ ] **多实例控制器协调**：协调循环与数据库原子刷新 claim 已实现，但运行时仅按单实例验收；多副本并发执行 create/update/delete 任务与 leader 选主未实现/未验收。
+
 ## 后续阶段（尚未开始）
 
-- [ ] **P9 托管集群**：按计划 §7 实施 AKS/EKS/GKE 等托管集群控制器与验收（依赖 P8 设计确认与实现）。
 - [ ] **P10 统一安装器与专属资源页面**：按计划 §8 实施 workload 统一安装器、Monitoring/Logging 入口迁移、专属资源页面与验收。

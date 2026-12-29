@@ -24,7 +24,7 @@
 | 4 | P4b 应用/GitOps 收尾与独有功能改造 | 完成（OrbStack 真实验收通过） |
 | 5 | P6 备份、CIS、PSA、运维安全 | 完成（OrbStack + 真实 MinIO/k3s/VolumeSnapshot 验收通过） |
 | 6 | P8 集群供给（RKE2/K3s） | 完成（代码、本地 API 运行时验收与文档）；真实节点/云驱动/S3/KMS/前端待验收 |
-| 7 | P9 托管集群与集群驱动 | 待开始 |
+| 7 | P9 托管集群与集群驱动 | 完成（代码、单测、本地模拟云运行时验收与文档）；真实云/前端浏览器待验收 |
 | 8 | P10 集群工具与默认仓库 | 待开始 |
 | 9 | P7 系统设置、审计、Support Bundle、收尾 | 待开始 |
 
@@ -766,6 +766,10 @@ P2 已按已确认的单活 Agent、平台代理 kubeconfig、一次性注册 To
 ## P8 实施进度（2026-12-29）
 
 > 已按 `docs/P8_DESIGN.md` 与 Q6 方向实施 P8：新增 `kcloude-provisioning`（9013）与 12 张 `provisioning_*` 表，完成云凭据/KDM/节点驱动/机器配置/模板、Custom 集群注册与节点 Plan、机器/Plan 控制器、升级/快照/轮换意图、删除流程与引导 Agent 模式；网关/RBAC/集群内部接口/种子/迁移/启动脚本已接入。详细实现与本地运行时验收证据见 `docs/P8_IMPLEMENTATION_NOTES.md`，编码级设计见 `docs/P8_DESIGN.md`；真实节点引导、云驱动真实 API、S3/KMS、升级并发编排、节点侧快照/轮换执行与前端页面等未完成/未验收项统一维护在 `docs/PENDING_ACCEPTANCE.md`。
+
+## P9 实施进度（2026-12-29）
+
+> 已按 `docs/P9_DESIGN.md` 与 Q7 方向实施 P9：与 P8 共用 `kcloude-provisioning`（9013），自研控制器直接调用可配置云 REST 适配器，不安装 operator chart；新增 `provisioning_kontainer_drivers` 表与 `aks-refresh`/`eks-refresh`/`gke-refresh` 设置，托管集群复用 `provisioning_clusters`（`hosted=true`）。完成内置 aks/eks/gke 驱动 seed、动态驱动 CRUD/元数据/校验和/启停/删除保护，AKS（Azure AD + ARM）、EKS（SigV4 + 本地 STS 预签名 Token）、GKE（Service Account JWT + OAuth）客户端，托管集群创建/导入/伸缩/升级/刷新/删除、kubeconfig 加密回写与 EKS/GKE Token 续期、条件与落库 operation 重试/升级失败回滚、RBAC 与前端托管集群/云凭据/Kontainer 驱动三 Tab 页面。详细证据见 `docs/P9_IMPLEMENTATION_NOTES.md`，编码级设计见 `docs/P9_DESIGN.md`；真实云 API/凭据、真实云端 kubeconfig 与资源同步、真实云删除/导入/升级回滚、前端浏览器验收、M06/M08 operator 方案、M05 命令式 API 扩展与字段全集、C08 集群级 `enableNetworkPolicy`、多实例控制器协调等未完成/未验收项统一维护在 `docs/PENDING_ACCEPTANCE.md`。
 
 ## 10. P7：系统设置、审计、Feature Flags 与收尾
 

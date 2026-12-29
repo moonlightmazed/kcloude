@@ -49,7 +49,8 @@ var resourceAlias = map[string]string{
 	"cost-rows": "costrows", "invoices": "invoices", "tickets": "tickets",
 	"settings": "settings", "tokens": "tokens", "webhook-config": "notifications", "license": "license",
 	"cloud-credentials": "cloudcredentials", "node-drivers": "nodedrivers",
-	"machine-configs": "machineconfigs", "cluster-templates": "clustertemplates",
+	"kontainer-drivers": "kontainerdrivers",
+	"machine-configs":   "machineconfigs", "cluster-templates": "clustertemplates",
 	"cluster-template-revisions": "clustertemplaterevisions",
 }
 
@@ -223,6 +224,8 @@ func provisioningPermissionForRequest(method, path string) (permission, bool) {
 		return permission{Resource: "cloudcredentials", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
 	case "node-drivers":
 		return permission{Resource: "nodedrivers", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
+	case "kontainer-drivers":
+		return permission{Resource: "kontainerdrivers", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
 	case "machine-configs":
 		return permission{Resource: "machineconfigs", Verb: methodVerb(method, len(parts) > 3, len(parts) > 4, parts), Scope: ScopeGlobal}, true
 	case "cluster-templates":

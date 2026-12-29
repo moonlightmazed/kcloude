@@ -79,6 +79,12 @@ func (a *provisioningApp) reconcileAll(ctx context.Context) {
 		if id == 0 {
 			continue
 		}
+		if isHostedCluster(row) {
+			if err := a.reconcileHostedCluster(ctx, id); err != nil {
+				logger.Printf("[provisioning] 协调托管集群 %s 失败: %v", text(row["name"]), err)
+			}
+			continue
+		}
 		if text(row["status"]) == "Removing" {
 			_ = a.deleteClusterInternal(ctx, id, row, nil)
 			continue
@@ -220,6 +226,9 @@ func (a *provisioningApp) reconcileCluster(ctx context.Context, id uint64) error
 	cluster, err := a.loadByID(ctx, "provisioning_clusters", id)
 	if err != nil {
 		return err
+	}
+	if isHostedCluster(cluster) {
+		return nil
 	}
 	if mapBool(cluster, "paused", false) {
 		return nil

@@ -303,7 +303,7 @@ func (a *provisioningApp) deleteCloudCredential(ctx context.Context, c *app.Requ
 		return
 	}
 	if cluster, used := a.credentialInUse(ctx, text(record["name"])); used {
-		writeError(c, errConflict("云凭据被集群 %s 的机器池引用，不能删除", cluster))
+		writeError(c, errConflict("云凭据被集群 %s 引用，不能删除", cluster))
 		return
 	}
 	if err := a.deleteRow(ctx, "provisioning_cloud_credentials", id); err != nil {

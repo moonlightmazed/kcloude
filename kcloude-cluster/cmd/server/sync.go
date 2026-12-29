@@ -119,6 +119,10 @@ func triggerClusterSync(conn *sql.DB, name string) bool {
 		markSyncStatus(conn, name, "Disconnected", "Agent 未连接")
 		return false
 	}
+	if targetName(record["importMode"]) == "hosted" && strings.TrimSpace(targetName(record["kubeconfigEnc"])) == "" {
+		markSyncStatus(conn, name, "Pending", "等待托管集群 kubeconfig")
+		return false
+	}
 	syncing.Lock()
 	if syncing.m[name] {
 		syncing.Unlock()

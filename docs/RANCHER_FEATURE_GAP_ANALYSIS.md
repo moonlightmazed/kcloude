@@ -122,7 +122,7 @@
 | C05 | Project 成员 | PRTB | 已实现 | implemented | — | OrbStack | — |
 | C06 | Project ResourceQuota（limit/usedLimit） | `resource_quota_types.go`、`managementuser/resourcequota` | 总量校验 `project_resources.go:1068-1114` | implemented | — | OrbStack | — |
 | C07 | Namespace 默认配额、容器默认 LimitRange | `ProjectSpec`、`ContainerResourceLimit` | 已实现 | implemented | — | OrbStack | — |
-| C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default`（只放行同项目与 System 项目）；P5 起 Monitoring / Logging 命名空间归入 System 项目（`helm.go` `ensureStackNamespace`），否则 Prometheus 抓不到、Alertmanager 投不到项目内目标。Rancher 的集群级 `enableNetworkPolicy` 开关仍待 P9 | implemented | 开关随集群模型补 | OrbStack | — |
+| C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default`（只放行同项目与 System 项目）；P5 起 Monitoring / Logging 命名空间归入 System 项目（`helm.go` `ensureStackNamespace`），否则 Prometheus 抓不到、Alertmanager 投不到项目内目标。Rancher 的集群级 `enableNetworkPolicy` 开关 P9 未实现，记入 `docs/PENDING_ACCEPTANCE.md` | partial | 集群级开关未实现，见待验收清单 | OrbStack | P9 |
 | C09 | Namespace 删除保护 | webhook `core/v1/namespace/deleteNamespace` | 系统 Namespace 保护已有 | partial | 按规则补齐删除场景 | 单测 | P7 |
 | C10 | Namespace 资源请求限制校验 | webhook `core/v1/namespace/requestlimits` | 托管配额写入保护已有 | partial | request ≤ limit、项目配额内校验 | 单测 | P7 |
 | C11 | PSA 标签修改权限 | webhook `core/v1/namespace/psalabels` | P6 已实现：网关 `namespaces updatepsa` 特例 + `POST /api/security/project-namespaces/:id/psa`，仅 admin/cluster-owner/cluster-admin，写 Namespace 标签并审计；非 owner 403 实测通过 | implemented | — | OrbStack | P6 |
@@ -144,7 +144,7 @@
 | D10 | 节点元数据编辑 | `machine_types.go` MetadataUpdate | 已实现 | implemented | — | OrbStack | — |
 | D11 | K3s/RKE2 版本升级 | `management/k3sbasedupgrade`、`importedclusterversionmanagement` | `upgrade_actions.go:25-30,142,162,228` | implemented | — | OrbStack | — |
 | D12 | kubectl Shell | `api/steve/clusters/shell` | 已实现（60 秒 ticket） | implemented | 审计缺失见 J05 | OrbStack | — |
-| D13 | （原不纳入）集群创建、云凭据、驱动 → 纳入 | — | P8 已实现供给集群、云凭据、节点驱动与模拟节点注册/Plan（本地验收）；云驱动机器真实 API 与托管集群（M）未完成 | partial | 见 L、M | 本地运行时（模拟节点） | P8/P9 |
+| D13 | （原不纳入）集群创建、云凭据、驱动 → 纳入 | — | P8 已实现供给集群、云凭据、节点驱动与模拟节点注册/Plan；P9 已实现托管集群（AKS/EKS/GKE）与 Kontainer 驱动、云凭据匹配、刷新续期、导入/删除与模拟云 API 验收；真实云 API/云驱动机器/真实节点未验收 | partial | 见 L、M；真实云与真实节点待验收 | 本地运行时（模拟节点/模拟云） | P8/P9 |
 | D14 | （原不纳入）ETCD 备份、证书轮换、加密密钥轮换 → 纳入 | — | P8 已实现快照/恢复/轮换意图、条件与节点回报回填（本地模拟验收）；周期/S3/真实执行/KMS 未实现/未验收 | partial | 见 L11–L13、I09 | 单测+未验收 | P8 |
 | D15 | 系统组件状态（Agent、fleet、webhook、SUC） | `ClusterComponentStatus`、`clusteroperator` | 仅 Agent 条件 | partial | 组件状态表 | OrbStack | P7 |
 | D16 | 集群级事件 | Events | P5 事件中心（代码完成） | partial | P5 验收 | OrbStack | P5 |
@@ -302,16 +302,18 @@ P8 已实现 `kcloude-provisioning`（RKE2/K3s 供给）并通过本地 API 运�
 
 ### 5.12 M 托管集群与集群驱动、O 集群工具、P 平台级
 
+P9 已实现 `kcloude-provisioning` 托管集群（AKS/EKS/GKE）与 Kontainer 驱动并通过单测与本地模拟云 API 运行时验收；真实云 API/凭据、真实云端 kubeconfig 与资源同步、真实云删除/导入/升级回滚、前端浏览器验收等未完成/未验收项见 `docs/PENDING_ACCEPTANCE.md`。
+
 | ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| M01 | KontainerDriver（内置 + 动态 + 启停） | `kontainer_types.go`、`management/drivers` | 缺失 | missing | 驱动管理页 | 单测 | P9 |
-| M02 | AKS 创建/导入/配置/升级/删除 | `management/aks`、`norman/customization/aks` | 缺失 | missing | 模拟云 API | 单测+未验收 | P9 |
-| M03 | EKS | `management/eks` | 缺失 | missing | 同上 | 单测+未验收 | P9 |
-| M04 | GKE | `management/gke` | 缺失 | missing | 同上 | 单测+未验收 | P9 |
-| M05 | 托管集群状态同步与命令式配置 | `dashboard/{hostedcluster,kubernetesprovider}`、`imperative-api-extension` | 缺失 | missing | 状态同步 | 单测 | P9 |
-| M06 | operator 权限与云凭据下发 | `management/authprovisioningv2` | 缺失 | missing | — | 单测 | P9 |
-| M07 | 上游配置刷新 | `management/clusterupstreamrefresher`、`*-refresh` 设置 | 缺失 | missing | 定时刷新 | 单测 | P9 |
-| M08 | operator 生命周期 | `management/clusteroperator` | 缺失 | missing | — | 单测 | P9 |
+| M01 | KontainerDriver（内置 + 动态 + 启停） | `kontainer_types.go`、`management/drivers` | implemented | 已实现内置 `aks`/`eks`/`gke` 幂等 seed、动态驱动 CRUD/元数据下载/校验和/刷新/启停/删除、内置删除 409、审计与 RBAC（`kontainerdrivers-manage`、`clusters-create` 只读）；单测与本地运行时验收通过（模拟元数据源） | 单测 + 本地运行时 | P9 |
+| M02 | AKS 创建/导入/配置/升级/删除 | `management/aks`、`norman/customization/aks` | implemented | 已实现自研 REST 适配器（Azure AD + ARM）与托管集群创建/导入/伸缩/升级/刷新/删除、kubeconfig 加密回写、失败重试与升级回滚；模拟云 API 验收通过；真实 Azure 未验收 | 单测 + 本地运行时（模拟云） | P9 |
+| M03 | EKS | `management/eks` | implemented | 已实现 SigV4 + EKS REST 与本地 STS 预签名 kubeconfig、节点组创建/伸缩、升级、刷新续期 Token、删除；模拟云 API 验收通过；真实 AWS 未验收 | 单测 + 本地运行时（模拟云） | P9 |
+| M04 | GKE | `management/gke` | implemented | 已实现 Service Account JWT/OAuth + GKE REST 与节点池创建/伸缩、升级、刷新续期 Token、删除；模拟云 API 验收通过；真实 GCP 未验收 | 单测 + 本地运行时（模拟云） | P9 |
+| M05 | 托管集群状态同步与命令式配置 | `dashboard/{hostedcluster,kubernetesprovider}`、`imperative-api-extension` | partial | 已实现托管集群状态/条件同步、generation、期望节点池/版本、`PUT` 更新与控制器下发；未实现独立 imperative API 扩展，配置字段未逐项对齐 CRD 全量表单 | 单测 + 本地运行时（模拟云） | P9 |
+| M06 | operator 权限与云凭据下发 | `management/authprovisioningv2` | not-applicable | 按 Q7 不安装 operator chart；由 provisioning 控制器按集群引用解密云凭据并在内存使用，等价覆盖权限与下发 | 单测 + 本地运行时（模拟云） | P9 |
+| M07 | 上游配置刷新 | `management/clusterupstreamrefresher`、`*-refresh` 设置 | implemented | 已实现 `aks-refresh`/`eks-refresh`/`gke-refresh` 周期刷新、手动 refresh、数据库原子 claim 与同步中 409、EKS/GKE Token 续期；模拟云 API 验收通过 | 单测 + 本地运行时（模拟云） | P9 |
+| M08 | operator 生命周期 | `management/clusteroperator` | not-applicable | 按 Q7 不安装 operator chart；控制器作为 provisioning 后台任务运行，任务状态落库、失败重试有上限并写条件 | 单测 + 本地运行时（模拟云） | P9 |
 | O01 | Monitoring | rancher-monitoring `106.0.0+up66.7.1-rancher.2` | 见 H01 | partial | 纳入统一「集群工具」入口 | OrbStack | P10 |
 | O02 | Logging | rancher-logging `106.0.0+up4.10.0-rancher.1` | 见 H08 | partial | 同上 | OrbStack | P10 |
 | O03 | Istio | rancher-istio `106.0.0+up1.22.1`、`istio-virtual-service-ui` | 缺失 | missing | 安装选项、VirtualService/DestinationRule 页面 | OrbStack | P10 |
@@ -564,7 +566,7 @@ Kcloude：
 - 告警本地评估已下线，告警统一为 PrometheusRule + Alertmanager 模型（H04、H05、H07）。
 - P5 已在 OrbStack 上完成真实验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 8.0）：H01–H12 均为 implemented；H07 的企业微信 / Slack / PagerDuty 渠道未端到端验证。
 - 组件卸载不再删除系统命名空间：只卸载主 chart，保留 CRD 与用户自定义资源（H11）。
-- 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关（P9）；`cluster-member` 的 `logs` / `logginginstances` 只读权限已在 P4b 补齐。
+- 遗留到后续阶段：E14 的 Pod 端口代理（P7）；C08 的集群级 `enableNetworkPolicy` 开关 P9 未实现（记入 `docs/PENDING_ACCEPTANCE.md`）；`cluster-member` 的 `logs` / `logginginstances` 只读权限已在 P4b 补齐。
 - P6 已在 OrbStack 上完成真实验收，并追加真实 MinIO、k3d/k3s CIS、CSI hostpath VolumeSnapshot、全量备份恢复与证书到期 Webhook 通知验收（见 `RANCHER_BUSINESS_ALIGNMENT_PLAN.md`「P6 实施进度」）：C11、F17、H13、I01、I02、I03、I07 更新为 implemented；I04、I06 并入自定义 Benchmark；I05 真实 VolumeSnapshot 与跨命名空间恢复已验证。验收资源已清理；残余限制为真实 rke2 未验证、k3s 标准扫描 132 项全部 fail 未逐项分析、外部通知渠道需真实凭据。
 
 ## 12. 外部依赖与验收边界
@@ -1000,3 +1002,8 @@ Kcloude 已有 RoleTemplate：cluster-admin、cluster-owner、cluster-member、c
 
 - 已实现并验收：设置注册表（81 键）与 6 个旧键清理、26 个 Feature Flag 及依赖/锁定、Rancher 设置键逐项定级（`docs/P7_SETTINGS_CLASSIFICATION.md`）、API Token 继承/集群范围/TTL/禁用删除、用户偏好与属性、RoleTemplate 字段与内置角色补齐、PRTB ServiceAccount 主体、管理员 impersonation 与 `kcloude-platform-admin` 绑定、托管 RBAC 资源保护、旧角色 `developer/viewer/standard-user` 下线、集群 `resourceStats`/`componentStatus` 与 `exportYaml`、CRD/APIService、工作负载 sidecar/exec 别名/YAML 服务端 dry-run+diff/健康条件/公共端点、Agent informer 新增资源与 5 分钟 resync、Service ExternalName 与端点视图、Secret values 按 `secrets get` 授权、C10 默认资源限制校验、C12 Project 删除解除归属、通知中心与 5 类通知创建、审计级别 0–3/脱敏/轮换/Webhook 转发、品牌设置前端渲染。
 - 仍待完成/未验收项见 `docs/PENDING_ACCEPTANCE.md`，包括：真实 rke2、restricted-admin 细粒度矩阵、aggregatedroletemplates 下游验收、SUC 自动安装、webhook 27 条逐条对照、Service matchExpressions、PVC/StorageClass 与 Ingress 自动域名 OrbStack 验收、真实通知事件源触发、Kafka/Syslog 审计转发、假成功全量检查与权限矩阵总回归。
+
+## P9 进展摘要（2026-12-29）
+
+- 已实现并验收（模拟云）：Kontainer 驱动（内置 aks/eks/gke + 动态 + 启停/刷新/校验和/删除保护）、AKS/EKS/GKE REST 适配器与凭据校验、托管集群创建/导入/更新/刷新/删除、节点池归一化与伸缩、版本升级与失败回滚、EKS/GKE kubeconfig Token 续期、条件与落库 operation 重试、云凭据与 kubeconfig 加密脱敏、RBAC（`kontainerdrivers-manage`、`clusters-create` 只读驱动）、`*-refresh` 设置与前端三 Tab 页面构建。
+- 未完成/未验收项见 `docs/PENDING_ACCEPTANCE.md`：真实 AKS/EKS/GKE 云 API 与凭据、真实云端 kubeconfig/资源同步、真实云删除/导入/升级回滚、高级配置字段真实生效、前端浏览器验收、M06/M08 operator 方案、M05 命令式 API 扩展与字段全集、C08 集群级 `enableNetworkPolicy`、多实例控制器协调。

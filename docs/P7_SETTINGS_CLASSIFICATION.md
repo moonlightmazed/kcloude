@@ -2,7 +2,7 @@
 
 > 依据 `docs/RANCHER_FEATURE_GAP_ANALYSIS.md` 附录 A（Rancher v2.11.0 `pkg/settings` 设置键）与 `kcloude-system/cmd/server/settings_registry.go` 生成。
 
-- Rancher 附录键数量：155；Kcloude 注册表键数量：81；其中 Rancher 同名实现：51。
+- Rancher 附录键数量：155；Kcloude 注册表键数量：84；其中 Rancher 同名实现：54。
 - 分级：`实现` = 已在注册表登记并有校验/消费方；`自有保留` = Kcloude 自有设置；`不纳入` = Rancher 专属/无对应物/当前无消费方，不保留假设置。
 - 默认值与校验统一由 `settings_registry.go` 提供；`PUT /api/system/settings/:key` 对未登记键拒绝。
 
@@ -166,10 +166,10 @@
 | `shell-image` | 不纳入 | 当前无 Kcloude 消费方或对应物（Rancher 专属/UI/CLI/RKE1/Harvester/CSP/遥测等） |
 | `ignore-node-name` | 不纳入 | 当前无 Kcloude 消费方或对应物（Rancher 专属/UI/CLI/RKE1/Harvester/CSP/遥测等） |
 | `no-default-admin` | 实现 | 见上表消费方 |
-| `aks-refresh` | 不纳入 | 当前无 Kcloude 消费方或对应物（Rancher 专属/UI/CLI/RKE1/Harvester/CSP/遥测等） |
+| `aks-refresh` | 实现 | P9 托管集群上游刷新周期（秒，默认 300，0 关闭），见 `docs/P9_DESIGN.md` |
 | `eks-refresh-cron` | 不纳入 | 当前无 Kcloude 消费方或对应物（Rancher 专属/UI/CLI/RKE1/Harvester/CSP/遥测等） |
-| `eks-refresh` | 不纳入 | 当前无 Kcloude 消费方或对应物（Rancher 专属/UI/CLI/RKE1/Harvester/CSP/遥测等） |
-| `gke-refresh` | 不纳入 | 当前无 Kcloude 消费方或对应物（Rancher 专属/UI/CLI/RKE1/Harvester/CSP/遥测等） |
+| `eks-refresh` | 实现 | P9 托管集群上游刷新周期（秒，默认 300，0 关闭），见 `docs/P9_DESIGN.md` |
+| `gke-refresh` | 实现 | P9 托管集群上游刷新周期（秒，默认 300，0 关闭），见 `docs/P9_DESIGN.md` |
 | `hide-local-cluster` | 不纳入 | 当前无 Kcloude 消费方或对应物（Rancher 专属/UI/CLI/RKE1/Harvester/CSP/遥测等） |
 | `machine-provision-image` | 实现 | 见上表消费方 |
 | `system-feature-chart-refresh-seconds` | 实现 | 见上表消费方 |

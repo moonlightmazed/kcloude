@@ -18,7 +18,7 @@ import (
 
 func cleanupFailuresTolerated(importMode string) bool {
 	mode := strings.ToLower(strings.TrimSpace(importMode))
-	return mode == "agent" || mode == "provisioned"
+	return mode == "agent" || mode == "provisioned" || mode == "hosted"
 }
 
 func retryCleanup(ctx context.Context, attempts int, fn func(context.Context) error) error {

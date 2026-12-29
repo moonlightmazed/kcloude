@@ -29,6 +29,8 @@ export const menuGroups = [
     label: '集群',
     items: [
       { key: '/clusters', label: '集群管理', icon: <ClusterOutlined /> },
+      { key: '/provisioning/clusters', label: '托管集群（未验收）', icon: <CloudServerOutlined /> },
+      { key: '/provisioning/drivers', label: '集群驱动', icon: <AppstoreOutlined /> },
       { key: '/k8s-resources', label: 'Kubernetes 资源', icon: <ApartmentOutlined /> },
       { key: '/nodes', label: '节点管理', icon: <CloudServerOutlined /> },
       { key: '/cluster-ops', label: '集群运维', icon: <ToolOutlined /> },

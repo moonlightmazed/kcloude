@@ -40,6 +40,7 @@ import { Backup } from './pages/ops.jsx'
 import { PlatformBackup, ClusterScan, Certificates, PSATemplates } from './pages/p6.jsx'
 import { Releases } from './pages/delivery.jsx'
 import { Fleet } from './pages/fleet.jsx'
+import Provisioning from './pages/provisioning.jsx'
 import { Billing, Tickets } from './pages/operation.jsx'
 import Settings from './pages/Settings.jsx'
 import { useAppStore } from './store/useAppStore.js'
@@ -64,6 +65,8 @@ export default function App() {
         <Route path="/" element={<Navigate to="/overview" replace />} />
         <Route path="/overview" element={<Dashboard />} />
         <Route path="/clusters" element={<Clusters />} />
+        <Route path="/provisioning/clusters" element={<Provisioning initialTab="clusters" />} />
+        <Route path="/provisioning/drivers" element={<Provisioning initialTab="drivers" />} />
         <Route path="/k8s-resources" element={<KubernetesResources />} />
         <Route path="/nodes" element={<Nodes />} />
         <Route path="/cluster-ops" element={<ClusterOps />} />

@@ -35,6 +35,9 @@ func main() {
 	if err := state.ensureBuiltinDrivers(context.Background()); err != nil {
 		logger.Fatal(err)
 	}
+	if err := state.ensureBuiltinKontainerDrivers(context.Background()); err != nil {
+		logger.Fatal(err)
+	}
 	addr := config.Get("PROVISIONING_LISTEN", "127.0.0.1:9013")
 	h := server.Default(
 		server.WithHostPorts(addr),
@@ -75,6 +78,11 @@ func (a *provisioningApp) registerRoutes(h *server.Hertz) {
 	h.DELETE("/api/provisioning/node-drivers/:id", a.deleteNodeDriver)
 	h.POST("/api/provisioning/node-drivers/:id/:action", a.nodeDriverAction)
 
+	h.GET("/api/provisioning/kontainer-drivers", a.listKontainerDrivers)
+	h.POST("/api/provisioning/kontainer-drivers", a.createKontainerDriver)
+	h.DELETE("/api/provisioning/kontainer-drivers/:id", a.deleteKontainerDriver)
+	h.POST("/api/provisioning/kontainer-drivers/:id/:action", a.kontainerDriverAction)
+
 	h.GET("/api/provisioning/kdm/versions", a.kdmVersions)
 	h.GET("/api/provisioning/kdm/driver-schema", a.kdmDriverSchema)
 	h.POST("/api/provisioning/kdm/refresh", a.kdmRefresh)
@@ -95,6 +103,7 @@ func (a *provisioningApp) registerRoutes(h *server.Hertz) {
 	h.POST("/api/provisioning/clusters/:id/pause", a.pauseCluster)
 	h.POST("/api/provisioning/clusters/:id/resume", a.resumeCluster)
 	h.POST("/api/provisioning/clusters/:id/sync", a.syncCluster)
+	h.POST("/api/provisioning/clusters/:id/refresh", a.refreshHostedCluster)
 	h.GET("/api/provisioning/clusters/:id/logs", a.clusterLogs)
 	h.GET("/api/provisioning/clusters/:id/exportYaml", a.exportClusterYAML)
 	h.POST("/api/provisioning/clusters/:id/importYaml", a.importExistingClusterYAML)

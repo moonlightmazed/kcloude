@@ -212,7 +212,7 @@ func DefaultGlobalRoles() []GlobalRole {
 			Description: "创建和读取集群、云凭据、机器配置与节点驱动",
 			Rules: []Rule{
 				ruleFor([]string{"clusters", "cloudcredentials", "machineconfigs"}, writeVerbs),
-				ruleFor([]string{"nodedrivers", "clustertemplates", "clustertemplaterevisions"}, readVerbs),
+				ruleFor([]string{"nodedrivers", "kontainerdrivers", "clustertemplates", "clustertemplaterevisions"}, readVerbs),
 			},
 			Builtin: true,
 		},

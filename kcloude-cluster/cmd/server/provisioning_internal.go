@@ -63,11 +63,21 @@ func provisioningCreateClusterHandler(conn *sql.DB) app.HandlerFunc {
 			}
 		}
 		now := crud.Now()
+		importMode := defaultIfBlank(targetName(body["importMode"]), "provisioned")
+		provider := defaultIfBlank(targetName(body["provider"]), "custom")
+		driver := targetName(body["driver"])
+		if driver == "" {
+			if importMode == "provisioned" {
+				driver = "provisioned"
+			} else {
+				driver = defaultIfBlank(provider, "hosted")
+			}
+		}
 		cluster := map[string]any{
 			"id": name, "name": name, "clusterId": clusterID,
-			"importMode": "provisioned", "driver": "provisioned",
+			"importMode": importMode, "driver": driver,
 			"description": targetName(body["description"]),
-			"provider":    defaultIfBlank(targetName(body["provider"]), "custom"),
+			"provider":    provider,
 			"region":      targetName(body["region"]), "env": defaultIfBlank(targetName(body["env"]), "开发"),
 			"fleetWorkspaceName": defaultIfBlank(targetName(body["fleetWorkspaceName"]), "fleet-default"),
 			"kubernetesVersion":  targetName(body["kubernetesVersion"]),
@@ -76,6 +86,15 @@ func provisioningCreateClusterHandler(conn *sql.DB) app.HandlerFunc {
 			"syncStatus":         defaultIfBlank(targetName(body["syncStatus"]), "Pending"),
 			"agentStatus":        "Waiting", "nodes": 0, "readyNodes": 0, "pods": 0, "cpu": 0, "mem": 0, "disk": 0,
 			"createdAt": now, "updatedAt": now,
+		}
+		if apiServer := targetName(body["apiServer"]); apiServer != "" {
+			cluster["apiServer"] = apiServer
+		}
+		if version := targetName(body["version"]); version != "" {
+			cluster["version"] = version
+		}
+		if kubeconfigEnc := targetName(body["kubeconfigEnc"]); kubeconfigEnc != "" {
+			cluster["kubeconfigEnc"] = kubeconfigEnc
 		}
 		if labels, ok := body["labels"].(map[string]any); ok {
 			cluster["labels"] = labels
@@ -107,6 +126,7 @@ func provisioningCreateClusterHandler(conn *sql.DB) app.HandlerFunc {
 		}
 		id, _ := res.LastInsertId()
 		cluster["_id"] = uint64(id)
+		delete(cluster, "kubeconfigEnc")
 		provisioningInvalidateCache()
 		response.Created(c, cluster)
 	}
@@ -135,6 +155,8 @@ func provisioningUpdateClusterHandler(conn *sql.DB) app.HandlerFunc {
 			"status", "conditions", "nodes", "readyNodes", "paused", "apiServer", "caData",
 			"observedGeneration", "upgrade", "defaultPodSecurityAdmissionConfigurationTemplateName",
 			"enableNetworkPolicy", "agentEnvVars", "agentDeploymentCustomization",
+			"kubeconfigEnc", "version", "syncStatus", "syncError", "lastSyncAt", "agentStatus",
+			"provider", "driver", "region",
 		}
 		for _, key := range allowed {
 			if value, ok := body[key]; ok {

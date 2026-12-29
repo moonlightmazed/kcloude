@@ -2,9 +2,12 @@ package main
 
 import "testing"
 
-func TestCleanupFailurePolicyOnlyToleratesAgentMode(t *testing.T) {
+func TestCleanupFailurePolicyToleratesAgentAndHostedModes(t *testing.T) {
 	if !cleanupFailuresTolerated("agent") {
 		t.Fatal("Agent mode cleanup must continue platform deletion and record warnings")
+	}
+	if !cleanupFailuresTolerated("hosted") {
+		t.Fatal("hosted mode cleanup must continue platform deletion and record warnings")
 	}
 	if cleanupFailuresTolerated("kubeconfig") {
 		t.Fatal("kubeconfig mode must keep strict cleanup semantics")
