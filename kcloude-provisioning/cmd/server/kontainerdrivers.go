@@ -189,6 +189,34 @@ func (a *provisioningApp) createKontainerDriver(ctx context.Context, c *app.Requ
 	response.Created(c, record)
 }
 
+func (a *provisioningApp) kontainerDriverUsageCount(ctx context.Context, provider string) (int, error) {
+	if provider == "" {
+		return 0, nil
+	}
+	machines, err := a.listRows(ctx, "provisioning_machines", "JSON_UNQUOTE(JSON_EXTRACT(data, '$.provider')) = ?", provider)
+	if err != nil {
+		return 0, err
+	}
+	count := len(machines)
+	clusters, err := a.listRows(ctx, "provisioning_clusters", "")
+	if err != nil {
+		return 0, err
+	}
+	for _, cluster := range clusters {
+		if text(cluster["provider"]) == provider {
+			count++
+			continue
+		}
+		for _, item := range mapList(mapMap(cluster, "rkeConfig"), "machinePools") {
+			if text(asMap(item)["provider"]) == provider {
+				count++
+				break
+			}
+		}
+	}
+	return count, nil
+}
+
 func (a *provisioningApp) deleteKontainerDriver(ctx context.Context, c *app.RequestContext) {
 	id, record, err := a.resolveKontainerDriverID(ctx, string(c.Param("id")))
 	if err != nil {
@@ -197,6 +225,13 @@ func (a *provisioningApp) deleteKontainerDriver(ctx context.Context, c *app.Requ
 	}
 	if mapBool(record, "builtin", false) {
 		writeError(c, errConflict("内置托管集群驱动不能删除，可停用"))
+		return
+	}
+	if count, err := a.kontainerDriverUsageCount(ctx, text(record["name"])); err != nil {
+		writeError(c, err)
+		return
+	} else if count > 0 {
+		writeError(c, errConflict("托管集群驱动 %s 仍被 %d 个机器/集群引用，不能删除", text(record["name"]), count))
 		return
 	}
 	if err := a.deleteRow(ctx, "provisioning_kontainer_drivers", id); err != nil {

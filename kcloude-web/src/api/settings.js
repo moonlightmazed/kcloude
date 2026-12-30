@@ -10,6 +10,12 @@ export async function loadSettings() {
   return map
 }
 
+// 登录页公开的品牌/横幅/声明设置（无需登录）。
+export async function loadPublicSettings() {
+  const res = await request('/system/settings-public')
+  return res.data || {}
+}
+
 // 批量保存系统设置：已存在的 key 用 PUT 更新，不存在的用 POST 创建。
 export async function saveSettings(values, category = 'basic') {
   const current = await loadSettings()

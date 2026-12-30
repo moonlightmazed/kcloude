@@ -36,6 +36,7 @@ import (
 )
 
 var auditES *search.Client
+var auditKafkaProducer *mq.Producer
 
 const legacyDefaultAdminHash = "$2a$10$XRFU8AuPAkuV4W50YpIA/eg00rX.GvEBsg5qEGRRyJm7CZwrXUT62"
 
@@ -731,7 +732,8 @@ func decodeJSONBody(c *app.RequestContext) (map[string]any, error) {
 
 func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	authDB = conn
-	startRBACHTTP(h)
+	auditKafkaProducer = mq.New(config.GetList("KAFKA_BROKERS"), config.Get("KAFKA_AUDIT_TOPIC", "kcloudde.audit"))
+	startRBACHTTP(h, conn)
 	h.POST("/internal/rbac/fleet-workspace-sync", func(ctx context.Context, c *app.RequestContext) {
 		cluster := fleetManagementCluster(ctx, conn)
 		if cluster == "" {
@@ -1053,7 +1055,7 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	producer := mq.New(config.GetList("KAFKA_BROKERS"), config.Get("KAFKA_AUDIT_TOPIC", "kcloudde.audit"))
+	producer := auditKafkaProducer
 	handler := &rpc.Handler{
 		DB:         conn,
 		Secret:     config.JWTSecret(),

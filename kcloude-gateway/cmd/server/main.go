@@ -80,6 +80,7 @@ func main() {
 	h.GET("/api/auth/oauth/:provider/start", gw.proxy)
 	h.GET("/api/auth/oauth/:provider/callback", gw.proxy)
 	h.POST("/api/auth/ldap/login", gw.proxy)
+	h.GET("/api/system/settings-public", gw.proxy)
 	// Public Agent/bootstrap endpoints authenticate with one-time
 	// registration tokens or Agent credentials carried by the request.
 	h.GET("/v1/import/*file", gw.publicProxy(gw.Services["cluster"]))

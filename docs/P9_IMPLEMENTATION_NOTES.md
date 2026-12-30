@@ -53,3 +53,11 @@
 ## 未完成与未验收
 
 见 `docs/PENDING_ACCEPTANCE.md`「P9 未完成与未验收项」：真实 AKS/EKS/GKE 云 API 与凭据、真实云端 kubeconfig 可用性与资源同步、真实云删除/导入/升级回滚、高级配置字段真实生效与真实驱动元数据源、P9 前端浏览器验收、M06/M08 operator 方案、M05 命令式 API 扩展与配置字段全集、多实例控制器协调。
+
+## 2026-12-30 本地收尾与运行时验收补充
+
+- **M06/M08 决策**：按 Q7 采用自研 provisioning 控制器，不安装 Rancher operator chart 与 `aks/eks/gke.cattle.io` CRD；operator 权限下发与生命周期 not-applicable，由控制器直接解密云凭据并协调云 API 等价覆盖。
+- **多实例协调**：托管集群 operation 增加数据库原子 claim/release 与 worker 标识，避免多副本重复执行 create/update/delete；单测与本地单实例运行时通过，双实例运行时与 leader 选主仍待验收。
+- **P9 前端浏览器验收（本地 mock 云）**：启动本地 mock Azure AKS API，设置 `AKS_API_BASE_URL`/`AZURE_AUTH_BASE_URL` 后，浏览器走通云凭据创建/删除、托管集群创建、刷新、更新版本与节点池、仅移出平台（保留云端）、导入已有集群、删除云端集群；修复前端更新表单 `nodePools` 误用 `parseJSONObject` 导致数组解析失败的问题（改用 `parseJSONArray`）。验证完成后已停止 mock 进程、恢复标准环境、删除临时凭据/集群。
+- **驱动管理浏览器验收**：浏览器创建动态驱动（记录下载失败 `lastError`）、删除动态驱动、内置 EKS 驱动停用/启用切换通过。
+- **剩余真实环境项**：真实 AKS/EKS/GKE 凭据/端点/kubeconfig 可用性/升级回滚/高级配置生效与真实 kontainer-driver 元数据源仍见 `docs/PENDING_ACCEPTANCE.md`。

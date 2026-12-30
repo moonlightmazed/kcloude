@@ -74,6 +74,15 @@ func parseGenericManifests(raw string) ([]genericManifest, error) {
 	return out, nil
 }
 
+func genericProtectedNamespaceName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "local", "fleet-local":
+		return true
+	default:
+		return false
+	}
+}
+
 func genericManifestAllowed(kind, namespace string, admin bool) error {
 	if admin {
 		return nil
@@ -505,6 +514,10 @@ func genericItemHandler(ctx context.Context, c *app.RequestContext) {
 		auditGenericWrite(string(c.GetHeader(middleware.HeaderAuthUser)), cluster, "update", resource, namespace, name, meta.Kind, "成功")
 		response.OK(c, kubeclient.RedactKubernetesObject(meta.Kind, object.Object))
 	case http.MethodDelete:
+		if strings.EqualFold(meta.Kind, "Namespace") && genericProtectedNamespaceName(name) {
+			response.Fail(c, http.StatusForbidden, "命名空间 "+name+" 受保护，不允许删除")
+			return
+		}
 		if err := genericManifestAllowed(meta.Kind, namespace, admin); err != nil {
 			response.Fail(c, http.StatusForbidden, err.Error())
 			return

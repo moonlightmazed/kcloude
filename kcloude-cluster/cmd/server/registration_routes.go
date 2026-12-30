@@ -59,6 +59,9 @@ func agentManifestOptionsFromSettings(ctx context.Context, cluster map[string]an
 	}
 	options.SchedulingCustomization = systemFeatureEnabled(ctx, "cluster-agent-scheduling-customization")
 	if cluster != nil {
+		if vars, ok := cluster["agentEnvVars"].([]any); ok {
+			options.EnvVars = vars
+		}
 		if customization, ok := cluster["agentDeploymentCustomization"].(map[string]any); ok {
 			if value, ok := customization["affinity"].(string); ok && strings.TrimSpace(value) != "" {
 				options.Affinity = value

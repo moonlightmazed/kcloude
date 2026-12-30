@@ -20,6 +20,8 @@ import (
 	"kcloude/kcloude-common/response"
 )
 
+var snapshotNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
 var dnsLabelPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -542,6 +544,28 @@ func (a *provisioningApp) createClusterInternal(ctx context.Context, c *app.Requ
 	record["observedGeneration"] = 0
 	record["nodes"] = 0
 	record["readyNodes"] = 0
+	restoreSnapshot := strings.TrimSpace(text(body["snapshotName"]))
+	if restoreSnapshot == "" {
+		restoreSnapshot = strings.TrimSpace(text(body["restoreSnapshot"]))
+	}
+	if restoreSnapshot == "" {
+		restoreSnapshot = strings.TrimSpace(text(mapMap(mapMap(body, "rkeConfig"), "etcd")["snapshotRestore"]))
+	}
+	if restoreSnapshot == "" {
+		restoreSnapshot = strings.TrimSpace(text(mapMap(body, "etcdSnapshotRestore")["snapshotName"]))
+	}
+	if restoreSnapshot != "" {
+		if !snapshotNamePattern.MatchString(restoreSnapshot) {
+			return nil, errUnprocessable("snapshotName 格式不合法")
+		}
+		record["restoreGeneration"] = 1
+		record["etcdSnapshotRestore"] = map[string]any{
+			"generation": 1, "snapshotName": restoreSnapshot, "restoreRKE2NodeConfig": true,
+			"status": "Pending", "requestedAt": now, "requestedBy": actor, "fromClusterCreate": true,
+		}
+		conditions = setCondition(conditions, "ETCD", "False", "Restoring", "等待节点从快照恢复并加入集群")
+		record["conditions"] = conditions
+	}
 	record["conditions"] = conditions
 	record["createdAt"] = now
 	record["updatedAt"] = now
@@ -568,7 +592,10 @@ func (a *provisioningApp) createClusterInternal(ctx context.Context, c *app.Requ
 		"kubernetesVersion": text(record["kubernetesVersion"]), "owner": actor,
 		"status": "Provisioning", "syncStatus": "Pending", "importMode": "provisioned",
 		"conditions": conditions, "nodes": 0, "readyNodes": 0,
-		"enableNetworkPolicy": mapBool(record, "enableNetworkPolicy", true),
+		"enableNetworkPolicy":          mapBool(record, "enableNetworkPolicy", true),
+		"agentEnvVars":                 mapListOrEmpty(record["agentEnvVars"]),
+		"agentDeploymentCustomization": mapMap(record, "agentDeploymentCustomization"),
+		"defaultPodSecurityAdmissionConfigurationTemplateName": text(record["defaultPodSecurityAdmissionConfigurationTemplateName"]),
 	}
 	if _, err := a.createClusterRecord(ctx, clusterPayload); err != nil {
 		_ = a.deleteRow(ctx, "provisioning_clusters", id)
@@ -837,7 +864,9 @@ func (a *provisioningApp) updateCluster(ctx context.Context, c *app.RequestConte
 		"description": record["description"], "labels": record["labels"], "annotations": record["annotations"],
 		"kubernetesVersion": record["kubernetesVersion"], "fleetWorkspaceName": record["fleetWorkspaceName"],
 		"conditions": record["conditions"], "status": record["status"], "paused": record["paused"],
-		"enableNetworkPolicy": record["enableNetworkPolicy"],
+		"enableNetworkPolicy": record["enableNetworkPolicy"], "agentEnvVars": record["agentEnvVars"],
+		"agentDeploymentCustomization":                         record["agentDeploymentCustomization"],
+		"defaultPodSecurityAdmissionConfigurationTemplateName": record["defaultPodSecurityAdmissionConfigurationTemplateName"],
 	})
 	if err := a.reconcileCluster(ctx, id); err != nil {
 		a.logCluster(ctx, text(record["name"]), "warning", "协调失败: "+err.Error(), mapInt(record, "generation", 1))
@@ -1219,8 +1248,10 @@ func (a *provisioningApp) applyClusterUpdate(ctx context.Context, c *app.Request
 	_, _ = a.updateClusterRecord(ctx, text(record["name"]), map[string]any{
 		"description": record["description"], "labels": record["labels"], "annotations": record["annotations"],
 		"kubernetesVersion": record["kubernetesVersion"], "fleetWorkspaceName": record["fleetWorkspaceName"],
-		"conditions": record["conditions"], "status": record["status"],
-		"enableNetworkPolicy": record["enableNetworkPolicy"],
+		"conditions": record["conditions"], "status": record["status"], "paused": record["paused"],
+		"enableNetworkPolicy": record["enableNetworkPolicy"], "agentEnvVars": record["agentEnvVars"],
+		"agentDeploymentCustomization":                         record["agentDeploymentCustomization"],
+		"defaultPodSecurityAdmissionConfigurationTemplateName": record["defaultPodSecurityAdmissionConfigurationTemplateName"],
 	})
 	return a.reconcileCluster(ctx, id)
 }

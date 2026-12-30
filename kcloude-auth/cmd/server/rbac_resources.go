@@ -89,6 +89,11 @@ func rbacResources() []*crud.Resource {
 }
 
 func validateRoleTemplateExtras(body map[string]any) error {
+	if v, has := body["administrative"]; has {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("administrative 必须是布尔值")
+		}
+	}
 	for _, key := range []string{"hidden", "projectCreatorDefault", "clusterCreatorDefault"} {
 		if v, has := body[key]; has {
 			if _, ok := v.(bool); !ok {
@@ -109,6 +114,39 @@ func validateRoleTemplateExtras(body map[string]any) error {
 				return fmt.Errorf("labels.%s 必须是字符串", k)
 			}
 		}
+	}
+	return nil
+}
+
+func roleTemplateInheritedReference(ctx context.Context, roleName string) (string, error) {
+	if authDB == nil || strings.TrimSpace(roleName) == "" {
+		return "", nil
+	}
+	rows, err := queryDataRows(ctx, authDB, "security_global_roles", "")
+	if err != nil {
+		return "", err
+	}
+	for _, row := range rows {
+		for _, item := range toStringsAny(row["inheritedClusterRoles"]) {
+			if item == roleName {
+				return "GlobalRole/" + crud.TextField(row, "name"), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func validateRoleTemplateAdministrative(body map[string]any, contextName string) error {
+	v, has := body["administrative"]
+	if !has {
+		return nil
+	}
+	flag, ok := v.(bool)
+	if !ok {
+		return fmt.Errorf("administrative 必须是布尔值")
+	}
+	if flag && strings.ToLower(contextName) != rbac.ContextCluster {
+		return fmt.Errorf("administrative 仅允许 cluster context 角色模板")
 	}
 	return nil
 }
@@ -142,6 +180,9 @@ func roleTemplateResource() *crud.Resource {
 			if err := validateRoleTemplateExtras(body); err != nil {
 				return err
 			}
+			if err := validateRoleTemplateAdministrative(body, contextName); err != nil {
+				return err
+			}
 			return nil
 		},
 		BeforeUpdate: func(ctx context.Context, id uint64, current, body map[string]any) error {
@@ -162,6 +203,9 @@ func roleTemplateResource() *crud.Resource {
 			if err := validateRoleTemplateExtras(body); err != nil {
 				return err
 			}
+			if err := validateRoleTemplateAdministrative(body, fmt.Sprint(current["context"])); err != nil {
+				return err
+			}
 			return nil
 		},
 		BeforeDelete: func(ctx context.Context, current map[string]any) error {
@@ -170,6 +214,11 @@ func roleTemplateResource() *crud.Resource {
 			}
 			if locked, _ := current["locked"].(bool); locked {
 				return fmt.Errorf("锁定角色模板不可删除")
+			}
+			if ref, err := roleTemplateInheritedReference(ctx, crud.TextField(current, "name")); err != nil {
+				return err
+			} else if ref != "" {
+				return fmt.Errorf("角色模板仍被 %s 继承引用，不能删除", ref)
 			}
 			return nil
 		},

@@ -123,7 +123,7 @@
 | C06 | Project ResourceQuota（limit/usedLimit） | `resource_quota_types.go`、`managementuser/resourcequota` | 总量校验 `project_resources.go:1068-1114` | implemented | — | OrbStack | — |
 | C07 | Namespace 默认配额、容器默认 LimitRange | `ProjectSpec`、`ContainerResourceLimit` | 已实现 | implemented | — | OrbStack | — |
 | C08 | Project 网络隔离 | `network_policy_types.go`、`managementuser/networkpolicy` | 已实现 `np-default`（只放行同项目与 System 项目）与集群级 `enableNetworkPolicy` 开关：false 时删除 Rancher 管理的默认策略并保留用户自定义策略，true 时重建；供给集群创建/更新同步字段；单测与 Docker Desktop 运行时验收通过；P8 前端表单已提供开关 | implemented | 浏览器点击验收待补 | 单测 + 本地运行时 | P9/P10 |
-| C09 | Namespace 删除保护 | webhook `core/v1/namespace/deleteNamespace` | 系统 Namespace 保护已有 | partial | 按规则补齐删除场景 | 单测 | P7 |
+| C09 | Namespace 删除保护 | webhook `core/v1/namespace/deleteNamespace` | 已补齐：`local`/`fleet-local` 删除在通用资源接口被拒绝（管理员同样拒绝）；其他系统命名空间按 `IsProtectedNamespace` 限制非管理员写入；命名空间删除保护核对记录见 `docs/P7_WEBHOOK_RULES.md` #5 | confirmed | 保持 | 单测 `TestGenericProtectedNamespacesCannotBeDeleted` | P7 |
 | C10 | Namespace 资源请求限制校验 | webhook `core/v1/namespace/requestlimits` | 托管配额写入保护已有 | partial | request ≤ limit、项目配额内校验 | 单测 | P7 |
 | C11 | PSA 标签修改权限 | webhook `core/v1/namespace/psalabels` | P6 已实现：网关 `namespaces updatepsa` 特例 + `POST /api/security/project-namespaces/:id/psa`，仅 admin/cluster-owner/cluster-admin，写 Namespace 标签并审计；非 owner 403 实测通过 | implemented | — | OrbStack | P6 |
 | C12 | Project 删除（级联 Namespace 选项） | `norman/customization/project`、webhook `project` | 内置 Project 禁删 | partial | 级联删除选项 | OrbStack | P7 |

@@ -41,6 +41,11 @@ const CREDENTIAL_TEMPLATES = {
   gce: JSON.stringify({ serviceAccount: '{"client_email":"","private_key":"","token_uri":"https://oauth2.googleapis.com/token"}' }, null, 2),
 }
 
+function statusText(value) {
+  if (typeof value === 'string') return value
+  return value?.phase || value?.status || '-'
+}
+
 function parseJSONObject(raw, label) {
   try {
     const parsed = JSON.parse(raw)
@@ -136,8 +141,7 @@ export function HostedClusters() {
     try { values = await editForm.validateFields() } catch { return }
     setSubmitting(true)
     try {
-      const pools = parseJSONObject(values.nodePoolsJson, 'nodePools')
-      if (!Array.isArray(pools)) throw new Error('nodePools 必须是数组')
+      const pools = parseJSONArray(values.nodePoolsJson, 'nodePools')
       await request(`/provisioning/clusters/${editRow._id}`, {
         method: 'PUT',
         body: { kubernetesVersion: values.kubernetesVersion, nodePools: pools },
@@ -185,7 +189,7 @@ export function HostedClusters() {
         </div>
       ),
     },
-    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={value} /> },
+    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={statusText(value)} /> },
     { title: '条件', key: 'conditions', render: (_, row) => <span className="muted" style={{ fontSize: 12 }}>{conditionSummary(row)}</span> },
     {
       title: '版本', key: 'version',
@@ -642,7 +646,7 @@ function ProvisionedClusters() {
         </div>
       ),
     },
-    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={value} /> },
+    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={statusText(value)} /> },
     { title: '条件', key: 'conditions', render: (_, row) => <span className="muted" style={{ fontSize: 12 }}>{conditionSummary({ status: { conditions: row.status?.conditions } })}</span> },
     { title: '版本', key: 'version', render: (_, row) => <span className="mono">{row.spec?.kubernetesVersion || row.status?.kubernetesVersion || '-'}</span> },
     { title: '节点', key: 'nodes', render: (_, row) => `${row.status?.readyNodes ?? 0}/${row.status?.nodes ?? 0}` },
@@ -1122,7 +1126,7 @@ function Machines() {
   const columns = [
     { title: '机器', dataIndex: 'name', render: (value, row) => (<div><div style={{ fontWeight: 600 }}>{value}</div><div className="muted" style={{ fontSize: 12 }}>{row.cluster} · {row.role || '-'} · {row.provider || '-'}</div></div>) },
     { title: '节点', dataIndex: 'nodeName', render: (value) => <span className="mono">{value || '-'}</span> },
-    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={value} /> },
+    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={statusText(value)} /> },
     { title: 'IP', key: 'ip', render: (_, row) => <span className="mono">{row.internalIP || row.externalIP || '-'}</span> },
     { title: '版本', dataIndex: 'version', render: (value) => <span className="mono">{value || '-'}</span> },
     { title: '托管', dataIndex: 'managed', render: (value) => <Tag color={value === false ? 'default' : 'blue'}>{value === false ? '非托管' : '托管'}</Tag> },
@@ -1274,7 +1278,7 @@ function Snapshots() {
 
   const columns = [
     { title: '快照', dataIndex: 'name', render: (value) => <b>{value}</b> },
-    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={value} /> },
+    { title: '状态', dataIndex: 'status', render: (value) => <StatusTag value={statusText(value)} /> },
     { title: 'Generation', dataIndex: 'generation' },
     { title: '位置', dataIndex: 'location', render: (value) => <span className="mono" style={{ fontSize: 12 }}>{value || '-'}</span> },
     { title: '创建者', dataIndex: 'createdBy' },
@@ -1320,6 +1324,7 @@ export default function Provisioning({ initialTab = 'clusters' }) {
       />
       <Tabs
         defaultActiveKey={initialTab}
+        destroyOnHidden
         items={[
           { key: 'clusters', label: <span><CloudServerOutlined /> 托管集群</span>, children: <HostedClusters /> },
           { key: 'provisioned', label: <span><CloudServerOutlined /> 供给集群</span>, children: <ProvisionedClusters /> },

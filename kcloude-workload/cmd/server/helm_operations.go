@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,16 +22,27 @@ import (
 )
 
 const (
-	helmOperationQueueSize = 256
-	helmOperationWorkers   = 2
-	helmOperationTimeout   = 4 * time.Minute
+	helmOperationQueueSize  = 256
+	helmOperationWorkers    = 2
+	helmOperationTimeout    = 4 * time.Minute
+	helmOperationStaleAfter = 2 * time.Minute
 )
 
 var (
 	helmOperationQueueMu  sync.Mutex
 	helmOperationQueue    chan uint64
 	helmOperationInsertMu sync.Mutex
+	helmWorkerIDOnce      sync.Once
+	helmWorkerIDValue     string
 )
+
+func helmOperationWorkerID() string {
+	helmWorkerIDOnce.Do(func() {
+		hostname, _ := os.Hostname()
+		helmWorkerIDValue = fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
+	})
+	return helmWorkerIDValue
+}
 
 func helmOperationsResource() *crud.Resource {
 	return &crud.Resource{
@@ -203,6 +215,13 @@ func startHelmOperationQueue(conn *sql.DB) {
 		go helmOperationWorker(queue)
 	}
 	recoverHelmOperations(conn)
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			recoverHelmOperations(conn)
+		}
+	}()
 	logger.Printf("[workload] Helm 操作队列已启动（workers=%d）", helmOperationWorkers)
 }
 
@@ -219,6 +238,46 @@ func enqueueHelmOperationID(id uint64) error {
 	}
 	queue <- id
 	return nil
+}
+
+func helmOperationHeartbeatStale(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return true
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if parsed, err := time.Parse(layout, raw); err == nil {
+			return time.Since(parsed) > helmOperationStaleAfter
+		}
+	}
+	return true
+}
+
+func claimHelmOperation(id uint64) (bool, error) {
+	if workloadDB == nil {
+		return false, fmt.Errorf("Helm 操作存储不可用")
+	}
+	now := crud.Now()
+	res, err := workloadDB.Exec(
+		"UPDATE `workload_helm_operations` SET data = JSON_SET(data, '$.status', 'Running', '$.progress', 10, '$.startedAt', ?, '$.heartbeatAt', ?, '$.workerId', ?, '$.updatedAt', ?) WHERE id = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.status')) = 'Pending'",
+		now, now, helmOperationWorkerID(), now, id)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected > 0 {
+		bumpWorkloadCRUDCache("workload_helm_operations")
+	}
+	return affected > 0, nil
+}
+
+func heartbeatHelmOperation(id uint64) {
+	if workloadDB == nil {
+		return
+	}
+	_, _ = workloadDB.Exec(
+		"UPDATE `workload_helm_operations` SET data = JSON_SET(data, '$.heartbeatAt', ?) WHERE id = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.status')) = 'Running' AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.workerId')) = ?",
+		crud.Now(), id, helmOperationWorkerID())
 }
 
 func recoverHelmOperations(conn *sql.DB) {
@@ -250,12 +309,23 @@ func recoverHelmOperations(conn *sql.DB) {
 	_ = rows.Close()
 	for _, item := range pending {
 		if item.status == "Running" {
-			_ = mutateHelmOperation(item.id, func(op map[string]any) error {
-				op["status"] = "Failed"
-				op["error"] = "服务重启导致 Helm 操作中断，请重试"
-				op["finishedAt"] = crud.Now()
-				op["updatedAt"] = crud.Now()
-				op["logs"] = appendHelmOperationLog(op, "操作因服务重启中断")
+			op, loadErr := loadHelmOperation(item.id)
+			if loadErr != nil || mapString(op, "status", "") != "Running" {
+				continue
+			}
+			lastSeen := mapString(op, "heartbeatAt", mapString(op, "startedAt", ""))
+			if !helmOperationHeartbeatStale(lastSeen) {
+				continue
+			}
+			_ = mutateHelmOperation(item.id, func(current map[string]any) error {
+				if mapString(current, "status", "") != "Running" {
+					return nil
+				}
+				current["status"] = "Failed"
+				current["error"] = "服务重启或执行实例失联导致 Helm 操作中断，请重试"
+				current["finishedAt"] = crud.Now()
+				current["updatedAt"] = crud.Now()
+				current["logs"] = appendHelmOperationLog(current, "操作因执行实例失联中断")
 				return nil
 			})
 			continue
@@ -407,17 +477,34 @@ func runHelmOperation(id uint64) {
 	if mapString(op, "status", "") != "Pending" {
 		return
 	}
-	startedAt := crud.Now()
+	claimed, claimErr := claimHelmOperation(id)
+	if claimErr != nil {
+		logger.Printf("[workload] 抢占 Helm 操作 %d 失败: %v", id, claimErr)
+		return
+	}
+	if !claimed {
+		return
+	}
 	if err := mutateHelmOperation(id, func(current map[string]any) error {
-		current["status"] = "Running"
-		current["progress"] = 10
-		current["startedAt"] = startedAt
 		current["logs"] = appendHelmOperationLog(current, "开始执行 "+mapString(current, "action", "")+" "+mapString(current, "release", ""))
 		return nil
 	}); err != nil {
-		logger.Printf("[workload] 更新 Helm 操作 %d 为 Running 失败: %v", id, err)
-		return
+		logger.Printf("[workload] 更新 Helm 操作 %d 日志失败: %v", id, err)
 	}
+	stopHeartbeat := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				heartbeatHelmOperation(id)
+			case <-stopHeartbeat:
+				return
+			}
+		}
+	}()
+	defer close(stopHeartbeat)
 	parent, cancel := context.WithTimeout(context.Background(), helmOperationTimeoutFor(op))
 	defer cancel()
 	ctx := helmOperationContext(parent, op)

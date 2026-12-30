@@ -449,3 +449,143 @@ func TestNodeTokenAndRegistrationExpiryHelpers(t *testing.T) {
 	now := time.Now().UTC()
 	_ = now
 }
+
+func TestPlanSelectorConfigAndOperations(t *testing.T) {
+	joinTokenEnc, _ := encryptValue("K10planops")
+	cluster := map[string]any{
+		"name": "ops-demo", "clusterId": "c-bbbbbbbbbbbbbbbb", "kubernetesVersion": "v1.32.5+k3s1",
+		"distro": "k3s", "joinTokenEnc": joinTokenEnc,
+		"rkeConfig": map[string]any{
+			"machineGlobalConfig": map[string]any{"cni": "calico"},
+			"machineSelectorConfig": []any{
+				map[string]any{
+					"machineLabelSelector": map[string]any{"matchLabels": map[string]any{"zone": "a"}},
+					"config":               map[string]any{"node-ip": "10.0.0.2", "cni": "cilium"},
+				},
+				map[string]any{
+					"machineLabelSelector": map[string]any{"matchExpressions": []any{
+						map[string]any{"key": "gpu", "operator": "In", "values": []any{"true"}},
+					}},
+					"config": map[string]any{"kubelet-arg": []any{"feature-gates=Foo=true"}},
+				},
+			},
+			"etcd": map[string]any{
+				"snapshotScheduleCron": "*/5 * * * *", "snapshotRetention": 3,
+				"s3": map[string]any{"endpoint": "https://s3.local", "bucketName": "etcd-backups", "region": "us-east-1", "skipSSLVerify": true},
+			},
+		},
+		"etcdSnapshotCreate":   map[string]any{"generation": 2, "snapshotName": "snap-1", "status": "Pending"},
+		"etcdSnapshotRestore":  map[string]any{"generation": 1, "snapshotName": "snap-old", "status": "Pending"},
+		"rotateCertificates":   map[string]any{"generation": 1, "services": []any{"apiserver", "etcd"}, "status": "Pending"},
+		"rotateEncryptionKeys": map[string]any{"generation": 1, "status": "Pending"},
+	}
+	server := map[string]any{
+		"name": "ops-server", "role": "server", "internalIP": "10.0.0.10",
+		"labels": map[string]any{"zone": "a", "gpu": "true"}, "planAppliedGeneration": 1, "version": "v1.32.5+k3s1",
+	}
+	worker := map[string]any{
+		"name": "ops-worker", "role": "worker", "internalIP": "10.0.0.11",
+		"labels": map[string]any{"zone": "b"}, "planAppliedGeneration": 1, "version": "v1.32.5+k3s1",
+	}
+	app := &provisioningApp{}
+	plan, err := app.buildNodePlan(context.Background(), cluster, server, []map[string]any{server, worker})
+	if err != nil {
+		t.Fatalf("buildNodePlan: %v", err)
+	}
+	spec := asMap(plan["spec"])
+	configYAML := text(asMap(asList(spec["files"])[0])["content"])
+	for _, want := range []string{
+		"cni: cilium", "node-ip: 10.0.0.2", "feature-gates=Foo=true",
+		"etcd-snapshot-schedule-cron: \"*/5 * * * *\"", "etcd-snapshot-retention: 3",
+		"etcd-s3: true", "etcd-s3-bucket: etcd-backups", "etcd-s3-skip-ssl-verify: true",
+	} {
+		if !strings.Contains(configYAML, want) {
+			t.Errorf("config.yaml 缺少 %q:\n%s", want, configYAML)
+		}
+	}
+	if apply, _ := asMap(spec["install"])["apply"].(bool); apply {
+		t.Fatal("已应用同版本 Plan 不应重复执行安装")
+	}
+	ops := asList(spec["operations"])
+	if len(ops) != 4 {
+		t.Fatalf("operations = %#v", ops)
+	}
+	joined := ""
+	for _, raw := range ops {
+		joined += text(asMap(raw)["command"]) + "\n"
+	}
+	for _, want := range []string{
+		"k3s etcd-snapshot --name 'snap-1' --s3 --s3-endpoint 'https://s3.local' --s3-bucket 'etcd-backups'",
+		"systemctl stop k3s || true; k3s etcd-snapshot restore --s3 --s3-endpoint 'https://s3.local' --s3-bucket 'etcd-backups' --s3-region 'us-east-1' --s3-skip-ssl-verify 'snap-old'; systemctl start k3s",
+		"k3s certificate rotate",
+		"k3s secrets-encrypt rotate",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("operations 缺少命令 %q:\n%s", want, joined)
+		}
+	}
+	workerPlan, err := app.buildNodePlan(context.Background(), cluster, worker, []map[string]any{server, worker})
+	if err != nil {
+		t.Fatalf("worker plan: %v", err)
+	}
+	workerSpec := asMap(workerPlan["spec"])
+	workerConfig := text(asMap(asList(workerSpec["files"])[0])["content"])
+	if strings.Contains(workerConfig, "node-ip: 10.0.0.2") || strings.Contains(workerConfig, "feature-gates=Foo=true") {
+		t.Errorf("worker 不应匹配其他节点选择器:\n%s", workerConfig)
+	}
+	if len(asList(workerSpec["operations"])) != 0 {
+		t.Fatalf("worker operations 应为空: %#v", workerSpec["operations"])
+	}
+	// 版本变化时重新执行安装
+	upgraded := map[string]any{"name": "ops-server", "role": "server", "internalIP": "10.0.0.10", "planAppliedGeneration": 1, "version": "v1.31.0+k3s1"}
+	upgradePlan, err := app.buildNodePlan(context.Background(), cluster, upgraded, []map[string]any{server, worker})
+	if err != nil {
+		t.Fatalf("upgrade plan: %v", err)
+	}
+	if apply, _ := asMap(asMap(upgradePlan["spec"])["install"])["apply"].(bool); !apply {
+		t.Fatal("版本变化时应重新执行安装")
+	}
+}
+
+func TestUpgradeStrategyAndRollingConcurrencyHelpers(t *testing.T) {
+	if !cronMatches("*/5 * * * *", time.Date(2026, 12, 30, 10, 15, 0, 0, time.UTC)) {
+		t.Fatal("*/5 应匹配第 15 分钟")
+	}
+	if cronMatches("*/5 * * * *", time.Date(2026, 12, 30, 10, 16, 0, 0, time.UTC)) {
+		t.Fatal("*/5 不应匹配第 16 分钟")
+	}
+	if !cronMatches("0 3 * * 1-5", time.Date(2026, 12, 30, 3, 0, 0, 0, time.UTC)) {
+		t.Fatal("工作日 3 点应匹配")
+	}
+	if got := maxUnavailableCount(map[string]any{"maxUnavailable": "50%"}, 4); got != 2 {
+		t.Fatalf("50%% of 4 = %d", got)
+	}
+	if got := maxUnavailableCount(map[string]any{"maxUnavailable": 0}, 3); got != 1 {
+		t.Fatalf("默认 maxUnavailable = %d", got)
+	}
+	if got := concurrencyLimit("25%", 8); got != 2 {
+		t.Fatalf("concurrency 25%% of 8 = %d", got)
+	}
+	machines := []map[string]any{
+		{"name": "s1", "role": "server", "status": "Active", "version": "v1.31.0+k3s1"},
+		{"name": "s2", "role": "server", "status": "Active", "version": "v1.31.0+k3s1"},
+		{"name": "s3", "role": "server", "status": "Active", "version": "v1.31.0+k3s1"},
+		{"name": "w1", "role": "worker", "status": "Active", "version": "v1.31.0+k3s1"},
+		{"name": "w2", "role": "worker", "status": "Active", "version": "v1.31.0+k3s1"},
+	}
+	strategy := map[string]any{"controlPlaneConcurrency": "1", "workerConcurrency": "50%"}
+	targets := upgradeTargetsForMachines(machines, strategy, "v1.32.5+k3s1", "v1.31.0+k3s1")
+	if targets["s1"] != "v1.32.5+k3s1" || targets["s2"] != "v1.31.0+k3s1" || targets["s3"] != "v1.31.0+k3s1" {
+		t.Fatalf("控制面并发未按 1 分批: %#v", targets)
+	}
+	if targets["w1"] != "v1.31.0+k3s1" || targets["w2"] != "v1.31.0+k3s1" {
+		t.Fatalf("控制面未完成前不应升级 worker: %#v", targets)
+	}
+	machines[0]["version"] = "v1.32.5+k3s1"
+	machines[1]["version"] = "v1.32.5+k3s1"
+	machines[2]["version"] = "v1.32.5+k3s1"
+	targets = upgradeTargetsForMachines(machines, strategy, "v1.32.5+k3s1", "v1.31.0+k3s1")
+	if targets["w1"] != "v1.32.5+k3s1" || targets["w2"] != "v1.31.0+k3s1" {
+		t.Fatalf("worker 并发未按 50%% 分批: %#v", targets)
+	}
+}

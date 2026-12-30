@@ -111,6 +111,15 @@ func provisioningCreateClusterHandler(conn *sql.DB) app.HandlerFunc {
 		if enableNetworkPolicy, ok := body["enableNetworkPolicy"].(bool); ok {
 			cluster["enableNetworkPolicy"] = enableNetworkPolicy
 		}
+		if agentEnvVars, ok := body["agentEnvVars"]; ok {
+			cluster["agentEnvVars"] = agentEnvVars
+		}
+		if customization, ok := body["agentDeploymentCustomization"]; ok {
+			cluster["agentDeploymentCustomization"] = customization
+		}
+		if psa := targetName(body["defaultPodSecurityAdmissionConfigurationTemplateName"]); psa != "" {
+			cluster["defaultPodSecurityAdmissionConfigurationTemplateName"] = psa
+		}
 		encoded, err := json.Marshal(cluster)
 		if err != nil {
 			response.Fail(c, http.StatusInternalServerError, "序列化集群失败")

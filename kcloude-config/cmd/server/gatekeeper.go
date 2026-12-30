@@ -48,9 +48,20 @@ func gatekeeperTemplateSummary(object map[string]any, _ string) map[string]any {
 	spec, _ := object["spec"].(map[string]any)
 	targetKind := ""
 	targetGroup := ""
+	if crd, ok := spec["crd"].(map[string]any); ok {
+		if crdSpec, ok := crd["spec"].(map[string]any); ok {
+			if names, ok := crdSpec["names"].(map[string]any); ok {
+				if value := strings.TrimSpace(fmt.Sprint(names["kind"])); value != "" && value != "<nil>" {
+					targetKind = value
+				}
+			}
+		}
+	}
 	if target, ok := spec["target"].(map[string]any); ok {
-		if value := strings.TrimSpace(fmt.Sprint(target["kind"])); value != "" && value != "<nil>" {
-			targetKind = value
+		if targetKind == "" {
+			if value := strings.TrimSpace(fmt.Sprint(target["kind"])); value != "" && value != "<nil>" {
+				targetKind = value
+			}
 		}
 		if value := strings.TrimSpace(fmt.Sprint(target["group"])); value != "" && value != "<nil>" {
 			targetGroup = value
@@ -58,9 +69,18 @@ func gatekeeperTemplateSummary(object map[string]any, _ string) map[string]any {
 	}
 	rego := ""
 	if targets, ok := spec["targets"].([]any); ok && len(targets) > 0 {
-		if first, ok := targets[0].(map[string]any); ok {
-			if value := strings.TrimSpace(fmt.Sprint(first["target"])); value != "" && value != "<nil>" {
+		for _, item := range targets {
+			target, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if value := strings.TrimSpace(fmt.Sprint(target["rego"])); value != "" && value != "<nil>" {
 				rego = value
+			}
+			if targetGroup == "" {
+				if value := strings.TrimSpace(fmt.Sprint(target["target"])); value != "" && value != "<nil>" {
+					targetGroup = gatekeeperConstraintsGroup
+				}
 			}
 		}
 	}

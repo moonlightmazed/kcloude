@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -65,5 +69,31 @@ func TestBuildRKE2UpgradePlansMatchesRancherShape(t *testing.T) {
 	exprs := selector["matchExpressions"].([]any)
 	if len(exprs) != 2 {
 		t.Fatalf("selector expressions = %#v", exprs)
+	}
+}
+
+func TestInstallSystemUpgradeControllerCallsWorkloadInternalEndpoint(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "ok"})
+	}))
+	defer server.Close()
+	t.Setenv("SVC_WORKLOAD", server.URL)
+	if err := installSystemUpgradeController(context.Background(), "demo"); err != nil {
+		t.Fatalf("installSystemUpgradeController: %v", err)
+	}
+	if gotPath != "/internal/workload/cluster-tools/system-upgrade-controller/install" || gotBody["cluster"] != "demo" {
+		t.Fatalf("path=%q body=%#v", gotPath, gotBody)
+	}
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusBadGateway)
+	}))
+	defer failing.Close()
+	t.Setenv("SVC_WORKLOAD", failing.URL)
+	if err := installSystemUpgradeController(context.Background(), "demo"); err == nil {
+		t.Fatal("workload 返回错误时应向上返回")
 	}
 }

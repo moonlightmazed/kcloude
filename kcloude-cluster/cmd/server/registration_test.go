@@ -317,3 +317,34 @@ func TestAgentRegistrationRotatesCredentialAndRejectsReplay(t *testing.T) {
 		t.Fatal("reset must invalidate the old long-lived agent credential")
 	}
 }
+
+func TestAgentManifestInjectsClusterEnvVars(t *testing.T) {
+	manifest, err := renderAgentManifest(agentManifestOptions{
+		ServerURL: "https://kcloude.example.com", Image: "kcloude-agent:dev",
+		ClusterID: "c-0123456789abcdef", ClusterName: "prod", RegistrationToken: "crt_abcdef0123456789",
+		EnvVars: []any{
+			map[string]any{"name": "HTTP_PROXY", "value": "http://proxy.local:3128"},
+			map[string]any{"name": "API_TOKEN", "valueFrom": map[string]any{
+				"secretKeyRef": map[string]any{"name": "agent-env", "key": "token"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("render manifest: %v", err)
+	}
+	for _, want := range []string{
+		"- name: HTTP_PROXY\n              value: http://proxy.local:3128",
+		"- name: API_TOKEN\n              valueFrom:\n                secretKeyRef:\n                  key: token\n                  name: agent-env",
+	} {
+		if !strings.Contains(manifest, want) {
+			t.Errorf("manifest missing %q:\n%s", want, manifest)
+		}
+	}
+	if _, err := renderAgentManifest(agentManifestOptions{
+		ServerURL: "https://kcloude.example.com", Image: "kcloude-agent:dev",
+		ClusterID: "c-0123456789abcdef", ClusterName: "prod", RegistrationToken: "crt_abcdef0123456789",
+		EnvVars: []any{map[string]any{"name": "BAD-NAME", "value": "x"}},
+	}); err == nil {
+		t.Fatal("非法环境变量名应被拒绝")
+	}
+}

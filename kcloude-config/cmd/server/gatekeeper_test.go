@@ -22,6 +22,17 @@ func TestGatekeeperTemplateSummaryAndConstraintRow(t *testing.T) {
 	if summary["targetKind"] != "K8sRequiredLabels" || summary["targetGroup"] != "constraints.gatekeeper.sh" || summary["hasRego"] != true || summary["createdTemplates"] != true {
 		t.Fatalf("template summary mismatch: %#v", summary)
 	}
+	v1beta1 := map[string]any{
+		"spec": map[string]any{
+			"crd":     map[string]any{"spec": map[string]any{"names": map[string]any{"kind": "K8sAllowedRepos"}}},
+			"targets": []any{map[string]any{"target": "admission.k8s.gatekeeper.sh", "rego": "package k8sallowedrepos"}},
+		},
+		"status": map[string]any{"created": true},
+	}
+	v1Summary := gatekeeperTemplateSummary(v1beta1, "docker-desktop")
+	if v1Summary["targetKind"] != "K8sAllowedRepos" || v1Summary["targetGroup"] != "constraints.gatekeeper.sh" || v1Summary["hasRego"] != true {
+		t.Fatalf("v1beta1 template summary mismatch: %#v", v1Summary)
+	}
 	object := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "constraints.gatekeeper.sh/v1beta1", "kind": "P10RequiredLabels",
 		"metadata": map[string]any{"name": "require-owner"},

@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +51,7 @@ type agentManifestOptions struct {
 	ClusterName             string
 	RegistrationToken       string
 	Production              bool
+	EnvVars                 []any
 }
 
 func parseRegistrationTTL(raw, configuredDefault string) (time.Duration, error) {
@@ -544,6 +547,83 @@ func agentWebSocketURL(raw string, production bool) (string, error) {
 	return u.String(), nil
 }
 
+var agentEnvNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func agentYAMLScalar(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return "null"
+	case bool:
+		if typed {
+			return "true"
+		}
+		return "false"
+	case float64:
+		if typed == float64(int64(typed)) {
+			return strconv.FormatInt(int64(typed), 10)
+		}
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	default:
+		return yamlScalar(fmt.Sprint(typed))
+	}
+}
+
+func renderAgentYAMLMap(value map[string]any, indent int) string {
+	pad := strings.Repeat(" ", indent)
+	keys := make([]string, 0, len(value))
+	for k := range value {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, key := range keys {
+		child := value[key]
+		if nested, ok := child.(map[string]any); ok {
+			if len(nested) == 0 {
+				b.WriteString(pad + key + ": {}\n")
+				continue
+			}
+			b.WriteString(pad + key + ":\n" + renderAgentYAMLMap(nested, indent+2))
+			continue
+		}
+		b.WriteString(pad + key + ": " + agentYAMLScalar(child) + "\n")
+	}
+	return b.String()
+}
+
+func renderAgentEnvVars(vars []any) (string, error) {
+	var b strings.Builder
+	seen := map[string]bool{}
+	for _, raw := range vars {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(fmt.Sprint(item["name"]))
+		if name == "" || name == "<nil>" {
+			continue
+		}
+		if !agentEnvNamePattern.MatchString(name) {
+			return "", fmt.Errorf("agentEnvVars 名称不合法: %q", name)
+		}
+		if seen[name] {
+			return "", fmt.Errorf("agentEnvVars 名称重复: %s", name)
+		}
+		seen[name] = true
+		b.WriteString("            - name: " + yamlScalar(name) + "\n")
+		if value, exists := item["value"]; exists && value != nil {
+			b.WriteString("              value: " + agentYAMLScalar(value) + "\n")
+			continue
+		}
+		valueFrom, _ := item["valueFrom"].(map[string]any)
+		if len(valueFrom) == 0 {
+			return "", fmt.Errorf("agentEnvVars %s 缺少 value 或 valueFrom", name)
+		}
+		b.WriteString("              valueFrom:\n" + renderAgentYAMLMap(valueFrom, 16))
+	}
+	return b.String(), nil
+}
+
 func renderAgentManifest(options agentManifestOptions) (string, error) {
 	wsURL, err := agentWebSocketURL(options.ServerURL, options.Production)
 	if err != nil {
@@ -575,6 +655,11 @@ func renderAgentManifest(options agentManifestOptions) (string, error) {
 	if strings.TrimSpace(options.CACerts) != "" {
 		extraEnv += "            - name: KCLOUDE_CA_CERTS\n              value: " + quoted(strings.TrimSpace(options.CACerts)) + "\n"
 	}
+	customEnv, err := renderAgentEnvVars(options.EnvVars)
+	if err != nil {
+		return "", err
+	}
+	extraEnv += customEnv
 	manifest := fmt.Sprintf(`apiVersion: v1
 kind: Namespace
 metadata:

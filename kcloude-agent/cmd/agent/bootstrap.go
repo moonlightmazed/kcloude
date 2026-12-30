@@ -238,8 +238,12 @@ func applyBootstrapPlan(ctx context.Context, plan map[string]any, dryRun bool, e
 		}
 	}
 	install := ""
+	applyInstall := true
 	if installMap, ok := spec["install"].(map[string]any); ok {
 		install, _ = installMap["script"].(string)
+		if apply, ok := installMap["apply"].(bool); ok {
+			applyInstall = apply
+		}
 	}
 	if install == "" {
 		if commands, ok := spec["commands"].([]any); ok && len(commands) > 0 {
@@ -248,7 +252,8 @@ func applyBootstrapPlan(ctx context.Context, plan map[string]any, dryRun bool, e
 			}
 		}
 	}
-	if strings.TrimSpace(install) == "" {
+	operations, _ := spec["operations"].([]any)
+	if applyInstall && strings.TrimSpace(install) == "" {
 		return fmt.Errorf("节点 Plan 缺少安装命令")
 	}
 	if dryRun {
@@ -259,23 +264,76 @@ func applyBootstrapPlan(ctx context.Context, plan map[string]any, dryRun bool, e
 			cmd := exec.CommandContext(ctx, "sh", "-c", command)
 			output, err := cmd.CombinedOutput()
 			if err != nil {
-				return fmt.Errorf("执行安装命令失败: %w: %s", err, strings.TrimSpace(string(output)))
+				return fmt.Errorf("执行节点命令失败: %w: %s", err, strings.TrimSpace(string(output)))
 			}
 			return nil
 		}
 	}
-	return execFn(ctx, install)
+	if applyInstall {
+		if err := execFn(ctx, install); err != nil {
+			return err
+		}
+	}
+	for _, raw := range operations {
+		op, _ := raw.(map[string]any)
+		command, _ := op["command"].(string)
+		if strings.TrimSpace(command) == "" {
+			return fmt.Errorf("节点 Plan 操作 %v 缺少执行命令", op["type"])
+		}
+		if err := execFn(ctx, command); err != nil {
+			return fmt.Errorf("执行节点操作 %v 失败: %w", op["type"], err)
+		}
+	}
+	return nil
 }
 
-func reportBootstrapPlanStatus(ctx context.Context, client *http.Client, serverURL string, nodeID uint64, nodeToken string, appliedGeneration int, status, version, message string) error {
+func planOperationReports(plan map[string]any) map[string]any {
+	reports := map[string]any{}
+	spec, _ := plan["spec"].(map[string]any)
+	operations, _ := spec["operations"].([]any)
+	for _, raw := range operations {
+		op, _ := raw.(map[string]any)
+		generation := 0
+		switch typed := op["generation"].(type) {
+		case float64:
+			generation = int(typed)
+		case int:
+			generation = typed
+		case int64:
+			generation = int(typed)
+		}
+		if generation <= 0 {
+			continue
+		}
+		switch op["type"] {
+		case "etcd-snapshot":
+			reports["etcdSnapshotGeneration"] = generation
+		case "etcd-restore":
+			reports["restoreGeneration"] = generation
+		case "rotate-certificates":
+			reports["certificateRotationGeneration"] = generation
+		case "rotate-encryption-keys":
+			reports["encryptionKeyRotationGeneration"] = generation
+		}
+	}
+	return reports
+}
+
+func reportBootstrapPlanStatus(ctx context.Context, client *http.Client, serverURL string, nodeID uint64, nodeToken string, appliedGeneration int, status, version, message string, extra ...map[string]any) error {
 	base, err := httpBaseFromServerURL(serverURL)
 	if err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(map[string]any{
+	body := map[string]any{
 		"nodeId": nodeID, "appliedGeneration": appliedGeneration,
 		"status": status, "kubernetesVersion": version, "message": message,
-	})
+	}
+	for _, fields := range extra {
+		for k, v := range fields {
+			body[k] = v
+		}
+	}
+	payload, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/provisioning/plan/status", bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -347,7 +405,7 @@ func runNodeBootstrap(ctx context.Context) error {
 				state.AppliedGeneration = 1
 				state.PlanHash = planContentHash(registered.Plan)
 				_ = saveNodeState(cfg.StatePath, state)
-				_ = reportBootstrapPlanStatus(ctx, client, cfg.ServerURL, state.NodeID, state.NodeToken, state.AppliedGeneration, "Active", "", "node bootstrap applied plan")
+				_ = reportBootstrapPlanStatus(ctx, client, cfg.ServerURL, state.NodeID, state.NodeToken, state.AppliedGeneration, "Active", "", "node bootstrap applied plan", planOperationReports(registered.Plan))
 			}
 		}
 	}
@@ -367,7 +425,7 @@ func runNodeBootstrap(ctx context.Context) error {
 					state.PlanHash = hash
 					_ = saveNodeState(cfg.StatePath, state)
 					lastHash = hash
-					_ = reportBootstrapPlanStatus(ctx, client, cfg.ServerURL, state.NodeID, state.NodeToken, state.AppliedGeneration, "Active", "", "node bootstrap applied plan")
+					_ = reportBootstrapPlanStatus(ctx, client, cfg.ServerURL, state.NodeID, state.NodeToken, state.AppliedGeneration, "Active", "", "node bootstrap applied plan", planOperationReports(plan))
 					log.Printf("node bootstrap applied plan generation=%d", generation)
 				}
 			}

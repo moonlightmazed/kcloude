@@ -61,3 +61,12 @@
 ## 未完成与未验收
 
 见 `docs/PENDING_ACCEPTANCE.md`「P8 未完成与未验收项」：真实 k3s/RKE2 节点引导与安装、云驱动真实 API、真实 S3/KMS/etcd 快照、节点运维动作与 unmanaged 运行时验收、KDM 远端/stale 运行时、模板强制非管理员路径、机器池滚动并发与升级分批/drain、Plan 中快照/轮换执行指令与 `machineSelectorConfig`/`agentEnvVars` 消费、P8 前端浏览器验收。
+
+## 2026-12-30 本地收尾与运行时验收补充
+
+- **Plan 配置与执行指令**：`machineSelectorConfig` 按 `machineLabelSelector`/`match`（`matchLabels`/`matchExpressions` In/NotIn/Exists/DoesNotExist）合并进节点配置；`renderClusterConfig` 增加 etcd 快照/保留与 S3 参数（兼容 `bucket`/`bucketName`）；`buildNodePlan` 生成 `operations`（etcd-snapshot、etcd-restore、rotate-certificates、rotate-encryption-keys，仅 server 节点）；Agent `applyBootstrapPlan` 支持 `install.apply=false` 与执行 Plan operations 并回报各 generation；修复按 `cluster+nodeName` 查询 Plan 避免跨集群同名节点取错 Plan。
+- **周期快照、保留与从快照建集群**：新增 cron 解析/调度（`maybeScheduleEtcdSnapshot`）、保留清理（`pruneEtcdSnapshots`）与 generation 持久化；创建集群支持 `snapshotName`/`restoreSnapshot`/`rkeConfig.etcd.snapshotRestore`/`etcdSnapshotRestore.snapshotName` 并校验格式。本地运行时验证 `p8sched-*` 生成周期快照、节点 Plan 带 etcd-snapshot op；`p8restore-*` 从快照创建后节点 Plan 带 etcd-restore op；快照/证书/加密密钥轮换回报 Completed。
+- **滚动替换与升级编排**：机器池按 `maxUnavailable` 先增后减，旧机器 Active 后才清理，未就绪旧机器直接重建；修复 pendingReplacements 计数导致超出并发的问题。运行时以 `maxUnavailable=1` 更新池 role，仅创建一个替换机器（`pool-1-r3`），另一槽位未并发创建。升级新增 `upgradeTargetsForMachines`/`stageUpgrade`（控制面优先、worker 分批、可选 drain/uncordon）；运行时 2 server + 2 worker 从 `v1.31.6+k3s1` 升到 `v1.32.5+k3s1`，最终 `upgrade.status=Completed`、`phase=Active`。
+- **Agent 环境变量与多实例协调**：`agentEnvVars` 注入 Agent manifest（支持 value/valueFrom 与校验），集群创建/更新同步 `agentEnvVars`/`agentDeploymentCustomization`/PSA 模板；托管集群 operation 增加数据库 claim/release（`claimHostedOperation`/`releaseHostedOperationClaim`）。
+- **P8 前端浏览器验收**：修复供给集群状态对象渲染、切换 Tab 后托管集群凭据列表不刷新（`Tabs destroyOnHidden`）；浏览器验证创建供给集群、注册命令/Agent manifest 展示、编辑关闭 `enableNetworkPolicy`（C08 开关提交）、删除、创建模板与 `fromTemplate` 创建（模板仍被集群引用时删除返回 409 保护）。截图与日志保存在本地验收环境，未提交。
+- **剩余真实环境项**：真实 k3s/RKE2 节点 bootstrap、真实云机器、真实 etcd/S3/KMS 执行、真实节点 drain/etcd 成员移除、模板强制非管理员路径、机器配置/节点动作/快照按钮浏览器点击仍见 `docs/PENDING_ACCEPTANCE.md`。

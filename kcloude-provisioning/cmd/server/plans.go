@@ -168,11 +168,114 @@ func toYAML(value any, indent int) string {
 	}
 }
 
+func machineLabelSelectorMatches(selector map[string]any, labels map[string]any) bool {
+	if len(selector) == 0 {
+		return true
+	}
+	for key, want := range mapStringMap(selector["matchLabels"]) {
+		if text(labels[key]) != want {
+			return false
+		}
+	}
+	for _, raw := range mapList(selector, "matchExpressions") {
+		expr := asMap(raw)
+		key := text(expr["key"])
+		operator := text(expr["operator"])
+		values := asStringList(expr["values"])
+		actual, exists := labels[key]
+		value := text(actual)
+		switch operator {
+		case "In":
+			found := false
+			for _, candidate := range values {
+				if value == candidate {
+					found = true
+					break
+				}
+			}
+			if !exists || !found {
+				return false
+			}
+		case "NotIn":
+			if exists {
+				for _, candidate := range values {
+					if value == candidate {
+						return false
+					}
+				}
+			}
+		case "Exists":
+			if !exists {
+				return false
+			}
+		case "DoesNotExist":
+			if exists {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func renderClusterConfig(cluster, machine map[string]any) map[string]any {
 	rke := mapMap(cluster, "rkeConfig")
 	config := map[string]any{}
 	for k, v := range mapMap(rke, "machineGlobalConfig") {
 		config[k] = v
+	}
+	labels := mapStringMap(machine["labels"])
+	for _, raw := range mapList(rke, "machineSelectorConfig") {
+		entry := asMap(raw)
+		selector := mapMap(entry, "machineLabelSelector")
+		if len(selector) == 0 {
+			selector = mapMap(entry, "match")
+		}
+		if !machineLabelSelectorMatches(selector, labels) {
+			continue
+		}
+		for k, v := range mapMap(entry, "config") {
+			config[k] = v
+		}
+	}
+	etcd := mapMap(rke, "etcd")
+	if mapBool(etcd, "disableSnapshots", false) {
+		config["etcd-disable-snapshots"] = true
+	}
+	if cron := strings.TrimSpace(text(etcd["snapshotScheduleCron"])); cron != "" {
+		config["etcd-snapshot-schedule-cron"] = cron
+	}
+	if retention := mapInt(etcd, "snapshotRetention", 0); retention > 0 {
+		config["etcd-snapshot-retention"] = retention
+	}
+	if s3 := mapMap(etcd, "s3"); len(s3) > 0 {
+		config["etcd-s3"] = true
+		if v := strings.TrimSpace(text(s3["endpoint"])); v != "" {
+			config["etcd-s3-endpoint"] = v
+		}
+		bucket := strings.TrimSpace(text(s3["bucket"]))
+		if bucket == "" {
+			bucket = strings.TrimSpace(text(s3["bucketName"]))
+		}
+		if bucket != "" {
+			config["etcd-s3-bucket"] = bucket
+		}
+		if v := strings.TrimSpace(text(s3["region"])); v != "" {
+			config["etcd-s3-region"] = v
+		}
+		if v := strings.TrimSpace(text(s3["folder"])); v != "" {
+			config["etcd-s3-folder"] = v
+		}
+		if v := strings.TrimSpace(text(s3["accessKey"])); v != "" {
+			config["etcd-s3-access-key"] = v
+		}
+		if v := strings.TrimSpace(text(s3["secretKey"])); v != "" {
+			config["etcd-s3-secret-key"] = v
+		}
+		if mapBool(s3, "skipSSLVerify", false) {
+			config["etcd-s3-skip-ssl-verify"] = true
+		}
 	}
 	role := text(machine["role"])
 	if role == "" {
@@ -326,12 +429,117 @@ func (a *provisioningApp) agentManifestForCluster(ctx context.Context, cluster m
 	return ""
 }
 
+func etcdBinaryForDistro(distro string) string {
+	if distro == "rke2" {
+		return "rke2"
+	}
+	return "k3s"
+}
+
+func etcdServiceName(distro string) string {
+	if distro == "rke2" {
+		return "rke2-server"
+	}
+	return "k3s"
+}
+
+func etcdS3Args(s3 map[string]any) string {
+	if len(s3) == 0 {
+		return ""
+	}
+	args := " --s3"
+	if v := strings.TrimSpace(text(s3["endpoint"])); v != "" {
+		args += " --s3-endpoint " + shellQuote(v)
+	}
+	bucket := strings.TrimSpace(text(s3["bucket"]))
+	if bucket == "" {
+		bucket = strings.TrimSpace(text(s3["bucketName"]))
+	}
+	if bucket != "" {
+		args += " --s3-bucket " + shellQuote(bucket)
+	}
+	if v := strings.TrimSpace(text(s3["region"])); v != "" {
+		args += " --s3-region " + shellQuote(v)
+	}
+	if v := strings.TrimSpace(text(s3["folder"])); v != "" {
+		args += " --s3-folder " + shellQuote(v)
+	}
+	if v := strings.TrimSpace(text(s3["accessKey"])); v != "" {
+		args += " --s3-access-key " + shellQuote(v)
+	}
+	if v := strings.TrimSpace(text(s3["secretKey"])); v != "" {
+		args += " --s3-secret-key " + shellQuote(v)
+	}
+	if mapBool(s3, "skipSSLVerify", false) {
+		args += " --s3-skip-ssl-verify"
+	}
+	return args
+}
+
+func buildPlanOperations(cluster map[string]any, role, distro string) []any {
+	if role != "server" {
+		return []any{}
+	}
+	binary := etcdBinaryForDistro(distro)
+	etcd := mapMap(mapMap(cluster, "rkeConfig"), "etcd")
+	s3 := mapMap(etcd, "s3")
+	ops := []any{}
+	if create := mapMap(cluster, "etcdSnapshotCreate"); len(create) > 0 && text(create["status"]) != "Completed" {
+		if generation := mapInt(create, "generation", 0); generation > 0 {
+			name := text(create["snapshotName"])
+			command := binary + " etcd-snapshot --name " + shellQuote(name) + etcdS3Args(s3)
+			ops = append(ops, map[string]any{
+				"type": "etcd-snapshot", "generation": generation, "name": name,
+				"command": command, "s3": s3,
+			})
+		}
+	}
+	if restore := mapMap(cluster, "etcdSnapshotRestore"); len(restore) > 0 && text(restore["status"]) != "Completed" {
+		if generation := mapInt(restore, "generation", 0); generation > 0 {
+			name := text(restore["snapshotName"])
+			service := etcdServiceName(distro)
+			command := "systemctl stop " + service + " || true; " + binary + " etcd-snapshot restore" + etcdS3Args(s3) + " " + shellQuote(name) + "; systemctl start " + service
+			ops = append(ops, map[string]any{
+				"type": "etcd-restore", "generation": generation, "name": name,
+				"restoreRKE2NodeConfig": mapBool(restore, "restoreRKE2NodeConfig", true),
+				"command":               command, "s3": s3,
+			})
+		}
+	}
+	if rotation := mapMap(cluster, "rotateCertificates"); len(rotation) > 0 && text(rotation["status"]) != "Completed" {
+		if generation := mapInt(rotation, "generation", 0); generation > 0 {
+			services := asStringList(rotation["services"])
+			command := binary + " certificate rotate && systemctl restart " + etcdServiceName(distro)
+			ops = append(ops, map[string]any{
+				"type": "rotate-certificates", "generation": generation,
+				"services": services, "command": command,
+			})
+		}
+	}
+	if rotation := mapMap(cluster, "rotateEncryptionKeys"); len(rotation) > 0 && text(rotation["status"]) != "Completed" {
+		if generation := mapInt(rotation, "generation", 0); generation > 0 {
+			command := binary + " secrets-encrypt rotate && systemctl restart " + etcdServiceName(distro)
+			ops = append(ops, map[string]any{
+				"type": "rotate-encryption-keys", "generation": generation, "command": command,
+			})
+		}
+	}
+	return ops
+}
+
+func planTargetVersion(cluster, machine map[string]any) string {
+	if staged := strings.TrimSpace(text(machine["upgradeTargetVersion"])); staged != "" {
+		return staged
+	}
+	return text(cluster["kubernetesVersion"])
+}
+
 func (a *provisioningApp) buildNodePlan(ctx context.Context, cluster, machine map[string]any, machines []map[string]any) (map[string]any, error) {
 	distro := text(cluster["distro"])
 	if distro == "" {
 		distro = distroForVersion(text(cluster["kubernetesVersion"]))
 	}
-	version := text(cluster["kubernetesVersion"])
+	version := planTargetVersion(cluster, machine)
 	role := strings.ToLower(text(machine["role"]))
 	if role == "" {
 		role = "server"
@@ -380,6 +588,11 @@ func (a *provisioningApp) buildNodePlan(ctx context.Context, cluster, machine ma
 	}
 	insecure := mapBool(rke, "insecure", false)
 	install := installCommand(distro, version, role, joinServer, joinToken, insecure)
+	operations := buildPlanOperations(cluster, role, distro)
+	applyInstall := mapInt(machine, "planAppliedGeneration", 0) == 0 || strings.TrimSpace(text(machine["version"])) != version
+	if text(machine["version"]) == "" && mapInt(machine, "planAppliedGeneration", 0) > 0 {
+		applyInstall = true
+	}
 	plan := map[string]any{
 		"apiVersion": "rke.cattle.io/v1",
 		"kind":       "Plan",
@@ -390,10 +603,11 @@ func (a *provisioningApp) buildNodePlan(ctx context.Context, cluster, machine ma
 		"spec": map[string]any{
 			"clusterName": text(cluster["name"]), "nodeName": text(machine["name"]),
 			"role": role, "distro": distro, "kubernetesVersion": version,
-			"install": map[string]any{"script": install, "env": map[string]any{
+			"install": map[string]any{"script": install, "apply": applyInstall, "env": map[string]any{
 				"INSTALL_K3S_VERSION": version,
 			}},
-			"files": files, "join": map[string]any{
+			"operations": operations,
+			"files":      files, "join": map[string]any{
 				"server": joinServer, "token": joinToken, "insecure": insecure,
 			},
 			"manifests": manifests,
@@ -423,6 +637,19 @@ func (a *provisioningApp) buildNodePlan(ctx context.Context, cluster, machine ma
 	return plan, nil
 }
 
+func (a *provisioningApp) findNodePlan(ctx context.Context, clusterName, nodeName string) (uint64, map[string]any, error) {
+	rows, err := a.listRows(ctx, "provisioning_node_plans",
+		"JSON_UNQUOTE(JSON_EXTRACT(data, '$.cluster')) = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.nodeName')) = ?",
+		clusterName, nodeName)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(rows) == 0 {
+		return 0, nil, nil
+	}
+	return asUint64(rows[0]["_id"]), rows[0], nil
+}
+
 func (a *provisioningApp) syncNodePlans(ctx context.Context, cluster map[string]any, machines []map[string]any) (int, error) {
 	clusterName := text(cluster["name"])
 	updated := 0
@@ -437,10 +664,7 @@ func (a *provisioningApp) syncNodePlans(ctx context.Context, cluster map[string]
 			return updated, err
 		}
 		hash := planHash(plan)
-		existingID, existing, err := a.loadByField(ctx, "provisioning_node_plans", "nodeName", nodeName)
-		if err == nil && text(existing["cluster"]) != clusterName {
-			existing = nil
-		}
+		existingID, existing, err := a.findNodePlan(ctx, clusterName, nodeName)
 		if err == nil && existing != nil {
 			if text(existing["planHash"]) == hash && mapInt(existing, "generation", 0) == generation {
 				continue

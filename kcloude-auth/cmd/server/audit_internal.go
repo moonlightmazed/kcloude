@@ -73,6 +73,23 @@ func auditHTTPHandler(conn *sql.DB) app.HandlerFunc {
 		}
 		rpc.WriteAuditFile(entry)
 		rpc.ForwardAuditEntry(entry)
+		if auditKafkaProducer != nil {
+			actor := strings.TrimSpace(fmt.Sprint(entry["actor"]))
+			if actor == "<nil>" {
+				actor = ""
+			}
+			auditKafkaProducer.Publish(actor, map[string]any{
+				"type":      "audit",
+				"actor":     actor,
+				"action":    entry["action"],
+				"resource":  entry["resource"],
+				"detail":    entry["detail"],
+				"ip":        entry["ip"],
+				"cluster":   entry["cluster"],
+				"result":    entry["result"],
+				"timestamp": now.UnixMilli(),
+			})
+		}
 		response.OK(c, map[string]any{"id": name})
 	}
 }

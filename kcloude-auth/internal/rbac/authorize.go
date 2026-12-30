@@ -28,6 +28,12 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 		decision.Reason = "无法识别的 API 权限"
 		return decision, nil
 	}
+	if IsSystemAccount(req.Actor) {
+		if allowed, reason := systemAccountActionAllowed(req.Path, perm); !allowed {
+			decision.Reason = reason
+			return decision, nil
+		}
+	}
 	if status, found, err := userStatus(ctx, conn, req.Actor); err != nil {
 		return decision, err
 	} else if found && !userStatusAllowsAccess(status) {
@@ -106,8 +112,8 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 		namespacesByCluster[cluster][ns] = true
 	}
 
-	// Global roles apply to global resources. Management roles such as
-	// users-manage/roles-manage are ordinary global RBAC roles.
+	// Global roles apply to all clusters/namespaces for namespace-level and
+	// cluster-level resources, matching Rancher's global namespace access.
 	for _, b := range globalBindings {
 		rules, err := collectRules(ctx, conn, b.GlobalRoleName, ContextGlobal, map[string]bool{})
 		if err != nil {
@@ -116,23 +122,23 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 			}
 			return decision, err
 		}
-		if !matchesRule(rules, perm.Resource, perm.Verb) {
-			continue
-		}
-		if perm.Scope == ScopeGlobal {
+		if matchesRule(rules, perm.Resource, perm.Verb) {
 			globalMatched = true
-			continue
+			break
 		}
-		if perm.Resource == "clusters" || perm.Resource == "projects" || perm.Resource == "namespaces" {
-			globalMatched = true
-		}
+	}
+	if globalMatched {
+		decision.Allowed = true
+		decision.AllClusters = true
+		decision.AllNamespaces = true
+		return decision, nil
 	}
 
 	// GlobalRole.inheritedClusterRoles grants the inherited cluster role in
 	// every cluster. This is how Rancher grants cluster-wide access without
 	// per-cluster ClusterRoleTemplateBindings.
 	if perm.Scope == ScopeCluster || perm.Scope == ScopeProject {
-		inheritedRules := make([]Rule, 0)
+		inheritedNames := make([]string, 0)
 		for _, b := range globalBindings {
 			role, err := loadGlobalRole(ctx, conn, b.GlobalRoleName)
 			if err != nil {
@@ -141,16 +147,13 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 				}
 				return decision, err
 			}
-			for _, inheritedName := range role.InheritedClusterRoles {
-				sub, err := collectRules(ctx, conn, inheritedName, ContextCluster, map[string]bool{})
-				if err != nil {
-					if isNoRows(err) {
-						continue
-					}
-					return decision, err
-				}
-				inheritedRules = append(inheritedRules, sub...)
-			}
+			inheritedNames = append(inheritedNames, role.InheritedClusterRoles...)
+		}
+		inheritedRules, err := collectInheritedClusterRules(inheritedNames, func(name string) ([]Rule, error) {
+			return collectRules(ctx, conn, name, ContextCluster, map[string]bool{})
+		})
+		if err != nil {
+			return decision, err
 		}
 		if len(inheritedRules) > 0 && matchesRule(inheritedRules, perm.Resource, perm.Verb) {
 			decision.Allowed = true
@@ -602,4 +605,19 @@ func groupPrincipals(subjects map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func collectInheritedClusterRules(names []string, collect func(string) ([]Rule, error)) ([]Rule, error) {
+	rules := make([]Rule, 0)
+	for _, name := range names {
+		sub, err := collect(name)
+		if err != nil {
+			if isNoRows(err) {
+				continue
+			}
+			return nil, err
+		}
+		rules = append(rules, sub...)
+	}
+	return rules, nil
 }

@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { Button, Form, Input, Modal, Select, message } from 'antd'
 import { CloudServerOutlined, UserOutlined, LockOutlined, KeyOutlined } from '@ant-design/icons'
 import { fetchProfile, login, request, setAuth as persistAuth } from '../api/client'
-import { loadSettings } from '../api/settings.js'
+import { loadPublicSettings } from '../api/settings.js'
 import { useAppStore } from '../store/useAppStore'
 
 export default function Login() {
@@ -41,13 +41,13 @@ export default function Login() {
           message.error(err.message || '单点登录失败')
         })
     }
-    loadSettings().then((map) => {
+    loadPublicSettings().then((map) => {
       setBrand({
-        name: map['ui-brand']?.value || map.platformName?.value || 'KubeMan',
-        sub: map['ui-pl']?.value || 'Kubernetes 管理平台',
-        logo: map['ui-logo-light']?.value || '',
-        banner: map['ui-banner-login']?.value || map['ui-banner-header']?.value || '',
-        consent: map['ui-login-consent']?.value || '',
+        name: map['ui-brand'] || map.platformName || 'KubeMan',
+        sub: map['ui-pl'] || 'Kubernetes 管理平台',
+        logo: map['ui-logo-light'] || '',
+        banner: map['ui-banner-login'] || map['ui-banner-header'] || '',
+        consent: map['ui-login-consent'] || '',
       })
     }).catch(() => {})
     request('/auth/providers')

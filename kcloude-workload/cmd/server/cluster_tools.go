@@ -190,6 +190,13 @@ var clusterToolCatalog = []clusterToolSpec{
 	},
 }
 
+var systemUpgradeControllerTool = clusterToolSpec{
+	ID: "system-upgrade-controller", Name: "System Upgrade Controller",
+	ReleaseName: "system-upgrade-controller", ChartName: "system-upgrade-controller",
+	Namespace: "cattle-system", DefaultVersion: "106.0.0",
+	Description: "Rancher 受控 Kubernetes 升级 Plan 执行器",
+}
+
 func clusterToolByID(id string) (clusterToolSpec, bool) {
 	id = strings.ToLower(strings.TrimSpace(id))
 	for _, tool := range clusterToolCatalog {
@@ -419,8 +426,42 @@ func registerClusterToolRoutes(h *server.Hertz) {
 	h.POST("/api/workload/cluster-tools/uninstall", clusterToolActionHandler("uninstall"))
 	h.POST("/api/workload/cluster-tools/remove-crds", clusterToolActionHandler("remove-crds"))
 	h.POST("/api/workload/cluster-tools/:id/launch", clusterToolLaunchHandler)
+	h.POST("/internal/workload/cluster-tools/system-upgrade-controller/install", systemUpgradeControllerInstallHandler)
 	h.Any("/v1/tool-proxy/:cluster/:tool", clusterToolProxyEntryHandler)
 	h.Any("/v1/tool-proxy/:cluster/:tool/*path", clusterToolProxyEntryHandler)
+}
+
+func systemUpgradeControllerInstallHandler(ctx context.Context, c *app.RequestContext) {
+	body, err := clusterToolDecodeBody(c)
+	if err != nil {
+		response.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	cluster := mapString(body, "cluster", "")
+	if cluster == "" {
+		response.Fail(c, http.StatusBadRequest, "缺少 cluster 参数")
+		return
+	}
+	tool := systemUpgradeControllerTool
+	installed, releaseStatus, err := clusterToolReleaseState(ctx, cluster, tool)
+	if err != nil {
+		response.Fail(c, http.StatusBadGateway, err.Error())
+		return
+	}
+	if installed {
+		response.OK(c, map[string]any{"cluster": cluster, "installed": true, "releaseStatus": releaseStatus, "version": tool.DefaultVersion})
+		return
+	}
+	version := mapString(body, "version", tool.DefaultVersion)
+	if !clusterToolVersionValid(version) {
+		response.Fail(c, http.StatusBadRequest, "version 格式无效")
+		return
+	}
+	if err := installClusterTool(ctx, cluster, tool, version, map[string]any{}); err != nil {
+		response.Fail(c, http.StatusBadGateway, err.Error())
+		return
+	}
+	response.OK(c, map[string]any{"cluster": cluster, "installed": true, "releaseStatus": "deployed", "version": version})
 }
 
 func clusterToolDecodeBody(c *app.RequestContext) (map[string]any, error) {

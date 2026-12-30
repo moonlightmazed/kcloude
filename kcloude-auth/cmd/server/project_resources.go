@@ -2108,7 +2108,7 @@ func queryDataRows(ctx context.Context, conn *sql.DB, table, where string, args 
 	return out, rows.Err()
 }
 
-func startRBACHTTP(h *server.Hertz) {
+func startRBACHTTP(h *server.Hertz, conn *sql.DB) {
 	h.POST("/internal/rbac/authorize", func(ctx context.Context, c *app.RequestContext) {
 		raw, err := c.Body()
 		if err != nil {
@@ -2129,6 +2129,10 @@ func startRBACHTTP(h *server.Hertz) {
 			logger.Printf("[auth] RBAC 授权评估失败: %v", err)
 			response.Fail(c, http.StatusInternalServerError, "权限评估失败")
 			return
+		}
+		if !decision.Allowed && rbac.IsSystemAccount(req.Actor) {
+			detail := fmt.Sprintf("%s %s 被拒绝: %s", req.Method, req.Path, decision.Reason)
+			insertSystemAccountAudit(ctx, conn, req.Actor, "rbac-authorize", req.Cluster, detail, "denied")
 		}
 		response.OK(c, decision)
 	})

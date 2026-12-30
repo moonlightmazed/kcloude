@@ -86,3 +86,16 @@ func TestGenericProjectPolicyGuardProtectsControllerOwnedPolicies(t *testing.T) 
 		t.Fatalf("非策略资源不应被此规则拦截: %v", err)
 	}
 }
+
+func TestGenericProtectedNamespacesCannotBeDeleted(t *testing.T) {
+	for _, name := range []string{"local", "fleet-local", "LOCAL"} {
+		if !genericProtectedNamespaceName(name) {
+			t.Errorf("%s 应受删除保护", name)
+		}
+	}
+	for _, name := range []string{"default", "kube-system", "team-a"} {
+		if genericProtectedNamespaceName(name) {
+			t.Errorf("%s 不应被命名空间删除保护拦截", name)
+		}
+	}
+}

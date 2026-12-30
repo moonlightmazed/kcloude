@@ -58,3 +58,11 @@ OrbStack 被用户删除后，本地环境迁移到 Docker Desktop（Kubernetes 
 ## 浏览器 smoke（2026-12-30）
 
 - 使用无头 Chromium 登录本地前端（admin + TOTP），依次加载 P8/P9/P10 共 12 个页面：`/provisioning/clusters`、`/provisioning/provisioned`、`/provisioning/machine-configs`、`/provisioning/templates`、`/provisioning/machines`、`/provisioning/snapshots`、`/provisioning/drivers`、`/workloads/cluster-tools`、`/network/istio-virtual-services`、`/network/istio-destination-rules`、`/config/gatekeeper-templates`、`/config/gatekeeper-constraints`；全部页面目标文本存在、无 HTTP 4xx/5xx 页面错误、无未捕获 pageerror。仅 `ProvisionedClusters` 出现一条 Ant Design `useForm` 未连接告警（不影响渲染/提交），表单交互与安装/卸载按钮未逐项点击，继续记入待验收。
+
+## 2026-12-30 本地收尾与运行时验收补充
+
+- **系统升级控制器自动安装**：`kcloude-workload` 新增 `systemUpgradeControllerTool`（chart `system-upgrade-controller` `106.0.0`，`cattle-system`）与内部安装接口；`kcloude-cluster` `upgradeKubernetesAction` 在缺 `plans.upgrade.cattle.io` CRD 时检查 Feature 后自动安装并重试，新增单测。运行时在 Docker Desktop 安装成功，`cattle-system/system-upgrade-controller` Ready 1/1、CRD 存在。
+- **Gatekeeper v1beta1 模板摘要修复**：`gatekeeperTemplateSummary` 兼容 `spec.crd.spec.names.kind` 与 `targets[].rego`（并保留旧 `spec.target` 兼容），修复前端 Constraint 表单模板类型为空的问题；新增单测并运行时验证模板列表显示 `constraints.gatekeeper.sh/K8sRequiredLabels` 等。
+- **多实例 Helm 操作队列**：`kcloude-workload` Helm 操作支持原子 `Pending -> Running` claim、心跳（2 分钟失联恢复）与 worker 标识，启动/定时恢复仅清理失联 Running 并重新入队 Pending；新增心跳单测，单实例运行时正常，双实例运行时未验收。
+- **P10 前端浏览器验收**：无头浏览器验证 Monitoring「配置」弹窗打开与字段展示、Istio VirtualService/DestinationRule 创建与删除（RowActions 删除）、Gatekeeper ConstraintTemplate 列表/创建弹窗与 Constraint 创建/删除；验证 `StatusTag`/表格无页面错误。集群工具安装/升级/卸载/删除 CRD/打开 UI 按钮未逐项点击，继续记录在 PENDING。
+- **清理**：测试期间临时安装/配置与测试资源按 PENDING 记录保留或清理；管理员凭据文件未打印。

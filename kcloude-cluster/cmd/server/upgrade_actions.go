@@ -1,10 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"time"
+
+	"kcloude/kcloude-common/config"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -194,6 +200,34 @@ func isKubernetesResourceMissing(err error) bool {
 		strings.Contains(message, "no matches for kind")
 }
 
+func installSystemUpgradeController(ctx context.Context, clusterName string) error {
+	target := strings.TrimRight(config.Get("SVC_WORKLOAD", "http://127.0.0.1:9002"), "/")
+	payload, _ := json.Marshal(map[string]any{"cluster": clusterName})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target+"/internal/workload/cluster-tools/system-upgrade-controller/install", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	middleware.ApplyInternalHeaders(req.Header, config.InternalToken(), config.JWTSecret())
+	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var envelope struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Code != 0 {
+		return fmt.Errorf("%s", envelope.Message)
+	}
+	return nil
+}
+
 func upgradeKubernetesAction(ctx context.Context, a *crud.ActionContext) (map[string]any, error) {
 	clusterName := targetName(a.Current["name"])
 	currentVersion := targetName(a.Current["kubernetesVersion"])
@@ -225,9 +259,18 @@ func upgradeKubernetesAction(ctx context.Context, a *crud.ActionContext) (map[st
 	}
 	if _, err := clients.Dynamic.Resource(upgradePlanGVR).Namespace(systemUpgradeNS).List(ctx, metav1.ListOptions{Limit: 1}); err != nil {
 		if isKubernetesResourceMissing(err) {
-			return nil, fmt.Errorf("集群未安装 system-upgrade-controller（缺少 upgrade.cattle.io/v1 Plan CRD），无法执行受控升级")
+			if !systemFeatureEnabled(ctx, "managed-system-upgrade-controller") {
+				return nil, fmt.Errorf("集群未安装 system-upgrade-controller（缺少 upgrade.cattle.io/v1 Plan CRD），且 managed-system-upgrade-controller 未开启")
+			}
+			if installErr := installSystemUpgradeController(ctx, clusterName); installErr != nil {
+				return nil, fmt.Errorf("自动安装 system-upgrade-controller 失败: %w", installErr)
+			}
+			if _, retryErr := clients.Dynamic.Resource(upgradePlanGVR).Namespace(systemUpgradeNS).List(ctx, metav1.ListOptions{Limit: 1}); retryErr != nil {
+				return nil, fmt.Errorf("system-upgrade-controller 安装后仍无法读取 upgrade.cattle.io/v1 Plan CRD: %w", retryErr)
+			}
+		} else {
+			return nil, fmt.Errorf("检查 system-upgrade-controller 失败: %w", err)
 		}
-		return nil, fmt.Errorf("检查 system-upgrade-controller 失败: %w", err)
 	}
 	if _, err := clients.Kube.CoreV1().Namespaces().Get(ctx, systemUpgradeNS, metav1.GetOptions{}); apierrors.IsNotFound(err) {
 		if _, err := clients.Kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: systemUpgradeNS}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {

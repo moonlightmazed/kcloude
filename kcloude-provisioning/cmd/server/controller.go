@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,8 @@ func (a *provisioningApp) saveReconciledCluster(ctx context.Context, id uint64, 
 			"conditions", "observedGeneration", "nodes", "readyNodes", "status", "updatedAt",
 			"upgrade", "etcdSnapshotCreate", "etcdSnapshotRestore", "rotateCertificates",
 			"rotateEncryptionKeys", "kubernetesVersion", "apiServerURL",
+			"snapshotGeneration", "restoreGeneration", "certificateRotationGeneration",
+			"encryptionKeyRotationGeneration", "lastScheduledSnapshotMinute",
 		} {
 			if value, ok := cluster[key]; ok {
 				latest[key] = value
@@ -118,6 +121,144 @@ func machineRole(pool map[string]any) string {
 	return "worker"
 }
 
+func poolMachineIndex(machine map[string]any) int {
+	if index := mapInt(machine, "poolIndex", 0); index > 0 {
+		return index
+	}
+	name := text(machine["name"])
+	if idx := strings.LastIndex(name, "-"); idx >= 0 && idx < len(name)-1 {
+		if parsed, err := strconv.Atoi(name[idx+1:]); err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
+func poolConfigMatches(machine map[string]any, provider, configName, role string) bool {
+	return text(machine["provider"]) == provider && text(machine["configName"]) == configName && text(machine["role"]) == role
+}
+
+func maxUnavailableCount(pool map[string]any, quantity int) int {
+	if quantity <= 0 {
+		return 1
+	}
+	raw := pool["maxUnavailable"]
+	if raw == nil {
+		if strategy := mapMap(pool, "rolloutStrategy"); len(strategy) > 0 {
+			raw = strategy["maxUnavailable"]
+		}
+	}
+	count := 1
+	switch typed := raw.(type) {
+	case float64:
+		count = int(typed)
+	case int:
+		count = typed
+	case int64:
+		count = int(typed)
+	case string:
+		rawText := strings.TrimSpace(typed)
+		if strings.HasSuffix(rawText, "%") {
+			percent, err := strconv.Atoi(strings.TrimSuffix(rawText, "%"))
+			if err == nil && percent > 0 {
+				count = quantity * percent / 100
+				if count < 1 {
+					count = 1
+				}
+			}
+		} else if parsed, err := strconv.Atoi(rawText); err == nil {
+			count = parsed
+		}
+	}
+	if count < 1 {
+		count = 1
+	}
+	if count > quantity {
+		count = quantity
+	}
+	return count
+}
+
+func concurrencyLimit(raw any, total int) int {
+	if total <= 0 {
+		return 1
+	}
+	count := 1
+	switch typed := raw.(type) {
+	case float64:
+		count = int(typed)
+	case int:
+		count = typed
+	case int64:
+		count = int(typed)
+	case string:
+		rawText := strings.TrimSpace(typed)
+		if strings.HasSuffix(rawText, "%") {
+			percent, err := strconv.Atoi(strings.TrimSuffix(rawText, "%"))
+			if err == nil && percent > 0 {
+				count = total * percent / 100
+				if count < 1 {
+					count = 1
+				}
+			}
+		} else if parsed, err := strconv.Atoi(rawText); err == nil {
+			count = parsed
+		}
+	}
+	if count < 1 {
+		count = 1
+	}
+	if count > total {
+		count = total
+	}
+	return count
+}
+
+func (a *provisioningApp) removePoolMachine(ctx context.Context, clusterName string, machine map[string]any, reason string) {
+	name := text(machine["name"])
+	if mapBool(machine, "drainBeforeDelete", true) {
+		nodeName := text(machine["nodeName"])
+		if nodeName == "" {
+			nodeName = name
+		}
+		if err := a.clusterNodeAction(ctx, clusterName, nodeName, "drain", map[string]any{}); err != nil {
+			a.logCluster(ctx, clusterName, "warning", fmt.Sprintf("节点 %s drain 失败: %v", nodeName, err), 1)
+		}
+	}
+	_ = a.deleteRow(ctx, "provisioning_machines", asUint64(machine["_id"]))
+	a.logCluster(ctx, clusterName, "info", fmt.Sprintf("%s，移除机器 %s", reason, name), 1)
+}
+
+func (a *provisioningApp) newPoolMachine(ctx context.Context, clusterName, poolName string, index int, pool map[string]any, provider, configName, role, name, replaces string) (map[string]any, error) {
+	record := map[string]any{
+		"cluster": clusterName, "name": name, "poolName": poolName, "poolIndex": index,
+		"role": role, "nodeName": name, "provider": provider, "configName": configName,
+		"managed": true, "drainBeforeDelete": mapBool(pool, "drainBeforeDelete", true),
+		"status": "Pending", "createdAt": nowRFC(), "updatedAt": nowRFC(),
+		"conditions": []any{
+			map[string]any{
+				"type": "CloudReady", "status": "False", "reason": "DriverPending",
+				"message": fmt.Sprintf("云驱动 %s 机器创建已实现、未真实验收", provider),
+			},
+		},
+	}
+	if replaces != "" {
+		record["replaces"] = replaces
+	}
+	if labels, ok := pool["labels"]; ok {
+		record["labels"] = labels
+	}
+	if taints, ok := pool["taints"]; ok {
+		record["taints"] = taints
+	}
+	id, err := a.insert(ctx, "provisioning_machines", name, record)
+	if err != nil {
+		return nil, err
+	}
+	record["_id"] = id
+	return record, nil
+}
+
 func (a *provisioningApp) reconcileMachinePools(ctx context.Context, clusterID uint64, cluster map[string]any) error {
 	rke := mapMap(cluster, "rkeConfig")
 	pools := mapList(rke, "machinePools")
@@ -125,78 +266,158 @@ func (a *provisioningApp) reconcileMachinePools(ctx context.Context, clusterID u
 		return nil
 	}
 	clusterName := text(cluster["name"])
+	generation := mapInt(cluster, "generation", 1)
 	existing, err := a.listClusterRows(ctx, "provisioning_machines", clusterName)
 	if err != nil {
 		return err
 	}
-	byName := map[string]map[string]any{}
+	byPool := map[string][]map[string]any{}
 	for _, machine := range existing {
-		byName[text(machine["name"])] = machine
+		if !mapBool(machine, "managed", false) {
+			continue
+		}
+		byPool[text(machine["poolName"])] = append(byPool[text(machine["poolName"])], machine)
 	}
-	desiredNames := map[string]bool{}
+	desiredPools := map[string]bool{}
 	for _, item := range pools {
 		pool := asMap(item)
 		poolName := text(pool["name"])
+		desiredPools[poolName] = true
 		quantity := mapInt(pool, "quantity", 1)
 		if quantity < 0 {
 			quantity = 0
 		}
 		provider := text(pool["provider"])
-		configName := text(pool["machineConfigName"])
+		configName := text(pool["configName"])
+		if configName == "" {
+			configName = text(pool["machineConfigName"])
+		}
 		role := machineRole(pool)
-		for index := 1; index <= quantity; index++ {
-			machineName := fmt.Sprintf("%s-%d", poolName, index)
-			desiredNames[machineName] = true
-			existingMachine := byName[machineName]
-			if existingMachine != nil {
-				configChanged := text(existingMachine["configName"]) != configName || text(existingMachine["provider"]) != provider || text(existingMachine["role"]) != role
-				if configChanged {
-					a.logCluster(ctx, clusterName, "info", fmt.Sprintf("机器池 %s 配置变更，滚动替换机器 %s", poolName, machineName), mapInt(cluster, "generation", 1))
-					_ = a.deleteRow(ctx, "provisioning_machines", asUint64(existingMachine["_id"]))
-					existingMachine = nil
-				}
-			}
-			if existingMachine != nil {
+		maxUnavailable := maxUnavailableCount(pool, quantity)
+		current := byPool[poolName]
+		slots := map[int][]map[string]any{}
+		var extra []map[string]any
+		for _, machine := range current {
+			index := poolMachineIndex(machine)
+			if index < 1 || index > quantity {
+				extra = append(extra, machine)
 				continue
 			}
-			record := map[string]any{
-				"cluster": clusterName, "name": machineName, "poolName": poolName, "poolIndex": index,
-				"role": role, "nodeName": machineName, "provider": provider, "configName": configName,
-				"managed": true, "drainBeforeDelete": mapBool(pool, "drainBeforeDelete", true),
-				"status": "Pending", "createdAt": nowRFC(), "updatedAt": nowRFC(),
-				"conditions": []any{
-					map[string]any{
-						"type": "CloudReady", "status": "False", "reason": "DriverPending",
-						"message": fmt.Sprintf("云驱动 %s 机器创建已实现、未真实验收", provider),
-					},
-				},
+			slots[index] = append(slots[index], machine)
+		}
+		for _, machine := range extra {
+			a.removePoolMachine(ctx, clusterName, machine, fmt.Sprintf("机器池 %s 缩容/索引越界", poolName))
+		}
+		pendingReplacements := 0
+		for index := 1; index <= quantity; index++ {
+			slot := slots[index]
+			var desired, replacement map[string]any
+			var stale []map[string]any
+			for _, machine := range slot {
+				if poolConfigMatches(machine, provider, configName, role) {
+					if desired == nil {
+						desired = machine
+					} else if !machineActive(desired) && machineActive(machine) {
+						stale = append(stale, desired)
+						desired = machine
+					} else {
+						stale = append(stale, machine)
+					}
+					continue
+				}
+				if text(machine["replaces"]) != "" {
+					replacement = machine
+				}
+				stale = append(stale, machine)
 			}
-			if labels, ok := pool["labels"]; ok {
-				record["labels"] = labels
+			if desired != nil {
+				desiredActive := machineActive(desired)
+				waitingOld := false
+				for _, machine := range stale {
+					if text(machine["replaces"]) != "" && !desiredActive {
+						continue
+					}
+					if machineActive(machine) && !desiredActive {
+						waitingOld = true
+						continue
+					}
+					a.removePoolMachine(ctx, clusterName, machine, fmt.Sprintf("机器池 %s 旧配置机器清理", poolName))
+				}
+				if !desiredActive && waitingOld {
+					pendingReplacements++
+				}
+				continue
 			}
-			if taints, ok := pool["taints"]; ok {
-				record["taints"] = taints
+			if len(slot) == 0 {
+				name := fmt.Sprintf("%s-%d", poolName, index)
+				if _, err := a.newPoolMachine(ctx, clusterName, poolName, index, pool, provider, configName, role, name, ""); err != nil {
+					return err
+				}
+				a.logCluster(ctx, clusterName, "info", fmt.Sprintf("为机器池 %s 创建机器记录 %s（%s）", poolName, name, provider), generation)
+				continue
 			}
-			if _, err := a.insert(ctx, "provisioning_machines", machineName, record); err != nil {
+			// 槽位中没有匹配新配置的机器：按 maxUnavailable 先增后减
+			var activeOld []map[string]any
+			for _, machine := range slot {
+				if machineActive(machine) {
+					activeOld = append(activeOld, machine)
+				}
+			}
+			if replacement != nil {
+				if machineActive(replacement) {
+					for _, machine := range stale {
+						if text(machine["_id"]) == text(replacement["_id"]) {
+							continue
+						}
+						a.removePoolMachine(ctx, clusterName, machine, fmt.Sprintf("机器池 %s 滚动替换完成", poolName))
+					}
+				} else {
+					pendingReplacements++
+				}
+				continue
+			}
+			if len(activeOld) == 0 {
+				// 旧机器尚未就绪，直接重建
+				for _, machine := range stale {
+					a.removePoolMachine(ctx, clusterName, machine, fmt.Sprintf("机器池 %s 重建未就绪机器", poolName))
+				}
+				name := fmt.Sprintf("%s-%d", poolName, index)
+				if _, err := a.newPoolMachine(ctx, clusterName, poolName, index, pool, provider, configName, role, name, ""); err != nil {
+					return err
+				}
+				a.logCluster(ctx, clusterName, "info", fmt.Sprintf("为机器池 %s 创建机器记录 %s（%s）", poolName, name, provider), generation)
+				continue
+			}
+			if pendingReplacements >= maxUnavailable {
+				continue
+			}
+			oldName := text(stale[0]["name"])
+			name := fmt.Sprintf("%s-%d-r%d", poolName, index, generation)
+			existingReplacement := false
+			for _, machine := range slot {
+				if text(machine["name"]) == name {
+					existingReplacement = true
+					break
+				}
+			}
+			if existingReplacement {
+				pendingReplacements++
+				continue
+			}
+			if _, err := a.newPoolMachine(ctx, clusterName, poolName, index, pool, provider, configName, role, name, oldName); err != nil {
 				return err
 			}
-			a.logCluster(ctx, clusterName, "info", fmt.Sprintf("为机器池 %s 创建机器记录 %s（%s）", poolName, machineName, provider), mapInt(cluster, "generation", 1))
+			pendingReplacements++
+			a.logCluster(ctx, clusterName, "info", fmt.Sprintf("机器池 %s 配置变更，创建替换机器 %s 等待替换 %s", poolName, name, oldName), generation)
 		}
 	}
-	for _, machine := range existing {
-		name := text(machine["name"])
-		if desiredNames[name] {
+	for poolName, machines := range byPool {
+		if desiredPools[poolName] {
 			continue
 		}
-		if mapBool(machine, "drainBeforeDelete", true) {
-			nodeName := text(machine["nodeName"])
-			if nodeName == "" {
-				nodeName = name
-			}
-			_ = a.clusterNodeAction(ctx, clusterName, nodeName, "drain", map[string]any{})
+		for _, machine := range machines {
+			a.removePoolMachine(ctx, clusterName, machine, fmt.Sprintf("机器池 %s 已移除", poolName))
 		}
-		_ = a.deleteRow(ctx, "provisioning_machines", asUint64(machine["_id"]))
-		a.logCluster(ctx, clusterName, "info", fmt.Sprintf("机器池缩容，移除机器 %s", name), mapInt(cluster, "generation", 1))
 	}
 	return nil
 }
@@ -218,6 +439,132 @@ func conditionMap(conditions []any) map[string]map[string]any {
 		}
 	}
 	return out
+}
+
+func upgradeTargetsForMachines(machines []map[string]any, strategy map[string]any, target, fromVersion string) map[string]string {
+	result := map[string]string{}
+	var servers, workers []map[string]any
+	for _, machine := range machines {
+		if text(machine["role"]) == "server" {
+			servers = append(servers, machine)
+		} else {
+			workers = append(workers, machine)
+		}
+	}
+	currentVersion := func(machine map[string]any) string {
+		if version := strings.TrimSpace(text(machine["version"])); version != "" {
+			return version
+		}
+		if version := strings.TrimSpace(fromVersion); version != "" {
+			return version
+		}
+		return target
+	}
+	assignGroup := func(group []map[string]any, rawLimit any) bool {
+		var pending []map[string]any
+		for _, machine := range group {
+			if currentVersion(machine) != target {
+				pending = append(pending, machine)
+			}
+		}
+		if len(pending) == 0 {
+			for _, machine := range group {
+				result[text(machine["name"])] = target
+			}
+			return false
+		}
+		limit := concurrencyLimit(rawLimit, len(group))
+		selected := map[string]bool{}
+		for _, machine := range pending {
+			if len(selected) >= limit {
+				break
+			}
+			if !machineActive(machine) && len(selected) > 0 {
+				continue
+			}
+			selected[text(machine["name"])] = true
+		}
+		for _, machine := range group {
+			name := text(machine["name"])
+			if selected[name] || currentVersion(machine) == target {
+				result[name] = target
+			} else {
+				result[name] = currentVersion(machine)
+			}
+		}
+		return true
+	}
+	if assignGroup(servers, strategy["controlPlaneConcurrency"]) {
+		for _, machine := range workers {
+			result[text(machine["name"])] = currentVersion(machine)
+		}
+		return result
+	}
+	assignGroup(workers, strategy["workerConcurrency"])
+	return result
+}
+
+func (a *provisioningApp) stageUpgrade(ctx context.Context, cluster map[string]any, machines []map[string]any) {
+	upgrade := mapMap(cluster, "upgrade")
+	if len(upgrade) == 0 || text(upgrade["status"]) == "Completed" {
+		return
+	}
+	target := text(upgrade["toVersion"])
+	if target == "" {
+		target = text(cluster["kubernetesVersion"])
+	}
+	fromVersion := text(upgrade["fromVersion"])
+	strategy := mapMap(mapMap(cluster, "rkeConfig"), "upgradeStrategy")
+	if len(strategy) == 0 {
+		strategy = mapMap(cluster, "upgradeStrategy")
+	}
+	targets := upgradeTargetsForMachines(machines, strategy, target, fromVersion)
+	clusterName := text(cluster["name"])
+	for _, machine := range machines {
+		name := text(machine["name"])
+		assigned, ok := targets[name]
+		if !ok {
+			continue
+		}
+		changed := false
+		if text(machine["upgradeTargetVersion"]) != assigned {
+			machine["upgradeTargetVersion"] = assigned
+			changed = true
+		}
+		selected := assigned == target && text(machine["version"]) != target
+		drainOptions := mapMap(strategy, "workerDrainOptions")
+		if text(machine["role"]) == "server" {
+			drainOptions = mapMap(strategy, "controlPlaneDrainOptions")
+		}
+		if selected && mapBool(drainOptions, "enabled", false) && !mapBool(machine, "upgradeDrained", false) {
+			nodeName := text(machine["nodeName"])
+			if nodeName == "" {
+				nodeName = name
+			}
+			if err := a.clusterNodeAction(ctx, clusterName, nodeName, "drain", map[string]any{}); err != nil {
+				a.logCluster(ctx, clusterName, "warning", fmt.Sprintf("升级前 drain 节点 %s 失败: %v", nodeName, err), mapInt(cluster, "generation", 1))
+			}
+			machine["upgradeDrained"] = true
+			changed = true
+		}
+		if !selected && text(machine["version"]) == target && mapBool(machine, "upgradeDrained", false) {
+			nodeName := text(machine["nodeName"])
+			if nodeName == "" {
+				nodeName = name
+			}
+			if err := a.clusterNodeAction(ctx, clusterName, nodeName, "uncordon", map[string]any{}); err != nil {
+				a.logCluster(ctx, clusterName, "warning", fmt.Sprintf("升级后 uncordon 节点 %s 失败: %v", nodeName, err), mapInt(cluster, "generation", 1))
+			}
+			delete(machine, "upgradeDrained")
+			changed = true
+		}
+		if changed {
+			machine["updatedAt"] = nowRFC()
+			if err := a.update(ctx, "provisioning_machines", asUint64(machine["_id"]), name, machine); err != nil {
+				a.logCluster(ctx, clusterName, "warning", fmt.Sprintf("更新机器 %s 升级目标失败: %v", name, err), mapInt(cluster, "generation", 1))
+			}
+		}
+	}
 }
 
 func (a *provisioningApp) reconcileCluster(ctx context.Context, id uint64) error {
@@ -242,6 +589,9 @@ func (a *provisioningApp) reconcileCluster(ctx context.Context, id uint64) error
 	if err != nil {
 		return err
 	}
+	a.stageUpgrade(ctx, cluster, machines)
+	a.maybeScheduleEtcdSnapshot(ctx, cluster)
+	a.pruneEtcdSnapshots(ctx, cluster)
 	if _, err := a.syncNodePlans(ctx, cluster, machines); err != nil {
 		a.logCluster(ctx, name, "warning", "生成节点 Plan 失败: "+err.Error(), mapInt(cluster, "generation", 1))
 	}
@@ -507,9 +857,9 @@ func (a *provisioningApp) nodeRegister(ctx context.Context, c *app.RequestContex
 	a.logCluster(ctx, clusterName, "info", fmt.Sprintf("节点 %s 注册（role=%s）", nodeName, role), mapInt(cluster, "generation", 1))
 	machines, _ = a.listClusterRows(ctx, "provisioning_machines", clusterName)
 	_, _ = a.syncNodePlans(ctx, cluster, machines)
-	_, planRecord, _ := a.loadByField(ctx, "provisioning_node_plans", "nodeName", nodeName)
+	_, planRecord, _ := a.findNodePlan(ctx, clusterName, nodeName)
 	var plan any
-	if planRecord != nil && text(planRecord["cluster"]) == clusterName {
+	if planRecord != nil {
 		plan = planRecord["plan"]
 	} else if plan, err = a.buildNodePlan(ctx, cluster, existing, machines); err != nil {
 		writeError(c, err)
@@ -559,11 +909,11 @@ func (a *provisioningApp) nodePlan(ctx context.Context, c *app.RequestContext) {
 		writeError(c, err)
 		return
 	}
-	_, planRecord, err := a.loadByField(ctx, "provisioning_node_plans", "nodeName", text(machine["nodeName"]))
-	if err != nil || planRecord == nil || text(planRecord["cluster"]) != clusterName {
+	_, planRecord, err := a.findNodePlan(ctx, clusterName, text(machine["nodeName"]))
+	if err != nil || planRecord == nil {
 		machines, _ := a.listClusterRows(ctx, "provisioning_machines", clusterName)
 		_, _ = a.syncNodePlans(ctx, cluster, machines)
-		_, planRecord, _ = a.loadByField(ctx, "provisioning_node_plans", "nodeName", text(machine["nodeName"]))
+		_, planRecord, _ = a.findNodePlan(ctx, clusterName, text(machine["nodeName"]))
 	}
 	if planRecord == nil {
 		plan, err := a.buildNodePlan(ctx, cluster, machine, []map[string]any{machine})
@@ -649,8 +999,8 @@ func (a *provisioningApp) nodePlanStatus(ctx context.Context, c *app.RequestCont
 		writeError(c, err)
 		return
 	}
-	planID, planRecord, err := a.loadByField(ctx, "provisioning_node_plans", "nodeName", nodeName)
-	if err == nil && planRecord != nil && text(planRecord["cluster"]) == clusterName {
+	planID, planRecord, err := a.findNodePlan(ctx, clusterName, nodeName)
+	if err == nil && planRecord != nil {
 		planRecord["appliedGeneration"] = appliedGeneration
 		planRecord["status"] = status
 		if conditions := asList(body["conditions"]); len(conditions) > 0 {

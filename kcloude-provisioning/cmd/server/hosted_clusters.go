@@ -996,6 +996,14 @@ func (a *provisioningApp) reconcileHostedCluster(ctx context.Context, id uint64)
 		if !hostedDue(text(op["nextRetryAt"])) {
 			return nil
 		}
+		claimed, claimErr := a.claimHostedOperation(ctx, id)
+		if claimErr != nil {
+			return claimErr
+		}
+		if !claimed {
+			return nil
+		}
+		defer a.releaseHostedOperationClaim(ctx, id)
 		name := text(record["name"])
 		creds, credErr := a.decryptHostedCredential(ctx, record)
 		if credErr != nil {
@@ -1042,6 +1050,33 @@ func (a *provisioningApp) reconcileHostedCluster(ctx context.Context, id uint64)
 		_, _ = a.refreshHostedClusterState(ctx, id, false)
 	}
 	return nil
+}
+
+func (a *provisioningApp) claimHostedOperation(ctx context.Context, id uint64) (bool, error) {
+	now := time.Now().UTC()
+	stale := now.Add(-2 * time.Minute).Format(time.RFC3339)
+	res, err := a.db.ExecContext(ctx,
+		"UPDATE `provisioning_clusters` SET data = JSON_SET(data, '$.operation.claimedBy', ?, '$.operation.claimedAt', ?) "+
+			"WHERE id = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.operation.status')) IN ('Pending', 'InProgress') "+
+			"AND (JSON_UNQUOTE(JSON_EXTRACT(data, '$.operation.claimedBy')) IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.operation.claimedBy')) = '' OR JSON_UNQUOTE(JSON_EXTRACT(data, '$.operation.claimedAt')) < ?)",
+		hostedOperationWorkerID(), now.Format(time.RFC3339), id, stale)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	return affected > 0, nil
+}
+
+func (a *provisioningApp) releaseHostedOperationClaim(ctx context.Context, id uint64) {
+	_, _ = a.db.ExecContext(ctx,
+		"UPDATE `provisioning_clusters` SET data = JSON_SET(data, '$.operation.claimedBy', '', '$.operation.claimedAt', '') WHERE id = ? AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.operation.claimedBy')) = ?",
+		id, hostedOperationWorkerID())
+}
+
+var hostedOperationWorkerIDValue = fmt.Sprintf("provisioning-%d-%d", os.Getpid(), time.Now().UnixNano())
+
+func hostedOperationWorkerID() string {
+	return hostedOperationWorkerIDValue
 }
 
 func (a *provisioningApp) claimHostedRefresh(ctx context.Context, id uint64) (bool, error) {

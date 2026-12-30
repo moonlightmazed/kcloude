@@ -480,6 +480,17 @@ func start(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 		response.OK(c, map[string]any{"name": name, "testedAt": crud.Now(), "channels": channels})
 	})
 
+	h.GET("/api/system/settings-public", func(ctx context.Context, c *app.RequestContext) {
+		keys := []string{"platformName", "ui-brand", "ui-pl", "ui-logo-light", "ui-logo-dark", "ui-banners", "ui-banner-header", "ui-banner-footer", "ui-login-consent", "ui-custom-links", "ui-theme", "ui-offline-preferred"}
+		out := map[string]any{}
+		for _, key := range keys {
+			_, data, err := settingData(ctx, conn, key)
+			if err == nil && data != nil {
+				out[key] = data["value"]
+			}
+		}
+		response.OK(c, out)
+	})
 	h.GET("/api/system/settings-registry", func(ctx context.Context, c *app.RequestContext) {
 		response.OK(c, map[string]any{"items": settingSpecList(), "total": len(settingSpecList())})
 	})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"kcloude/kcloude-common/middleware"
 )
@@ -99,5 +100,20 @@ func TestHelmOperationHistoryIsImmutable(t *testing.T) {
 	}
 	if err := helmOperationBeforeDelete(context.Background(), map[string]any{}); err == nil {
 		t.Fatal("Helm operations must not be deleted through generic API")
+	}
+}
+
+func TestHelmOperationHeartbeatStale(t *testing.T) {
+	if !helmOperationHeartbeatStale("") {
+		t.Fatal("空心跳应视为失联")
+	}
+	if !helmOperationHeartbeatStale(time.Now().Add(-3 * time.Minute).Format(time.RFC3339)) {
+		t.Fatal("超过 2 分钟心跳应视为失联")
+	}
+	if helmOperationHeartbeatStale(time.Now().Format(time.RFC3339)) {
+		t.Fatal("新鲜心跳不应视为失联")
+	}
+	if helmOperationHeartbeatStale(time.Now().Format("2006-01-02 15:04:05")) {
+		t.Fatal("crud.Now 格式的新鲜心跳不应视为失联")
 	}
 }

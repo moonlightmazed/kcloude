@@ -78,6 +78,22 @@ func insertProjectInternalAudit(ctx context.Context, conn *sql.DB, actor, action
 	cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0).Bump(ctx, "kcloudde:crud:security_audit_logs:ver")
 }
 
+func insertSystemAccountAudit(ctx context.Context, conn *sql.DB, actor, action, cluster, detail, result string) {
+	now := time.Now()
+	name := fmt.Sprintf("audit-%d", now.UnixNano())
+	entry := map[string]any{
+		"id": name, "actor": actor, "user": actor, "action": action, "resource": "systemaccount",
+		"cluster": cluster, "detail": detail, "result": result,
+		"time": now.Format("2006-01-02 15:04:05"),
+	}
+	raw, _ := json.Marshal(entry)
+	if _, err := conn.ExecContext(ctx, "INSERT INTO `security_audit_logs` (name, data) VALUES (?, ?)", name, raw); err != nil {
+		logger.Printf("[auth] 写入系统账号审计失败: %v", err)
+		return
+	}
+	cache.New(config.Get("REDIS_ADDR", ""), config.Get("REDIS_PASSWORD", ""), 0).Bump(ctx, "kcloudde:crud:security_audit_logs:ver")
+}
+
 func registerProjectInternalRoutes(h *server.Hertz, conn *sql.DB) {
 	h.GET("/internal/projects/:id", func(ctx context.Context, c *app.RequestContext) {
 		id, ok := parseProjectInternalID(c)
