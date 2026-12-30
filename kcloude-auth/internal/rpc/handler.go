@@ -247,6 +247,9 @@ func (h *Handler) effectiveStatus(ctx context.Context, user map[string]any, mfaE
 	if status != "Active" {
 		return status
 	}
+	if strings.EqualFold(strings.TrimSpace(asString(user["username"])), "guest") {
+		return status
+	}
 	if !mfaEnabled && h.mfaEnforcedCached(ctx) {
 		return auth.StatusMFARequired
 	}

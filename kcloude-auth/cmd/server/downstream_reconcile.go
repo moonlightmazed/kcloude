@@ -43,6 +43,9 @@ func reconcileDownstreamState(ctx context.Context, conn *sql.DB) error {
 	if err := reconcilePlatformAdminBindings(ctx, conn); err != nil {
 		logger.Printf("[auth] 同步平台管理员下游绑定失败: %v", err)
 	}
+	if err := reconcileGuestBindings(ctx); err != nil {
+		logger.Printf("[auth] 同步游客下游绑定失败: %v", err)
+	}
 	if err := reconcileDefaultProjects(ctx, conn); err != nil {
 		return err
 	}
@@ -476,6 +479,48 @@ func platformAdminUsernames(ctx context.Context, conn *sql.DB) ([]string, error)
 		out = append(out, u)
 	}
 	return out, nil
+}
+
+func reconcileGuestBindings(ctx context.Context) error {
+	clusters, err := fetchClusterNames(ctx)
+	if err != nil {
+		return err
+	}
+	subject := rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "guest"}
+	for _, cluster := range clusters {
+		clients, err := kubeutil.ClientsForCluster(ctx, cluster)
+		if err != nil {
+			continue
+		}
+		if err := ensureClusterRole(ctx, clients.Kube, guestClusterRole); err != nil {
+			logger.Printf("[auth] 准备集群 %s 游客 ClusterRole 失败: %v", cluster, err)
+			continue
+		}
+		existing, err := clients.Kube.RbacV1().ClusterRoleBindings().Get(ctx, "kcloude-guest", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			binding := &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "kcloude-guest", Labels: map[string]string{downstreamManagedLabel: "true"}},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: guestClusterRole},
+				Subjects:   []rbacv1.Subject{subject},
+			}
+			if _, err := clients.Kube.RbacV1().ClusterRoleBindings().Create(ctx, binding, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+				logger.Printf("[auth] 创建集群 %s 游客绑定失败: %v", cluster, err)
+			}
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if len(existing.Subjects) == 1 && existing.Subjects[0] == subject && existing.RoleRef.Name == guestClusterRole {
+			continue
+		}
+		existing.Subjects = []rbacv1.Subject{subject}
+		existing.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: guestClusterRole}
+		if _, err := clients.Kube.RbacV1().ClusterRoleBindings().Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+			logger.Printf("[auth] 更新集群 %s 游客绑定失败: %v", cluster, err)
+		}
+	}
+	return nil
 }
 
 func reconcilePlatformAdminBindings(ctx context.Context, conn *sql.DB) error {

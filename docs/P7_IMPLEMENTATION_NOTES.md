@@ -57,3 +57,10 @@
 - **默认值一致性**：核对 `auditRetention` 默认 `365 天`、`mfa` 默认 `true` 前后端一致；`license` 使用独立 `/api/system/license` 接口与前端默认「未配置」一致。
 - **决策**：工作负载 `terminal` 旧动作名保留为兼容别名（前端已使用 `exec`/`execTicket`），不彻底下线。
 - **浏览器 smoke 修复**：发现并修复 `/provisioning/provisioned` 表格直接把 `status` 对象渲染到 `StatusTag` 导致 React 崩溃的问题（新增 `statusText()` 归一化 `phase/status`）。
+
+## 2026-12-31 游客体验账号
+
+- 新增内置游客账号 `guest`（密码 `admin12345`，登录页明文展示），内置全局角色 `guest`：可查看全部资源、创建业务资源；`Authorize` 对游客强制仅允许 `get/list/watch/create`，拒绝 update/delete 及个人资料/MFA/密码写入，允许退出登录；`EffectiveIdentity` 对游客返回集群范围 `全部`；系统强制 MFA 对游客豁免，游客可直接登录。
+- 下游 Kubernetes 同步 `kcloude-guest` ClusterRole 与 ClusterRoleBinding：全部资源只读，仅允许创建业务资源（Deployments/StatefulSets/DaemonSets/Jobs/CronJobs/Pods/Services/Ingress/NetworkPolicy/ConfigMap/Secret/PVC/PV/StorageClass/VolumeSnapshot/ServiceMonitor/PodMonitor/PrometheusRule/Istio/Gatekeeper 等），不包含 update/delete/RBAC 写权限。
+- 登录页底部展示游客账号密码与「填入游客账号」按钮；游客登录后显示完整菜单（含用户与角色、系统设置），便于展示全部功能。
+- 验收：API 游客登录无需 OTP；`GET` 概览/集群/工作负载/设置/用户/全局角色/供给集群等返回 200；游客创建 ConfigMap 返回 201；更新/删除 ConfigMap、修改个人资料、修改系统设置、创建用户均返回 403；退出登录 200；浏览器验证登录页提示、填入登录、完整菜单与页面加载通过，测试 ConfigMap 已清理。

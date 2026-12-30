@@ -27,6 +27,7 @@ const (
 	nodesManageClusterRole          = "kcloude-nodes-manage"
 	nodesViewClusterRole            = "kcloude-nodes-view"
 	clusterMemberLoggingClusterRole = "kcloude-cluster-member-logging"
+	guestClusterRole                = "kcloude-guest"
 )
 
 func customClusterRoleRules(roleName string) ([]rbacv1.PolicyRule, bool) {
@@ -64,6 +65,22 @@ func customClusterRoleRules(roleName string) ([]rbacv1.PolicyRule, bool) {
 				Resources: []string{"loggings", "flows", "outputs", "clusterflows", "clusteroutputs"},
 				Verbs:     []string{"get", "list", "watch"},
 			},
+		}, true
+	case guestClusterRole:
+		return []rbacv1.PolicyRule{
+			{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"get", "list", "watch"}},
+			{APIGroups: []string{""}, Resources: []string{"pods", "services", "configmaps", "secrets", "persistentvolumeclaims", "serviceaccounts", "resourcequotas", "namespaces"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"apps"}, Resources: []string{"deployments", "statefulsets", "daemonsets", "replicasets"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"batch"}, Resources: []string{"jobs", "cronjobs"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingresses", "networkpolicies"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"autoscaling"}, Resources: []string{"horizontalpodautoscalers"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"snapshot.storage.k8s.io"}, Resources: []string{"volumesnapshots", "volumesnapshotclasses"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"monitoring.coreos.com"}, Resources: []string{"servicemonitors", "podmonitors", "prometheusrules", "alertmanagerconfigs", "alertmanagersilences"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"networking.istio.io"}, Resources: []string{"virtualservices", "destinationrules"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"logging.banzaicloud.io"}, Resources: []string{"flows", "outputs", "clusterflows", "clusteroutputs"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"templates.gatekeeper.sh"}, Resources: []string{"constrainttemplates"}, Verbs: []string{"create"}},
+			{APIGroups: []string{"constraints.gatekeeper.sh"}, Resources: []string{"*"}, Verbs: []string{"create"}},
 		}, true
 	default:
 		return nil, false

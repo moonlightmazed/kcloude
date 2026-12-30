@@ -117,6 +117,12 @@ func migrateLegacyBindings(ctx context.Context, conn *sql.DB) error {
 			}
 			continue
 		}
+		if containsFold(u.roles, "guest") {
+			if err := upsertGlobalBinding(ctx, conn, "guest", u.username, ""); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := upsertGlobalBinding(ctx, conn, "user", u.username, ""); err != nil {
 			return err
 		}
@@ -509,7 +515,14 @@ func EffectiveIdentity(ctx context.Context, conn *sql.DB, username string, legac
 		}
 	}
 	result.Roles = dedupe(result.Roles)
-	if result.Admin {
+	guestRole := false
+	for _, role := range result.Roles {
+		if strings.EqualFold(role, "guest") {
+			guestRole = true
+			break
+		}
+	}
+	if result.Admin || guestRole {
 		result.Clusters = "全部"
 	} else if len(clusters) == 0 {
 		result.Clusters = "-"

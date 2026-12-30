@@ -28,6 +28,17 @@ func Authorize(ctx context.Context, conn *sql.DB, req AuthorizeRequest) (decisio
 		decision.Reason = "无法识别的 API 权限"
 		return decision, nil
 	}
+	if IsGuestActor(req.Actor) {
+		if perm.Scope == ScopeSelf {
+			if !guestSelfRequestAllowed(req.Method, req.Path) {
+				decision.Reason = "游客账号不能修改个人账号设置"
+				return decision, nil
+			}
+		} else if !guestVerbAllowed(perm.Verb) {
+			decision.Reason = "游客账号只允许查看和添加，不能修改或删除"
+			return decision, nil
+		}
+	}
 	if IsSystemAccount(req.Actor) {
 		if allowed, reason := systemAccountActionAllowed(req.Path, perm); !allowed {
 			decision.Reason = reason

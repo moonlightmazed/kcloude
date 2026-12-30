@@ -206,9 +206,11 @@ export default function AppLayout() {
 
   const items = useMemo(() => {
     const out = []
-    const isAdmin = (user?.roles || []).some((r) => ['admin', 'platform-admin'].includes(String(r).toLowerCase()))
+    const roleNames = (user?.roles || []).map((r) => String(r).toLowerCase())
+    const isAdmin = roleNames.some((r) => ['admin', 'platform-admin'].includes(r))
+    const isGuest = roleNames.includes('guest')
     const hiddenForRole = new Set()
-    if (!isAdmin) {
+    if (!isAdmin && !isGuest) {
       hiddenForRole.add('/settings')
       hiddenForRole.add('/security/users')
       hiddenForRole.add('/security/tenants')
@@ -347,7 +349,7 @@ export default function AppLayout() {
               menu={{
                 items: [
                   { key: 'profile', icon: <UserOutlined />, label: '个人中心' },
-                  ...((user?.roles || []).some((r) => ['admin', 'platform-admin'].includes(String(r).toLowerCase())) ? [{ key: 'settings', icon: <SettingOutlined />, label: '系统设置' }] : []),
+                  ...((user?.roles || []).some((r) => ['admin', 'platform-admin', 'guest'].includes(String(r).toLowerCase())) ? [{ key: 'settings', icon: <SettingOutlined />, label: '系统设置' }] : []),
                   { type: 'divider' },
                   { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
                 ],

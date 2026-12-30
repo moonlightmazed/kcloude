@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -114,6 +115,33 @@ func ensureBootstrapAdmin(ctx context.Context, conn *sql.DB) error {
 		logger.Printf("[security] 已使用 ADMIN_PASSWORD 初始化管理员账号 admin")
 	}
 	return nil
+}
+
+func ensureGuestAccount(ctx context.Context, conn *sql.DB) error {
+	var raw []byte
+	err := conn.QueryRowContext(ctx,
+		"SELECT data FROM `security_users` WHERE JSON_UNQUOTE(JSON_EXTRACT(data, '$.username')) = 'guest' ORDER BY id LIMIT 1",
+	).Scan(&raw)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		hash, hashErr := bcrypt.GenerateFromPassword([]byte("admin12345"), bcrypt.DefaultCost)
+		if hashErr != nil {
+			return hashErr
+		}
+		data := map[string]any{
+			"username": "guest", "name": "游客账号", "email": "guest@example.com",
+			"roles": []string{"guest"}, "status": "Active", "clusters": "全部",
+			"mfa": false, "passwordHash": string(hash), "tokenVersion": 0,
+		}
+		encoded, _ := json.Marshal(data)
+		if _, err := conn.ExecContext(ctx, "INSERT INTO `security_users` (name, data) VALUES (?, ?)", "guest", encoded); err != nil {
+			return err
+		}
+		logger.Printf("[security] 已初始化游客体验账号 guest")
+	}
+	return rbac.EnsureGlobalBinding(ctx, conn, "guest", "guest", "")
 }
 
 // 安全模块：用户、角色、租户、审计日志、安全检查（HTTP 端口 9006），
@@ -752,6 +780,9 @@ func startRPC(h *server.Hertz, _ *crud.Registry, conn *sql.DB) error {
 	}
 	if err := rbac.Install(context.Background(), conn); err != nil {
 		return fmt.Errorf("初始化 RBAC 内置角色与兼容绑定失败: %w", err)
+	}
+	if err := ensureGuestAccount(context.Background(), conn); err != nil {
+		return fmt.Errorf("初始化游客体验账号失败: %w", err)
 	}
 	if err := ensureBindingCleanupTaskSchema(context.Background(), conn); err != nil {
 		return fmt.Errorf("初始化 RBAC 清理任务表失败: %w", err)

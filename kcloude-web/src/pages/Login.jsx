@@ -15,6 +15,7 @@ export default function Login() {
   const [ldapLoading, setLdapLoading] = useState(false)
   const [ldapForm] = Form.useForm()
   const [brand, setBrand] = useState({ name: 'KubeMan', sub: 'Kubernetes 管理平台', logo: '', banner: '', consent: '' })
+  const [form] = Form.useForm()
 
   useEffect(() => {
     const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''))
@@ -122,7 +123,7 @@ export default function Login() {
             <div className="muted" style={{ fontSize: 12 }}>{brand.sub}</div>
           </div>
         </div>
-        <Form layout="vertical" onFinish={onFinish} initialValues={{ username: 'admin', password: '' }} requiredMark={false}>
+        <Form form={form} layout="vertical" onFinish={onFinish} initialValues={{ username: 'admin', password: '' }} requiredMark={false}>
           <Form.Item label="用户名" name="username" rules={[{ required: true, message: '请输入用户名' }]}>
             <Input prefix={<UserOutlined />} placeholder="请输入用户名" size="large" autoComplete="username" />
           </Form.Item>
@@ -154,6 +155,30 @@ export default function Login() {
             首次启动请从安全服务日志获取 admin 一次性随机密码
           </div>
         )}
+        <div
+          style={{
+            marginTop: 18,
+            padding: '10px 12px',
+            borderRadius: 8,
+            border: '1px dashed #d9d9d9',
+            background: '#fafafa',
+            fontSize: 12,
+            lineHeight: 1.8,
+            color: '#555',
+          }}
+        >
+          <div style={{ fontWeight: 600, marginBottom: 2 }}>游客体验账号（可查看与添加，不可修改或删除）</div>
+          <div>
+            用户名：<code>guest</code>　密码：<code>admin12345</code>
+          </div>
+          <Button
+            size="small"
+            style={{ marginTop: 4 }}
+            onClick={() => form.setFieldsValue({ username: 'guest', password: 'admin12345', otp: '' })}
+          >
+            填入游客账号
+          </Button>
+        </div>
       </div>
       <Modal title="LDAP / AD 登录" open={ldapOpen} onCancel={() => setLdapOpen(false)} onOk={submitLdap} confirmLoading={ldapLoading} okText="登录" cancelText="取消" destroyOnClose>
         <Form form={ldapForm} layout="vertical" style={{ marginTop: 12 }}>

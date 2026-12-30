@@ -70,6 +70,16 @@ func DefaultGlobalRoles() []GlobalRole {
 			Builtin:     true,
 		},
 		{
+			Name:        "guest",
+			DisplayName: "Guest",
+			Description: "游客：可查看全部功能并创建业务资源，不可修改或删除",
+			Rules: []Rule{
+				ruleFor([]string{"*"}, readVerbs),
+				ruleFor(guestCreateResources, []string{"create"}),
+			},
+			Builtin: true,
+		},
+		{
 			Name:        "user",
 			DisplayName: "User",
 			Description: "Rancher 基础用户角色",

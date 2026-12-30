@@ -19,3 +19,28 @@ func TestDownstreamSubjectForBindingSupportsServiceAccount(t *testing.T) {
 		t.Fatalf("user subject = %#v, err=%v", subject, err)
 	}
 }
+
+func TestGuestClusterRoleRulesReadAndCreateOnly(t *testing.T) {
+	rules, ok := customClusterRoleRules(guestClusterRole)
+	if !ok || len(rules) == 0 {
+		t.Fatal("缺少 kcloude-guest 下游 ClusterRole 规则")
+	}
+	hasRead := false
+	hasCreateDeployment := false
+	for _, rule := range rules {
+		for _, verb := range rule.Verbs {
+			if verb == "update" || verb == "delete" || verb == "*" {
+				t.Fatalf("游客下游 ClusterRole 不应包含 %s 权限: %#v", verb, rule)
+			}
+			if verb == "get" || verb == "list" || verb == "watch" {
+				hasRead = true
+			}
+			if verb == "create" && containsString(rule.Resources, "deployments") {
+				hasCreateDeployment = true
+			}
+		}
+	}
+	if !hasRead || !hasCreateDeployment {
+		t.Fatalf("游客下游 ClusterRole 缺少读取或创建业务资源权限: %#v", rules)
+	}
+}
