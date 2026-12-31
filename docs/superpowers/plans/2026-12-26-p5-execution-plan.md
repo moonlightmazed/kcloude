@@ -23,7 +23,7 @@
 | R5 | Dashboard 的 Receiver 表单只支持 email / slack / webhook / pagerduty / opsgenie；webhook 额外提供 MS Teams、阿里云短信两个预设地址，依赖 `rancher-alerting-drivers` chart（prom2teams、sachet） | `shell/edit/monitoring.coreos.com.receiver/types/`、`webhook.add.vue`、`charts/rancher-alerting-drivers/106.0.0` | 通知渠道按这 5 类 + 2 个驱动预设实现 |
 | R6 | Dashboard 没有 Silence 管理页；静默在 Alertmanager UI 完成 | `shell/pages/c/_cluster/monitoring/` | Kcloude 的静默页是自有便利功能，保留，但只创建真实 Alertmanager Silence |
 | R7 | v2.11 的 `cluster-member` 不继承 K8s admin/view；监控 CR 读写由 chart 自带的聚合角色 `monitoring-admin`/`-edit`/`-view` 提供；查看监控 UI 需要单独的 “View Monitoring”（`monitoring-ui-view`，非默认）角色 | `pkg/data/management/role_data.go:126-140,363-365`、chart `templates/rancher-monitoring/clusterrole.yaml`、`templates/prometheus-operator/aggregate-clusterroles.yaml` | Kcloude 侧：cluster-member 给只读；新增 `monitoring-ui-view` 角色模板；下游沿用 chart 聚合角色 |
-| R8 | 当前 Kcloude 把 `cluster-member`、`read-only` 映射为下游 K8s `view`，`project-member` 映射为 `edit`，`project-owner` 映射为 `admin` | `kcloude-auth/cmd/server/downstream_rbac.go:66-83` | chart 装好后，下游读写权限自动成立；只需修正平台层授权 |
+| R8 | 当前 Kcloude 把 `cluster-member`、`read-only` 映射为下游 K8s `view`，`project-member` 映射为 `edit`，`project-owner` 映射为 `admin` | `services/auth/cmd/server/downstream_rbac.go:66-83` | chart 装好后，下游读写权限自动成立；只需修正平台层授权 |
 
 ## 3. 设计决策（与 `计划.md` §8 P5 文字的对应与细化）
 
@@ -43,16 +43,16 @@
 
 ### A. 基础修复（先行，其余任务都依赖）
 
-- **A1 B16 默认拒绝**：`kcloude-auth/internal/rbac/permission.go` 增加已知模块登记表
+- **A1 B16 默认拒绝**：`services/auth/internal/rbac/permission.go` 增加已知模块登记表
   （auth, cluster, config, delivery, fleet, k8s, network, observability, operation, ops, overview, security, storage, system, workload）；
   `resourceScope` 对未登记模块返回 `ScopeUnknown`，`authorize.go` 对未知权限直接拒绝并给出原因。
   新增单测：未登记模块被拒；已登记模块行为不变。
-- **A2 D26 清理清单**：`kcloude-cluster/cmd/server/cleanup_p2.go` 的 `cleanupServiceURLs()` 加入 `SVC_FLEET`(9012)、`SVC_SYSTEM`(9011)。
+- **A2 D26 清理清单**：`services/cluster/cmd/server/cleanup_p2.go` 的 `cleanupServiceURLs()` 加入 `SVC_FLEET`(9012)、`SVC_SYSTEM`(9011)。
   执行时先确认 fleet / system 服务的 `/internal/cleanup-cluster`（crud 框架通用处理）对这些服务的数据是安全的；更新单测。
 
 ### B. 组件安装/卸载（H01、H11、H08、H12）
 
-- **B1 卸载语义**（`kcloude-observability/cmd/server/helm.go` `uninstallObservabilityComponent`）：
+- **B1 卸载语义**（`services/observability/cmd/server/helm.go` `uninstallObservabilityComponent`）：
   1. 只卸载主 chart release，`Wait=true`。
   2. 删除 Kcloude 自建对象：ClusterRole `kcloude-monitoring-ui-access`；ClusterOutput `kcloude-kafka`、ClusterFlow `kcloude-all-logs`（均需带 `kcloude.io/managed=true` 才删）。
   3. 主 chart 自建的 `rancher-monitoring-prometheus`、`rancher-monitoring-alertmanager` CR 若卡在 Terminating，等待后去掉这两个 CR 的 finalizer。
@@ -89,15 +89,15 @@
 
 ### E. 前端与文档
 
-- **E1 前端**（`kcloude-web/src/pages/observability.jsx`、`src/api/observability.js`、`Settings.jsx`）：
+- **E1 前端**（`apps/web/src/pages/observability.jsx`、`src/api/observability.js`、`Settings.jsx`）：
   告警页改为「规则 / 通知配置 / 静默 / 告警事件」；组件卡片：卸载提示、删除 CRD 二次确认、编辑默认通知、打开 Grafana；受限用户显示「—」与原因。保持 Kcloude 风格。
 - **E2 Task 10 文档**：`.env.example`（`OBSERVABILITY_CHART_BASE_URL`、`LOGGING_KAFKA_BROKERS`、`ALERTMANAGER_POLL_INTERVAL`、`SMS_WEBHOOK_URL`；去掉已不用的 `KCLOUDE_ALERT_TOPIC`）；
-  `backend/README.md`、`scripts/README.md`；`RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 增加「8.0 当前实施进度」；
+  `docs/ARCHITECTURE.md`、`scripts/README.md`；`RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 增加「8.0 当前实施进度」；
   差距矩阵更新 B16、D26、E14、H01–H12；`计划.md` §3/§8 状态。
 
 ### F. 门禁、验收、收尾
 
-- **F1 质量门禁**：`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd kcloude-web && npm run build`。在 A+B、C+D、E 三个检查点各跑一次。
+- **F1 质量门禁**：`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd apps/web && npm run build`。在 A+B、C+D、E 三个检查点各跑一次。
 - **F2 OrbStack 真实验收**（逐条记录结果）：
   1. 安装 Monitoring / Logging：状态、组件就绪、chart 聚合角色存在、`custom.metrics.k8s.io` 可用（`metrics.k8s.io` 取决于集群自身 metrics-server）。
   2. 升级一次（重新安装同版本）成功。

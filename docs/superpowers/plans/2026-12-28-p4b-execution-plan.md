@@ -45,7 +45,7 @@
 
 ### 0.3 验收边界
 
-- 不修改 `backend/deploy/mysql/init/01_schema.sql` 手写；只改 `gen-seed.mjs` 后重新生成。
+- 不修改 `deploy/mysql/init/01_schema.sql` 手写；只改 `gen-seed.mjs` 后重新生成。
 - 旧数据不迁移：`delivery_gitops_apps` 直接废弃，文档给出手工 `DROP`；`delivery_releases` 旧记录按「不迁移、直接废弃」清空。
 - 不删除或弱化现有测试；新增 Go 单测覆盖权限拒绝、参数校验、状态迁移、依赖失败。
 - 前端只调用已实现接口；未验收能力在界面标注。
@@ -59,27 +59,27 @@
 
 | 项 | 处置 |
 | --- | --- |
-| 删除文件 | `kcloude-delivery/cmd/server/gitops.go`、`gitops_loop.go`、`gitops_test.go` |
-| `kcloude-delivery/cmd/server/main.go` | 删除 `gitops-apps` 资源定义；删除 `startGitOpsAutoSync(conn)` 调用；保留 `releases` 资源、`migrateReleaseIdentity`、`startReleaseReconcileLoop` |
-| `kcloude-delivery/cmd/server/k8s.go` | 保留 `fieldText`、`releaseScope`、`releaseRevision`、`releaseValidateCreate`、`releaseBeforeCreate`、`releaseRollbackAction`、`releasePauseAction`、`releaseLogsAction`；4.2 改造这些函数；当前文件没有 gitops 专用函数，无需额外删除 |
-| 种子 | `backend/deploy/scripts/gen-seed.mjs` 的 `TABLES` 与 `IDENTITY_FIELDS` 删除 `delivery_gitops_apps`；运行 `node backend/deploy/scripts/gen-seed.mjs` 重新生成 `01_schema.sql` |
-| 已有库 | 执行 `backend/deploy/mysql/migrations/20261228_p4b.sql`（新增 `fleet_cleanup_tasks`、`DROP TABLE IF EXISTS delivery_gitops_apps;`）；fleet 启动也会幂等补建 `fleet_cleanup_tasks` |
-| 残留引用 | `kcloude-common/crud/yaml.go` 删除 `delivery/gitops-apps` 映射；`kcloude-common/crud/crud.go` 的 `resourceNamespaced` 删除 `gitops-apps`；`kcloude-cluster/cmd/server/main.go` 的 `invalidateResourceCache` 删除 `delivery_gitops_apps` |
+| 删除文件 | `services/delivery/cmd/server/gitops.go`、`gitops_loop.go`、`gitops_test.go` |
+| `services/delivery/cmd/server/main.go` | 删除 `gitops-apps` 资源定义；删除 `startGitOpsAutoSync(conn)` 调用；保留 `releases` 资源、`migrateReleaseIdentity`、`startReleaseReconcileLoop` |
+| `services/delivery/cmd/server/k8s.go` | 保留 `fieldText`、`releaseScope`、`releaseRevision`、`releaseValidateCreate`、`releaseBeforeCreate`、`releaseRollbackAction`、`releasePauseAction`、`releaseLogsAction`；4.2 改造这些函数；当前文件没有 gitops 专用函数，无需额外删除 |
+| 种子 | `deploy/scripts/gen-seed.mjs` 的 `TABLES` 与 `IDENTITY_FIELDS` 删除 `delivery_gitops_apps`；运行 `node deploy/scripts/gen-seed.mjs` 重新生成 `01_schema.sql` |
+| 已有库 | 执行 `deploy/mysql/migrations/20261228_p4b.sql`（新增 `fleet_cleanup_tasks`、`DROP TABLE IF EXISTS delivery_gitops_apps;`）；fleet 启动也会幂等补建 `fleet_cleanup_tasks` |
+| 残留引用 | `packages/common/crud/yaml.go` 删除 `delivery/gitops-apps` 映射；`packages/common/crud/crud.go` 的 `resourceNamespaced` 删除 `gitops-apps`；`services/cluster/cmd/server/main.go` 的 `invalidateResourceCache` 删除 `delivery_gitops_apps` |
 
 ### 1.2 RBAC / 网关 / 前端
 
 | 项 | 处置 |
 | --- | --- |
-| `kcloude-auth/internal/rbac/permission.go` | 删除 `resourceAlias["gitops-apps"]`；保留 `knownAPIModules["delivery"]`、`resourceScope` 的 delivery 分支 |
-| `kcloude-auth/internal/rbac/builtin.go` | 删除 `projectResources` 与 `project-member` 中的 `gitrepos`（旧 GitOps 残留）；保留 `fleetworkspace-admin/member/readonly` 的 `fleet.cattle.io/gitrepos` 规则 |
-| `kcloude-gateway/cmd/server/authorize.go` | `developerWritePrefixes` 去掉 `/api/delivery/`；保留 `modulePermissionAliases["delivery"]` 与 `isClusterScopedPath` 的 delivery 分支 |
-| 前端 | `kcloude-web/src/pages/delivery.jsx` 删除 `GitOps` 组件与 `fetchGitOps`；`App.jsx` 删除 `/delivery/gitops` 路由与 `GitOps` 导入；`menu.jsx` 删除「Kcloude GitOps（自有）」菜单；保留 Releases 页面 |
+| `services/auth/internal/rbac/permission.go` | 删除 `resourceAlias["gitops-apps"]`；保留 `knownAPIModules["delivery"]`、`resourceScope` 的 delivery 分支 |
+| `services/auth/internal/rbac/builtin.go` | 删除 `projectResources` 与 `project-member` 中的 `gitrepos`（旧 GitOps 残留）；保留 `fleetworkspace-admin/member/readonly` 的 `fleet.cattle.io/gitrepos` 规则 |
+| `services/gateway/cmd/server/authorize.go` | `developerWritePrefixes` 去掉 `/api/delivery/`；保留 `modulePermissionAliases["delivery"]` 与 `isClusterScopedPath` 的 delivery 分支 |
+| 前端 | `apps/web/src/pages/delivery.jsx` 删除 `GitOps` 组件与 `fetchGitOps`；`App.jsx` 删除 `/delivery/gitops` 路由与 `GitOps` 导入；`menu.jsx` 删除「Kcloude GitOps（自有）」菜单；保留 Releases 页面 |
 
 ### 1.3 标准与验收
 
-- `grep -ri "gitops" kcloude-*/ kcloude-web/src backend/deploy` 只剩 Fleet 相关或文档。
+- `grep -ri "gitops" kcloude-*/ apps/web/src deploy` 只剩 Fleet 相关或文档。
 - `POST /api/delivery/gitops-apps` 返回 404；`GET /api/delivery/gitops-apps` 返回 404。
-- Fleet 页面可用且不受影响；`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd kcloude-web && npm run build` 通过。
+- Fleet 页面可用且不受影响；`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd apps/web && npm run build` 通过。
 
 ---
 
@@ -138,7 +138,7 @@
 | 逻辑 | ①校验应用、镜像、版本唯一性；②以调用者签名身份调内部 image 接口更新 Deployment；③把内部接口返回的 `revision` 写入 `deploymentRevision`；④写 `status=发布中`、`progress=0%`、`operator`、`time`；⑤审计；⑥失败返回 5xx 且不写记录 |
 | 标准 | Deployment 镜像真实更新；`deploymentRevision` 与 K8s 注解一致；失败不落库 |
 | 边界 | 旧记录无 `deploymentRevision` 时回滚走 2.2.2 的回退逻辑；`revision` 字符串仍作为发布版本号与唯一键 |
-| 依据 | remaining plan §4.2；`kcloude-delivery/cmd/server/k8s.go` |
+| 依据 | remaining plan §4.2；`services/delivery/cmd/server/k8s.go` |
 | 验收 | 单测 + OrbStack 真实验收 |
 
 #### 2.2.2 `POST /api/delivery/releases/:id/rollback`
@@ -194,7 +194,7 @@
 | 后端 | 删除 `evaluate` 动作、`evaluateHPA`、`evaluateAllHPAs`、`hpaAutoEvaluateLoop`、`collectHPAMetric`、`applyHPAScale`、`HPA_EVAL_INTERVAL` 读取；删除 `hpaAutoEvaluateLoop` 启动调用 |
 | 字段 | 不再读写 `evaluatedAt`、`lastScaleAt`、`lastScaleBy`、`lastScaleReason`、`lastScaleFrom`、`lastScaleTo`；`metrics` 改为完整 v2 数组；新增 `behavior` |
 | 保留 | `config_hpas` 表（原生 HPA 同步 + CRUD，一表两用）；Agent HPA informer；`current/status/metric` 作为只读同步展示字段 |
-| 环境变量 | `.env.example`、`backend/README.md` 删除 `HPA_EVAL_INTERVAL` |
+| 环境变量 | `.env.example`、`docs/ARCHITECTURE.md` 删除 `HPA_EVAL_INTERVAL` |
 | 前端 | `config.jsx` 删除「立即评估」按钮、创建/更新后自动评估、本地阈值策略表单与「每 30 秒自动评估」文案；改为原生 HPA 表单 |
 
 ### 3.2 接口：`POST/PUT /api/config/hpas`（改造）
@@ -207,12 +207,12 @@
 | 逻辑 | ①校验 `min>=1`、`max>=min`、`target` 格式、目标 Deployment 存在（若集群可达）；②校验 `metrics` 至少一项；③按类型校验：`Resource` 需 `resource.name` + `target.type`（Utilization 需 `averageUtilization` 1~100；Value/AverageValue 需合法 quantity）；`ContainerResource` 另需 `container`；`Pods` 需 `metric.name` + `target` quantity；`Object` 需 `describedObject.kind/name` + `metric.name` + `target` quantity；`External` 需 `metric.name` + `target` quantity；未知类型 400；④校验 `behavior`：`scaleUp/scaleDown.stabilizationWindowSeconds >= 0`、`policies[]` 的 `type` 为 `Pods/Percent`、`value > 0`、`periodSeconds > 0`、`selectPolicy` 为 `Max/Min/Disabled`；⑤把 `metrics`/`behavior` JSON 反序列化为 `autoscalingv2` 类型，构造/更新原生 HPA（`ScaleTargetRef`、`MinReplicas`、`MaxReplicas`、`Metrics`、`Behavior`）；⑥读取更新后的 HPA，回填 `current`、`status`、`metric` 摘要；⑦审计 |
 | 标准 | `kubectl get hpa -o yaml` 与平台记录一致；平台不再写任何 Deployment 的 `spec.replicas`；无 metrics 的创建请求 400；K8s 为最终校验边界（K8s 拒绝时返回 400/422 并带原因） |
 | 边界 | 只接受 `autoscaling/v2`；不提供旧阈值策略兼容；`current/status/metric` 只读，客户端传入被忽略或覆盖；删除 HPA 仍走现有 `deleteKubeHPA` |
-| 依据 | remaining plan §4.3；`autoscaling/v2` API；`kcloude-config/cmd/server/k8s.go` |
+| 依据 | remaining plan §4.3；`autoscaling/v2` API；`services/config/cmd/server/k8s.go` |
 | 验收 | 单测 + OrbStack 真实验收（CPU 利用率 + 自定义指标） |
 
 ### 3.3 集群同步改造
 
-- `kcloude-cluster/cmd/server/main.go` 的 `kubeHPA` 扩展：`Spec.Metrics []map[string]any`、`Spec.Behavior map[string]any`、`Status.CurrentReplicas/DesiredReplicas/LastScaleTime`、`Status.Conditions`。
+- `services/cluster/cmd/server/main.go` 的 `kubeHPA` 扩展：`Spec.Metrics []map[string]any`、`Spec.Behavior map[string]any`、`Status.CurrentReplicas/DesiredReplicas/LastScaleTime`、`Status.Conditions`。
 - 同步行写入：`name/namespace/cluster/target/min/max/current/status/metric/metrics/behavior`；`metric` 摘要支持 `Resource/ContainerResource/Pods/Object/External`；`behavior` 无值时写 `nil` 以清除旧值；不再写 `evaluatedAt/lastScale*`。
 - `syncTable` 合并逻辑保留用户字段（如 `description`），同步字段覆盖；HPA 删除时由现有同步删除逻辑处理。
 
@@ -615,8 +615,8 @@
 
 ### 6.1 通用改动
 
-- `kcloude-common/crud/crud.go`：`Resource` 新增 `InternalOnly bool`；`AutoMigrate` 跳过 `InternalOnly`；`resourceOf` 对 `InternalOnly` 返回 nil；`cleanupCluster` 仍执行其 `ClusterCleanup` 钩子（且不执行通用表删除，因为 `ClusterCleanup != nil`）。
-- `kcloude-common/crud/crud.go`：`Resource` 新增 `ListWhere func(ctx context.Context, c *app.RequestContext, q ListQuery) ([]string, []any, error)`；`List` 在过滤条件后调用；错误返回 400。
+- `packages/common/crud/crud.go`：`Resource` 新增 `InternalOnly bool`；`AutoMigrate` 跳过 `InternalOnly`；`resourceOf` 对 `InternalOnly` 返回 nil；`cleanupCluster` 仍执行其 `ClusterCleanup` 钩子（且不执行通用表删除，因为 `ClusterCleanup != nil`）。
+- `packages/common/crud/crud.go`：`Resource` 新增 `ListWhere func(ctx context.Context, c *app.RequestContext, q ListQuery) ([]string, []any, error)`；`List` 在过滤条件后调用；错误返回 400。
 
 ### 6.2 Fleet `ClusterCleanup` 钩子
 
@@ -656,13 +656,13 @@
 | RBAC | 删除 `gitops-apps → gitrepos` 别名；删除 project 作用域 `gitrepos` 残留；`developerWritePrefixes` 去掉 `/api/delivery/`；保留 Fleet workspace 规则 |
 | 环境变量 | 删除 `GITOPS_SYNC_INTERVAL`、`GITOPS_ALLOW_LOCAL`、`HPA_EVAL_INTERVAL`；新增 `FLEET_TARGET_TOKEN_TTL`、`FLEET_TARGET_TOKEN_RENEW_BEFORE`、`FLEET_TARGET_TOKEN_RENEW_INTERVAL` |
 | 种子 | `gen-seed.mjs` 去掉 `delivery_gitops_apps`；新增 `fleet_cleanup_tasks`；重新生成 `01_schema.sql` |
-| 文档 | `.env.example`、`backend/README.md`、`scripts/README.md`、`docs/RANCHER_BUSINESS_ALIGNMENT_PLAN.md`（§8.0 P4b 状态、开头状态表）、`docs/RANCHER_FEATURE_GAP_ANALYSIS.md`（G01–G09、F13、D26、E01）、remaining plan 基线/状态 |
+| 文档 | `.env.example`、`docs/ARCHITECTURE.md`、`scripts/README.md`、`docs/RANCHER_BUSINESS_ALIGNMENT_PLAN.md`（§8.0 P4b 状态、开头状态表）、`docs/RANCHER_FEATURE_GAP_ANALYSIS.md`（G01–G09、F13、D26、E01）、remaining plan 基线/状态 |
 
 ---
 
 ## 8. 4.8 P4b 验收清单
 
-1. 旧入口全部消失、无残留路由；`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd kcloude-web && npm run build`、`gofmt` 通过。
+1. 旧入口全部消失、无残留路由；`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd apps/web && npm run build`、`gofmt` 通过。
 2. 发布单回滚/暂停后 K8s Deployment 真实变化；台账状态由只读同步得出。
 3. HPA：平台不再改副本数；完整 `metrics` 与 `behavior` 真实写入；CPU 利用率与自定义指标 HPA 在 OrbStack 可用。
 4. Fleet：双集群注册、去重 409、`force-sync`、暂停/恢复、correct-drift 影响范围提示、Agent-only 集群自动注册、TokenRequest 续期一次。
@@ -689,7 +689,7 @@
 - 权限矩阵：admin 全通；`p4b-owner`（cluster-owner）集群列表 200、Helm 安装 201；`p4b-member`（cluster-member）集群列表 200、Helm 安装 403、monitoring overview/alertmanager alerts/logs/logging-instances 均 200、silence 写入 403；`p4b-project`（project-member）仅见 `p4b-proj-rel`，在 `p4b-proj-ns` 安装 201，在 `p4b-helm` 安装 403；`p4b-outsider`（已删除 cluster-member 绑定）集群/Helm/监控均 403。
 - 验收期间修复：Fleet chart values 写入管理集群 `apiServerURL/apiServerCA`；Agent 上报 `KCLOUDE_APISERVER_URL` 覆盖；集群 Fleet 注册状态更新改为事务 + `FOR UPDATE`；发布单等待 Deployment revision 更新；Helm 安装仅在 `projectId>0` 时写入 payload；Helm 自动 releaseName 统一生成；集群同步 Helm release 从 Secret 标签读取 Catalog 仓库；`cluster-member` 增加 logging CRD 只读 ClusterRole；Fleet 清理区分未安装与不可达并落库任务；Fleet 卸载前清理 Fleet CR finalizer；Helm `labels` 选项透传并合并到 release 标签。
 - 补充验收（2026-12-28 晚）：Catalog 仓库 `p4b-refresh`（`refreshInterval=60`）观察到 `lastSyncAt` 由 19:38:59 自动更新为 19:40:14，无需手工触发；Helm upgrade 对不存在 release 的自动安装路径在 OrbStack 实测通过（删除 release 后调用 upgrade，`install:false` 仍自动创建 release v2，操作 Succeeded）；Agent-only 集群 `p4b-temp3` 自动注册通过，且将集群记录 `fleetRegistrationStatus` 清空后 30 秒重试循环自动补注册为 `Registered`。根因已定位：原 `updateClusterRecordByName` 为非事务读改写，与 `markAgentHeartbeat` 的 `FOR UPDATE` 事务并发时，心跳可能用旧记录覆盖刚写入的 `fleetRegistrationStatus`；已将 `updateClusterRecordByName`、`registerAgent`、`resetClusterRegistration` 全部改为 `SELECT ... FOR UPDATE` 事务，并增加调用 Fleet 前先落 `Pending`、成功后最多重试 3 次写 `Registered`、重试循环覆盖 `Connected` 且状态为空的集群、Fleet 回调记录错误日志。
-- 清理与遗留：临时 k3d 集群 `p4b-temp`/`p4b-temp2`/`p4b-temp3`、测试 namespace/Deployment/HPA/Helm release/Project/用户/Catalog 仓库/Fleet workspace、本地 chart HTTP 与 git daemon 已清理；metrics-server 保留，Fleet 已卸载（Fleet CRD 0 个，遗留 Fleet namespace 已清理）。新增已有库迁移脚本 `backend/deploy/mysql/migrations/20261228_p4b.sql`（新增 `fleet_cleanup_tasks`、删除 `delivery_gitops_apps`），`fleet` 服务启动时也会幂等补建 `fleet_cleanup_tasks`；验收库已执行迁移脚本并验证。
+- 清理与遗留：临时 k3d 集群 `p4b-temp`/`p4b-temp2`/`p4b-temp3`、测试 namespace/Deployment/HPA/Helm release/Project/用户/Catalog 仓库/Fleet workspace、本地 chart HTTP 与 git daemon 已清理；metrics-server 保留，Fleet 已卸载（Fleet CRD 0 个，遗留 Fleet namespace 已清理）。新增已有库迁移脚本 `deploy/mysql/migrations/20261228_p4b.sql`（新增 `fleet_cleanup_tasks`、删除 `delivery_gitops_apps`），`fleet` 服务启动时也会幂等补建 `fleet_cleanup_tasks`；验收库已执行迁移脚本并验证。
 
 ---
 
@@ -697,14 +697,14 @@
 
 | # | 登记 | 位置 |
 | --- | --- | --- |
-| 1 | `knownAPIModules`、`resourceScope` | `kcloude-auth/internal/rbac/permission.go`（delivery 保留；无新模块） |
+| 1 | `knownAPIModules`、`resourceScope` | `services/auth/internal/rbac/permission.go`（delivery 保留；无新模块） |
 | 2 | `resourceAlias`、`PermissionForRequest` 特例、`readOnlyPostActions` | 删除 `gitops-apps` 别名；新增动作 `fleetWorkspace`/`enable`/`disable` 走默认 update；`logs`/`resources` GET 走 get |
 | 3 | 内置 GlobalRole / RoleTemplate | 删除 project `gitrepos` 残留；保留 Fleet workspace 规则 |
 | 4 | 网关 `Services`、`isClusterScopedPath`、`developerWritePrefixes`、`adminOnlyReadPrefixes`、`proxyRequestTimeout` | 去掉 `/api/delivery/`；无新模块 |
 | 5 | 前端 `CLUSTER_SCOPED_MODULES` / `isClusterScoped`、菜单、路由 | 删除 `/delivery/gitops`；新增 Fleet/Helm 表单字段 |
 | 6 | 集群删除 `cleanupServiceURLs()` / `ClusterCleanup`、`invalidateResourceCache` | Fleet 占位资源 + cleanup 钩子；去掉 `delivery_gitops_apps` |
 | 7 | 表结构只改 `gen-seed.mjs` | 删除 `delivery_gitops_apps`；新增 `fleet_cleanup_tasks` |
-| 8 | `.env.example`、`backend/README.md`、`scripts/README.md` | 删除/新增环境变量 |
+| 8 | `.env.example`、`docs/ARCHITECTURE.md`、`scripts/README.md` | 删除/新增环境变量 |
 | 9 | 矩阵与阶段记录 | `docs/RANCHER_*.md` |
 | 10 | 下线旧数据手工清理语句 | `DROP TABLE IF EXISTS delivery_gitops_apps;`；`delivery_releases` 旧记录清空说明 |
 

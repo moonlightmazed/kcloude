@@ -1,6 +1,6 @@
 # P7 Rancher 设置键逐项定级
 
-> 依据 `docs/RANCHER_FEATURE_GAP_ANALYSIS.md` 附录 A（Rancher v2.11.0 `pkg/settings` 设置键）与 `kcloude-system/cmd/server/settings_registry.go` 生成。
+> 依据 `docs/RANCHER_FEATURE_GAP_ANALYSIS.md` 附录 A（Rancher v2.11.0 `pkg/settings` 设置键）与 `services/system/cmd/server/settings_registry.go` 生成。
 
 - Rancher 附录键数量：155；Kcloude 注册表键数量：84；其中 Rancher 同名实现：54。
 - 分级：`实现` = 已在注册表登记并有校验/消费方；`自有保留` = Kcloude 自有设置；`不纳入` = Rancher 专属/无对应物/当前无消费方，不保留假设置。
@@ -10,11 +10,11 @@
 
 | 设置键 | 分类 | 消费方 | 说明 |
 |---|---|---|---|
-| `platformName` | basic | kcloude-web（AppLayout / Login / Settings） | 平台名称 |
-| `defaultCluster` | basic | kcloude-web 运行偏好 / cluster 选择 | 默认集群 |
+| `platformName` | basic | apps/web（AppLayout / Login / Settings） | 平台名称 |
+| `defaultCluster` | basic | apps/web 运行偏好 / cluster 选择 | 默认集群 |
 | `sessionTimeout` | basic | kcloude-auth / kcloude-system / gateway | 会话超时（自有设置） |
 | `auditRetention` | basic | gateway 审计中间件 / auth 审计落库与转发 | 审计日志留存期 |
-| `autoRefresh` | basic | kcloude-web 运行偏好 / cluster 选择 | 自动刷新 |
+| `autoRefresh` | basic | apps/web 运行偏好 / cluster 选择 | 自动刷新 |
 | `passwordPolicy` | auth | kcloude-auth / kcloude-system / gateway | 密码策略 |
 | `password-min-length` | auth | kcloude-auth / kcloude-system / gateway | Rancher 密码最小长度 |
 | `mfa` | auth | kcloude-auth / kcloude-system / gateway | 是否强制 MFA |
@@ -79,17 +79,17 @@
 | `auditForwardUrl` | audit | gateway 审计中间件 / auth 审计落库与转发 | 审计转发地址 |
 | `webhookUrl` | notify | system 通知 / gateway Webhook | 旧 Webhook 地址 |
 | `notifyChannels` | notify | system 通知 / gateway Webhook | 通知渠道 |
-| `ui-brand` | ui | kcloude-web（AppLayout / Login / Settings） | 品牌名称 |
-| `ui-pl` | ui | kcloude-web（AppLayout / Login / Settings） | 产品线 |
-| `ui-banners` | ui | kcloude-web（AppLayout / Login / Settings） | 横幅配置 |
-| `ui-banner-header` | ui | kcloude-web（AppLayout / Login / Settings） | 顶部横幅 |
-| `ui-banner-footer` | ui | kcloude-web（AppLayout / Login / Settings） | 底部横幅 |
-| `ui-login-consent` | ui | kcloude-web（AppLayout / Login / Settings） | 登录页声明 |
-| `ui-custom-links` | ui | kcloude-web（AppLayout / Login / Settings） | 自定义链接 |
-| `ui-logo-light` | ui | kcloude-web（AppLayout / Login / Settings） | 浅色 Logo |
-| `ui-logo-dark` | ui | kcloude-web（AppLayout / Login / Settings） | 深色 Logo |
-| `ui-theme` | ui | kcloude-web（AppLayout / Login / Settings） | UI 主题 |
-| `ui-offline-preferred` | ui | kcloude-web（AppLayout / Login / Settings） | 离线优先 |
+| `ui-brand` | ui | apps/web（AppLayout / Login / Settings） | 品牌名称 |
+| `ui-pl` | ui | apps/web（AppLayout / Login / Settings） | 产品线 |
+| `ui-banners` | ui | apps/web（AppLayout / Login / Settings） | 横幅配置 |
+| `ui-banner-header` | ui | apps/web（AppLayout / Login / Settings） | 顶部横幅 |
+| `ui-banner-footer` | ui | apps/web（AppLayout / Login / Settings） | 底部横幅 |
+| `ui-login-consent` | ui | apps/web（AppLayout / Login / Settings） | 登录页声明 |
+| `ui-custom-links` | ui | apps/web（AppLayout / Login / Settings） | 自定义链接 |
+| `ui-logo-light` | ui | apps/web（AppLayout / Login / Settings） | 浅色 Logo |
+| `ui-logo-dark` | ui | apps/web（AppLayout / Login / Settings） | 深色 Logo |
+| `ui-theme` | ui | apps/web（AppLayout / Login / Settings） | UI 主题 |
+| `ui-offline-preferred` | ui | apps/web（AppLayout / Login / Settings） | 离线优先 |
 | `provisioningv2-fleet-workspace-back-population` | provisioning | cluster / workload / fleet / ops 配置消费 | Fleet Workspace 回填 Feature |
 
 ## Rancher 156 键逐项定级
@@ -256,4 +256,4 @@
 
 - 附录 A 提取到 155 个键（与文档标注 156 的差异来自附录表格本身）；未登记键全部明确标为“不纳入”，不再以“存了没人用”的假设置保留。
 - 6 个无消费方旧键 `oidc`、`oidcIssuer`、`ldap`、`saml`、`admission`、`apiTokens` 已从注册表、种子与启动数据中删除。
-- 新增键的消费方与验收：`kcloude-system/cmd/server/settings_registry.go`、`kubeconfig_tokens.go`、`tokens.go`、`features.go`、`kcloude-auth/cmd/server/settings_client.go`、`kcloude-cluster/cmd/server/registration_routes.go`、`kcloude-gateway/cmd/server/audit.go`、`kcloude-common/auditlog`、`kcloude-web/src/layout/AppLayout.jsx`、`kcloude-web/src/pages/Login.jsx`。
+- 新增键的消费方与验收：`services/system/cmd/server/settings_registry.go`、`kubeconfig_tokens.go`、`tokens.go`、`features.go`、`services/auth/cmd/server/settings_client.go`、`services/cluster/cmd/server/registration_routes.go`、`services/gateway/cmd/server/audit.go`、`packages/common/auditlog`、`apps/web/src/layout/AppLayout.jsx`、`apps/web/src/pages/Login.jsx`。

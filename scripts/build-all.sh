@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
-modules=(kcloude-*)
+modules=(services/* packages/*)
 
 for dir in "${modules[@]}"; do
   [ -f "$dir/go.mod" ] || continue

@@ -13,13 +13,13 @@
 !**/.env.example
 
 # 前端依赖与产物（后端镜像用不到）
-kcloude-web/node_modules
-kcloude-web/dist
+apps/web/node_modules
+apps/web/dist
 
 # 本地构建产物与日志（go build ./... 会把可执行文件写到模块目录下）
-backend/bin
-backend/logs
-kcloude-*/server
+services/*/bin
+services/*/logs
+services/*/server
 server
 
 # 文档

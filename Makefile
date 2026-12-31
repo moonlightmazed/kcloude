@@ -1,19 +1,20 @@
-.PHONY: build build-modules test tidy run-legacy
+.PHONY: build test dev infra tidy
 
-# 根目录构建入口：逐个模块执行 go build ./...
+# 构建全部 Go 模块（services/* + packages/*）
 build:
 	bash scripts/build-all.sh
 
-build-modules:
-	bash scripts/build-all.sh
-
-# 根目录测试入口：逐个模块执行 go test ./...
+# 运行全部 Go 模块测试
 test:
 	bash scripts/test-all.sh
 
+# 本地启动基础设施、后端服务与前端
+dev:
+	bash scripts/start-all.sh
+
+# 仅启动本地中间件（MySQL / Redis / Kafka / Elasticsearch）
+infra:
+	docker compose -f deploy/docker-compose.yml up -d
+
 tidy:
 	go work sync
-
-# 迁移期间旧后端仍可单独启动
-run-legacy:
-	bash backend/scripts/run-all.sh

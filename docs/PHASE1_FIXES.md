@@ -2,7 +2,7 @@
 
 本次已落地（统一 K8s 客户端与多集群链路）：
 
-1. **公共 K8s 客户端层 `kcloude-common/k8s`**
+1. **公共 K8s 客户端层 `packages/common/k8s`**
    - 新增基于 `client-go v0.37.0` 的 `Clients`（typed `kubernetes.Interface` + `dynamic.Interface`），按集群/上下文构建客户端，并包含 kubeconfig 解析与上下文校验（上下文不存在直接报错，避免操作错集群）。
    - 新增 kubeconfig 加密/解密（AES-256-GCM，`KUBECONFIG_ENC_KEY`，未配置时派生自 `JWT_SECRET`）。
    - 新增通过 cluster 服务内部接口 `/internal/kubeconfig` 获取集群凭据的 `FetchClusterKubeconfig` / `ClientsForCluster`；未导入集群时回退本机 `KUBECONFIG`（按上下文名选择）。

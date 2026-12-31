@@ -11,7 +11,7 @@
 - `kcloude-gateway` 注册 `/v1/tool-proxy/*path` 代理到 workload；`kcloude-observability` 新增 `stack_delegate.go`，`/api/observability/stacks*` 委托到 cluster-tools 并保留旧响应结构；`stack.go` 旧实现保留供单测。
 - 前端 `src/api/cluster_tools.js` 与 `src/api/observability.js` 切换；新增 `src/pages/cluster_tools.jsx` 与路由/菜单。
 - RBAC：新增 `cluster-tools` 等资源别名与权限映射（GET→get，install/upgrade/configure/launch→update，uninstall/remove-crds→delete，ScopeCluster）；Istio/Gatekeeper 资源加入 cluster/project 角色规则；cluster-member 只读；`p10_test.go` 通过。
-- 迁移 `backend/deploy/mysql/migrations/20261231_p10.sql` 将 `istio-virtual-service-ui` 设为 true；`kcloude-system` Feature 默认值改为 true。同时修复 `20261229_p7.sql` 中 `security_roles` 列名 `role`→`name`，使全量迁移可在新库顺序执行。
+- 迁移 `deploy/mysql/migrations/20261231_p10.sql` 将 `istio-virtual-service-ui` 设为 true；`kcloude-system` Feature 默认值改为 true。同时修复 `20261229_p7.sql` 中 `security_roles` 列名 `role`→`name`，使全量迁移可在新库顺序执行。
 
 ### Istio 与 Gatekeeper 专属资源
 
@@ -42,8 +42,8 @@ OrbStack 被用户删除后，本地环境迁移到 Docker Desktop（Kubernetes 
 
 ### 单测与门禁
 
-- 新增 `kcloude-workload/cmd/server/cluster_tools_test.go`、`kcloude-network/cmd/server/istio_resources_test.go`、`kcloude-config/cmd/server/gatekeeper_test.go`、`kcloude-auth/internal/rbac/p10_test.go`，均通过。
-- `bash scripts/build-all.sh` 通过（17 个模块全部编译通过）；`bash scripts/test-all.sh` 通过（17 个模块测试通过，含新增 cluster_tools/istio_resources/gatekeeper/p10 RBAC 测试）；`cd kcloude-web && npm run build` 通过（3070 modules，仅 chunk 体积提示）。
+- 新增 `services/workload/cmd/server/cluster_tools_test.go`、`services/network/cmd/server/istio_resources_test.go`、`services/config/cmd/server/gatekeeper_test.go`、`services/auth/internal/rbac/p10_test.go`，均通过。
+- `bash scripts/build-all.sh` 通过（17 个模块全部编译通过）；`bash scripts/test-all.sh` 通过（17 个模块测试通过，含新增 cluster_tools/istio_resources/gatekeeper/p10 RBAC 测试）；`cd apps/web && npm run build` 通过（3070 modules，仅 chunk 体积提示）。
 
 ## 验收环境处理
 

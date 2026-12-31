@@ -1,9 +1,9 @@
 # 通用 Dockerfile 模板（构建上下文为仓库根目录）
-# 将 kcloude-xxx 替换为具体模块名。
+# 将 <service> 替换为 services/ 下的具体服务名。
 FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY . .
-RUN CGO_ENABLED=0 go build -o /out/server ./kcloude-xxx/cmd/server
+RUN CGO_ENABLED=0 go build -o /out/server ./services/<service>/cmd/server
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates

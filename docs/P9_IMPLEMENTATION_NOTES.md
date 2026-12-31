@@ -7,11 +7,11 @@
 ### 服务、数据与接入
 
 - 复用 `kcloude-provisioning`（9013，模块 `provisioning`），按 Q7 自研控制器直接调用云 REST 适配器，不安装 operator chart。
-- 新增 `provisioning_kontainer_drivers` 表（`gen-seed.mjs` 已更新并重新生成 `01_schema.sql`，共 77 张表）；新增 `backend/deploy/mysql/migrations/20261231_p9.sql`（新表 + `aks-refresh`/`eks-refresh`/`gke-refresh` 默认 300 秒、0 关闭），已在本地库应用。
+- 新增 `provisioning_kontainer_drivers` 表（`gen-seed.mjs` 已更新并重新生成 `01_schema.sql`，共 77 张表）；新增 `deploy/mysql/migrations/20261231_p9.sql`（新表 + `aks-refresh`/`eks-refresh`/`gke-refresh` 默认 300 秒、0 关闭），已在本地库应用。
 - 托管集群复用 `provisioning_clusters`（`hosted=true`），云凭据复用 P8 的加密存储与脱敏；平台集群记录复用 `cluster_clusters`（新建 `importMode=hosted`，导入 `importMode=kubeconfig`）。
 - `kcloude-cluster` 内部接口支持托管集群创建/更新（`importMode`、`kubeconfigEnc`、版本/端点等）且响应隐藏 `kubeconfigEnc`；`sync.go` 对无 kubeconfig 的 hosted 集群跳过同步并标记 Pending；清理流程将 hosted 纳入容错清理并跳过 `deleteAgentSystemNamespace`。
-- RBAC：`kcloude-auth/internal/rbac` 新增 `kontainer-drivers -> kontainerdrivers` 映射与资源别名；`clusters-create` 增加 `kontainerdrivers` 只读；`kontainerdrivers-manage` 可管理驱动。
-- 前端：新增 `kcloude-web/src/pages/provisioning.jsx`（托管集群 / 云凭据 / Kontainer 驱动三 Tab，创建/导入、更新、刷新、删除/移出平台、驱动管理，并标注「已实现、未真实验收」），路由 `/provisioning/clusters`、`/provisioning/drivers` 与菜单入口已接入。
+- RBAC：`services/auth/internal/rbac` 新增 `kontainer-drivers -> kontainerdrivers` 映射与资源别名；`clusters-create` 增加 `kontainerdrivers` 只读；`kontainerdrivers-manage` 可管理驱动。
+- 前端：新增 `apps/web/src/pages/provisioning.jsx`（托管集群 / 云凭据 / Kontainer 驱动三 Tab，创建/导入、更新、刷新、删除/移出平台、驱动管理，并标注「已实现、未真实验收」），路由 `/provisioning/clusters`、`/provisioning/drivers` 与菜单入口已接入。
 
 ### Kontainer 驱动（M01）
 
@@ -31,11 +31,11 @@
 
 ### 单测与门禁
 
-- 新增 `kcloude-provisioning/cmd/server/hosted_test.go`：`TestKontainerDriverBuiltinsAndPayloadParsing`、`TestHostedConfigNormalizationHelpers`、`TestHostedCloudStateAndHelpers`、`TestHostedCloudProvidersWithMockAPI`、`TestHostedCloudProviderErrors`；覆盖驱动、配置归一化、AKS/EKS/GKE 模拟 API 全流程与错误路径、STS/SigV4/状态辅助。
-- `kcloude-auth/internal/rbac` 新增权限映射与角色规则断言；`kcloude-cluster` 更新清理容错测试断言。
+- 新增 `services/provisioning/cmd/server/hosted_test.go`：`TestKontainerDriverBuiltinsAndPayloadParsing`、`TestHostedConfigNormalizationHelpers`、`TestHostedCloudStateAndHelpers`、`TestHostedCloudProvidersWithMockAPI`、`TestHostedCloudProviderErrors`；覆盖驱动、配置归一化、AKS/EKS/GKE 模拟 API 全流程与错误路径、STS/SigV4/状态辅助。
+- `services/auth/internal/rbac` 新增权限映射与角色规则断言；`kcloude-cluster` 更新清理容错测试断言。
 - `bash scripts/build-all.sh` 通过（17 个模块）。
 - `bash scripts/test-all.sh` 通过（17 个模块；含新增 provisioning、RBAC、cluster 测试）。
-- `cd kcloude-web && npm run build` 通过（仅 chunk 体积提示）。
+- `cd apps/web && npm run build` 通过（仅 chunk 体积提示）。
 
 ### C08 集群级 enableNetworkPolicy（2026-12-30 补齐）
 

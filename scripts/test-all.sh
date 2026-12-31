@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-modules=(kcloude-*)
+modules=(services/* packages/*)
 
 for dir in "${modules[@]}"; do
   [ -f "$dir/go.mod" ] || continue

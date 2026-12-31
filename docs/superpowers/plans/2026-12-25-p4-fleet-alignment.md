@@ -34,17 +34,17 @@
 ### Task 1: Fleet 服务模块、管理设置与真实组件安装
 
 **Files:**
-- Create: `kcloude-fleet/go.mod`, `kcloude-fleet/Dockerfile`
-- Create: `kcloude-fleet/cmd/server/main.go`
-- Create: `kcloude-fleet/cmd/server/fleet_management.go`
-- Create: `kcloude-fleet/cmd/server/fleet_helm.go`
-- Create: `kcloude-fleet/cmd/server/fleet_management_test.go`
-- Modify: `go.work`, `kcloude-gateway/cmd/server/main.go`（`Services["fleet"]` 默认 `http://127.0.0.1:9012`）
-- Modify: `backend/deploy/scripts/gen-seed.mjs`（新增 `fleet_settings`，identity `name`）
-- Modify: `kcloude-common/crud/crud.go` 或 `backend/deploy/mysql/init/01_schema.sql` 仅通过生成器同步表结构
+- Create: `services/fleet/go.mod`, `services/fleet/Dockerfile`
+- Create: `services/fleet/cmd/server/main.go`
+- Create: `services/fleet/cmd/server/fleet_management.go`
+- Create: `services/fleet/cmd/server/fleet_helm.go`
+- Create: `services/fleet/cmd/server/fleet_management_test.go`
+- Modify: `go.work`, `services/gateway/cmd/server/main.go`（`Services["fleet"]` 默认 `http://127.0.0.1:9012`）
+- Modify: `deploy/scripts/gen-seed.mjs`（新增 `fleet_settings`，identity `name`）
+- Modify: `packages/common/crud/crud.go` 或 `deploy/mysql/init/01_schema.sql` 仅通过生成器同步表结构
 
 **Interfaces:**
-- Consumes: `kcloude-common/crud` 路由与钩子；`kubeclient.ClientsForClusterFromContext`；Helm SDK。
+- Consumes: `packages/common/crud` 路由与钩子；`kubeclient.ClientsForClusterFromContext`；Helm SDK。
 - Produces:
   - `fleetSettingsResource() *crud.Resource`，表 `fleet_settings`，全局资源，`name` 固定为 `default`。
   - `fleetChartSpecs() []fleetChartSpec`，固定 Rancher v2.11 Fleet chart 版本 `106.0.0+up0.12.0`，URL 指向 `https://charts.rancher.io/assets/...`。
@@ -68,10 +68,10 @@
 ### Task 2: Fleet 真实 CRD API 与目标集群/漂移动作
 
 **Files:**
-- Create: `kcloude-fleet/cmd/server/fleet_resources.go`
-- Create: `kcloude-fleet/cmd/server/fleet_handlers.go`
-- Create: `kcloude-fleet/cmd/server/fleet_resources_test.go`
-- Modify: `kcloude-fleet/cmd/server/main.go`（注册 `/api/fleet/*` 自定义路由）
+- Create: `services/fleet/cmd/server/fleet_resources.go`
+- Create: `services/fleet/cmd/server/fleet_handlers.go`
+- Create: `services/fleet/cmd/server/fleet_resources_test.go`
+- Modify: `services/fleet/cmd/server/main.go`（注册 `/api/fleet/*` 自定义路由）
 
 **Interfaces:**
 - Consumes: Task 1 的 `loadFleetSettings`、`fleetClientsForCluster`。
@@ -109,13 +109,13 @@
 ### Task 3: Fleet Workspace RBAC、GlobalRole 继承权限与 Gateway 传递
 
 **Files:**
-- Modify: `kcloude-auth/internal/rbac/types.go`（新增 `FleetWorkspacePermission`、`InheritedFleetWorkspacePermissions`、`ScopeFleetWorkspace`、`Decision.Workspaces/AllWorkspaces`）
-- Modify: `kcloude-auth/internal/rbac/builtin.go`（新增 Fleet 内置 GlobalRole）
-- Modify: `kcloude-auth/internal/rbac/permission.go`（Fleet 资源映射）
-- Modify: `kcloude-auth/internal/rbac/authorize.go`（workspace scoped 授权）
-- Modify: `kcloude-auth/internal/rbac/rbac_test.go`
-- Modify: `kcloude-gateway/cmd/server/authorize.go`、`kcloude-gateway/cmd/server/authorize_test.go`
-- Modify: `kcloude-common/middleware/identity.go` 仅当需要把允许 workspace 传给下游时
+- Modify: `services/auth/internal/rbac/types.go`（新增 `FleetWorkspacePermission`、`InheritedFleetWorkspacePermissions`、`ScopeFleetWorkspace`、`Decision.Workspaces/AllWorkspaces`）
+- Modify: `services/auth/internal/rbac/builtin.go`（新增 Fleet 内置 GlobalRole）
+- Modify: `services/auth/internal/rbac/permission.go`（Fleet 资源映射）
+- Modify: `services/auth/internal/rbac/authorize.go`（workspace scoped 授权）
+- Modify: `services/auth/internal/rbac/rbac_test.go`
+- Modify: `services/gateway/cmd/server/authorize.go`、`services/gateway/cmd/server/authorize_test.go`
+- Modify: `packages/common/middleware/identity.go` 仅当需要把允许 workspace 传给下游时
 
 **Interfaces:**
 - Consumes: 现有 `AuthorizeRequest`、`PermissionForRequest`。
@@ -138,11 +138,11 @@
 ### Task 4: Fleet Workspace 下游 Kubernetes RBAC 同步
 
 **Files:**
-- Create: `kcloude-auth/cmd/server/fleet_workspace_rbac.go`
-- Create: `kcloude-auth/cmd/server/fleet_workspace_rbac_test.go`
-- Modify: `kcloude-auth/cmd/server/main.go`（启动同步循环；增加 internal refresh 端点供测试/立即同步）
-- Modify: `kcloude-auth/internal/rbac/store.go`（暴露带 Fleet 权限的 GlobalRoleBinding 查询）
-- Modify: `kcloude-common/k8s/kubeconfig.go` 仅当需要可注入测试客户端时做最小抽象
+- Create: `services/auth/cmd/server/fleet_workspace_rbac.go`
+- Create: `services/auth/cmd/server/fleet_workspace_rbac_test.go`
+- Modify: `services/auth/cmd/server/main.go`（启动同步循环；增加 internal refresh 端点供测试/立即同步）
+- Modify: `services/auth/internal/rbac/store.go`（暴露带 Fleet 权限的 GlobalRoleBinding 查询）
+- Modify: `packages/common/k8s/kubeconfig.go` 仅当需要可注入测试客户端时做最小抽象
 
 **Interfaces:**
 - Consumes: Auth 的 `security_global_roles` / `security_global_role_bindings`、`kubeutil.ClientsForCluster`、`fleet_settings.managementCluster`。
@@ -165,11 +165,11 @@
 ### Task 5: Kcloude 风格 Fleet 页面与自有 GitOps/发布边界
 
 **Files:**
-- Create: `kcloude-web/src/pages/fleet.jsx`
-- Modify: `kcloude-web/src/App.jsx`（新增 `/delivery/fleet`）
-- Modify: `kcloude-web/src/menu.jsx`（应用交付分组新增 Fleet，GitOps/发布标签明确为 Kcloude 自有）
-- Modify: `kcloude-web/src/api/client.js`（Fleet custom request helper，如需要）
-- Modify: `kcloude-web/src/pages/delivery.jsx`（标题/描述明确“Kcloude 自有 GitOps/发布，不是 Fleet”）
+- Create: `apps/web/src/pages/fleet.jsx`
+- Modify: `apps/web/src/App.jsx`（新增 `/delivery/fleet`）
+- Modify: `apps/web/src/menu.jsx`（应用交付分组新增 Fleet，GitOps/发布标签明确为 Kcloude 自有）
+- Modify: `apps/web/src/api/client.js`（Fleet custom request helper，如需要）
+- Modify: `apps/web/src/pages/delivery.jsx`（标题/描述明确“Kcloude 自有 GitOps/发布，不是 Fleet”）
 
 **Interfaces:**
 - Consumes: Task 1/2 的 `/api/fleet/fleet-settings`、workspaces、git-repos、bundles、bundle-deployments、clusters、cluster-groups。
@@ -192,21 +192,21 @@
 **Files:**
 - Modify: `docs/RANCHER_BUSINESS_ALIGNMENT_PLAN.md`
 - Modify: `docs/RANCHER_FEATURE_GAP_ANALYSIS.md`
-- Modify: `backend/.env.example`、`backend/README.md`
-- Modify: `backend/deploy/mysql/init/01_schema.sql`（运行生成器）
-- Modify: `kcloude-fleet/Dockerfile`（仅必要运行时依赖）
+- Modify: `.env.example`、`docs/ARCHITECTURE.md`
+- Modify: `deploy/mysql/init/01_schema.sql`（运行生成器）
+- Modify: `services/fleet/Dockerfile`（仅必要运行时依赖）
 
 **Interfaces:**
 - Consumes: Tasks 1-5 的所有接口与页面。
 - Produces: 可复现的配置说明、实际验收证据和边界声明。
 
-- [ ] **Step 1: 运行生成器 `node backend/deploy/scripts/gen-seed.mjs`，确认 `fleet_settings` 表进入初始化 SQL。**
+- [ ] **Step 1: 运行生成器 `node deploy/scripts/gen-seed.mjs`，确认 `fleet_settings` 表进入初始化 SQL。**
 - [ ] **Step 2: 启动临时 MySQL 库与 auth/cluster/fleet/gateway 服务，导入 OrbStack 集群。**
 - [ ] **Step 3: 通过 API 创建 Fleet 设置并安装 Rancher v2.11 对应 Fleet chart；等待真实 CRD、Fleet controller、GitJob 和 local Fleet Agent Ready。**
 - [ ] **Step 4: 启动集群内可达的本地 Git 仓库；创建 `fleet-local` GitRepo 指向 `local` Cluster，验证 Bundle、BundleDeployment、目标 Namespace 中真实 ConfigMap 创建且状态 Ready。**
 - [ ] **Step 5: 修改 Git 提交验证自动同步；暂停 GitRepo 后修改 Git 验证不更新、恢复后更新；手动修改目标 ConfigMap 验证 drift 出现在 `status.modifiedStatus`，启用 correct-drift 后 Fleet agent 恢复资源。**
 - [ ] **Step 6: 创建测试 Workspace 与非 admin 用户，分别绑定 `fleetworkspace-member`/`readonly`，验收 Kcloude RBAC、impersonation 和下游 RoleBinding；验证 `fleet-local` 与未绑定 workspace 被拒绝。**
-- [ ] **Step 7: 运行 `bash scripts/test-all.sh`、`bash scripts/build-all.sh`、`npm run build`、`git diff --check`、`node --check backend/deploy/scripts/gen-seed.mjs`。**
+- [ ] **Step 7: 运行 `bash scripts/test-all.sh`、`bash scripts/build-all.sh`、`npm run build`、`git diff --check`、`node --check deploy/scripts/gen-seed.mjs`。**
 - [ ] **Step 8: 卸载 Fleet、删除测试 CRD/Namespace/Workspace/用户、临时库、Git 服务、服务和临时文件，确认端口与集群恢复。**
 - [ ] **Step 9: 更新两份 Rancher 对齐文档，记录实际验证结果和未覆盖边界。**
 

@@ -37,7 +37,7 @@
 ## 门禁
 - `bash scripts/build-all.sh` 通过（16 模块）。
 - `bash scripts/test-all.sh` 通过（含新增 `auditlog`、`k8s`、auth PRTB SA、cluster Agent TLS、workload pod spec 测试）。
-- `cd kcloude-web && npm run build` 通过。
+- `cd apps/web && npm run build` 通过。
 
 ## 未完成与未验收
 见 `docs/PENDING_ACCEPTANCE.md`。
@@ -49,7 +49,7 @@
 ## 2026-12-30 本地收尾与运行时验收补充
 
 - **kubeconfig Token 设置运行时验收**：临时设置 `kubeconfig-default-token-ttl-minutes=5` 后生成 kubeconfig 的 `expires` 约 5 分钟后；设置 `kubeconfig-generate-token=false` 后生成动作返回 400「平台已禁用 kubeconfig 内嵌 Token」；已恢复 `43200` 与 `true`。
-- **RBAC 单测与系统账号白名单**：`kcloude-auth/internal/rbac/global_access_test.go` 补齐 restricted-admin 矩阵、全局命名空间访问与 `inheritedClusterRules` 单测；`system_account.go` 实现 `system://` 动作白名单并拒绝越界路径/动作，`/internal/rbac/authorize` 拒绝系统账号时写审计，新增 `system_account_test.go`。修复全局角色规则匹配后未对全部 scope 生效的问题。
+- **RBAC 单测与系统账号白名单**：`services/auth/internal/rbac/global_access_test.go` 补齐 restricted-admin 矩阵、全局命名空间访问与 `inheritedClusterRules` 单测；`system_account.go` 实现 `system://` 动作白名单并拒绝越界路径/动作，`/internal/rbac/authorize` 拒绝系统账号时写审计，新增 `system_account_test.go`。修复全局角色规则匹配后未对全部 scope 生效的问题。
 - **P7 webhook 规则全集**：`docs/P7_WEBHOOK_RULES.md` 完成 27 个唯一 GVR 对照（2 项 not-applicable：`clusterproxyconfigs`、`clusterauthtokens`）。补充 `nodedriver` 被机器池/集群引用时禁止删除（`kontainerdriverUsageCount`），`RoleTemplate` 增加 `administrative` 仅 cluster context 校验与删除前 GlobalRole `inheritedClusterRoles` 引用检查（`roleTemplateInheritedReference`），新增 `TestValidateRoleTemplateAdministrative`；剩余差异（LDAP 属性/过滤器、引用检查未单测/运行时）见 PENDING。
 - **集群管理运行时**：`importYaml` 导入更新集群 description/cni 返回 200；`agentDeploymentCustomization`（`imagePullPolicy: Always`、`priorityClassName: high-priority`）、`agentEnvVars`（`value`/`valueFrom`）与 `agent-tls-mode=system-store`（`KCLOUDE_TLS_MODE`）注入 Agent manifest 已运行时核对；`managed-system-upgrade-controller` 自动安装实现并通过内部接口在 Docker Desktop 安装 `system-upgrade-controller 106.0.0`（`cattle-system` Ready 1/1、`plans.upgrade.cattle.io` CRD 存在），`upgradeKubernetes` 缺 CRD 自动安装重试路径新增单测。
 - **审计转发运行时**：Syslog UDP `127.0.0.1:5514` 收到登录失败审计事件（`action=POST /api/auth/login`、`result=拒绝`）；修复 Kafka 转发缺少初始化/发布的问题后，`kcloudde.audit` 消费到同一登录失败事件；`auditForwardType` 枚举为小写 `syslog`/`webhook`/`kafka`。测试后已清理设置。

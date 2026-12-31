@@ -75,14 +75,14 @@
 
 | ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状（代码依据） | 分类 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| A01 | 本地用户创建/更新/启停/重置密码/删除，管理员保护 | `authn_types.go`、`pkg/auth/providers/local`、`controllers/management/auth/user`、webhook `users` | 动作 `kcloude-auth/cmd/server/main.go:209-226`；bcrypt `:67,93,226`；内置管理员保护 `:211,299` | partial | 用户字段与状态语义对齐；删除级联见 A12 | OrbStack | P7 |
+| A01 | 本地用户创建/更新/启停/重置密码/删除，管理员保护 | `authn_types.go`、`pkg/auth/providers/local`、`controllers/management/auth/user`、webhook `users` | 动作 `services/auth/cmd/server/main.go:209-226`；bcrypt `:67,93,226`；内置管理员保护 `:211,299` | partial | 用户字段与状态语义对齐；删除级联见 A12 | OrbStack | P7 |
 | A02 | UserAttribute（Provider 额外属性与组关系） | `authn_types.go`、`user_attribute_handler.go`、webhook `userattribute` | principals/groups/group-members 表已建；无独立 UserAttribute 模型 | partial | 补属性模型 | 单测 | P7 |
 | A03 | 用户偏好 | `user_types.go`、`api/steve/userpreferences` | 只有个人资料表单 | partial | 表格偏好、每页数量、语言 | 单测 | P7 |
-| A04 | 全部 15 个 Auth Provider | `pkg/auth/providers`、`authn_types.go` | `auth_providers.go`、`saml_providers.go`、`provider_slo.go`；密钥 AES-GCM（`kcloude-common/k8s/crypto.go:17,33`） | implemented | 生产真实 IdP 验收未做 | 协议级单测 | — |
+| A04 | 全部 15 个 Auth Provider | `pkg/auth/providers`、`authn_types.go` | `auth_providers.go`、`saml_providers.go`、`provider_slo.go`；密钥 AES-GCM（`packages/common/k8s/crypto.go:17,33`） | implemented | 生产真实 IdP 验收未做 | 协议级单测 | — |
 | A05 | Provider 启停、测试连接、注销 | `pkg/auth/providers`、`auth_config.go` | 已实现 | implemented | — | 单测 | — |
 | A06 | Principal/Group 搜索、刷新、组成员 | `pkg/auth/principals`、`providerrefresh` | 已实现手工与周期刷新 | partial | refresh token 持久化；真实 IdP 组变更验收 | 单测 | P7 |
-| A07 | 会话 Token、登出失效 | `authn_types.go` Token、`pkg/auth/tokens` | JWT + `tokenVersion`，逐请求比较 `kcloude-auth/internal/rpc/handler.go:218` | partial | Token 元数据（描述、clusterId、enabled）未对齐 | 单测 | P7 |
-| A08 | API Token：继承用户权限、可选 clusterId、TTL、描述、启用、哈希 | `authn_types.go` Token、`pkg/auth/tokens`、`token-hashing` | sha256 `kcloude-system/cmd/server/tokens.go:39`；过期检查 `:253`；`scope` 为角色名列表 `:122-124,259-263` | different | scope 改为继承用户权限 + 可选集群范围 | OrbStack | P7 |
+| A07 | 会话 Token、登出失效 | `authn_types.go` Token、`pkg/auth/tokens` | JWT + `tokenVersion`，逐请求比较 `services/auth/internal/rpc/handler.go:218` | partial | Token 元数据（描述、clusterId、enabled）未对齐 | 单测 | P7 |
+| A08 | API Token：继承用户权限、可选 clusterId、TTL、描述、启用、哈希 | `authn_types.go` Token、`pkg/auth/tokens`、`token-hashing` | sha256 `services/system/cmd/server/tokens.go:39`；过期检查 `:253`；`scope` 为角色名列表 `:122-124,259-263` | different | scope 改为继承用户权限 + 可选集群范围 | OrbStack | P7 |
 | A09 | 过期/吊销 Token 清理 | `pkg/auth/tokens/purge_daemon.go` | 全仓库无清理任务 | missing | 新增清理循环 | 单测 | P7 |
 | A10 | Kcloude MFA | 无 | 已实现 TOTP 与强制绑定 | custom-only | 保留 | — | — |
 | A11 | 改密、设密、首登强制改密、bootstrap 管理员密码 | `ChangePasswordInput`、`SetPasswordInput`、`bootstrap_password.go`、`resetpassword.go`、`first-login` 设置 | 有改密与重置；首登改密、bootstrap 密码无 | partial | 补首登改密；bootstrap 按环境变量保留 | OrbStack | P7 |
@@ -94,12 +94,12 @@
 
 | ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状（代码依据） | 分类 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| B01 | RoleTemplate：context、rules、继承、builtin、locked、administrative、hidden、聚合标签、创建者默认 | `authz_types.go`、`rolebuilder.go`、webhook `roletemplate` | `kcloude-auth/internal/rbac/types.go:31-40` 有 context/rules/inherited/builtin/locked | partial | 补 administrative、hidden、labels、creatorDefault | 单测 | P7 |
+| B01 | RoleTemplate：context、rules、继承、builtin、locked、administrative、hidden、聚合标签、创建者默认 | `authz_types.go`、`rolebuilder.go`、webhook `roletemplate` | `services/auth/internal/rbac/types.go:31-40` 有 context/rules/inherited/builtin/locked | partial | 补 administrative、hidden、labels、creatorDefault | 单测 | P7 |
 | B02 | 内置角色全集 | `role_data.go`、`pkg/rbac/common.go`、`pkg/data/dashboard/fleet.go` | 核心角色已内置，缺口清单见 §6 | partial | 按阶段补齐（P7/P8/P9/P10） | 单测 | P7+ |
 | B03 | GlobalRole/Binding、新用户默认角色、restricted-admin | `authz_types.go`、`globalroles`、webhook `globalrole`/`globalrolebinding` | `types.go:42-66`；`newUserDefault` 仅字段与前端列（`rbac.jsx:68`），无应用代码 | partial | 创建用户时应用默认角色；补 restricted-admin 等 | OrbStack | P7 |
 | B04 | CRTB 与集群成员 | `crtb_handler.go`、`managementuser/rbac` | `types.go:78-84`；下游 ClusterRoleBinding `downstream_rbac.go:204-229`；Pending `:96,126` | implemented | — | OrbStack | — |
 | B05 | PRTB 与项目成员（含 ServiceAccount 主体） | `prtb_handler.go`、`prtb_sa_controller` | `types.go:86-93`，主体仅用户/组 | partial | 补 ServiceAccount 主体 | 单测 | P7 |
-| B06 | 下游 RBAC 同步与 impersonation | `managementuser/rbac`、`impersonation_handler` | impersonation `kcloude-common/k8s/kubeconfig.go:297-302`；reconcile `downstream_reconcile.go`；管理员不走 impersonation，用平台凭据操作（`kubeconfig.go:320-321`） | partial | 管理员也按身份 impersonation；自定义 RoleTemplate 的下游规则矩阵 | OrbStack | P7 |
+| B06 | 下游 RBAC 同步与 impersonation | `managementuser/rbac`、`impersonation_handler` | impersonation `packages/common/k8s/kubeconfig.go:297-302`；reconcile `downstream_reconcile.go`；管理员不走 impersonation，用平台凭据操作（`kubeconfig.go:320-321`） | partial | 管理员也按身份 impersonation；自定义 RoleTemplate 的下游规则矩阵 | OrbStack | P7 |
 | B07 | 聚合角色模板 | `aggregated-role-templates`、`roletemplates/common.go` | 未见对应实现 | partial | 下游聚合 ClusterRole | OrbStack | P7 |
 | B08 | Fleet Workspace 权限 | `FleetWorkspacePermission`、`fleetworkspace` | 已实现 `fleetworkspace-*` 角色与 RoleBinding 同步（P4） | implemented | — | OrbStack | — |
 | B09 | 创建者成为 owner（Project/Cluster/ClusterTemplate） | webhook `project`、`clustertemplate_rbac.go` | P8 已实现：供给集群创建者自动绑定 `cluster-owner`，模板成员绑定与 Project 绑定调用安全服务；本地用 `p8alice`/`p8bob` 验证创建者可见/可暂停删除、他人 403，模板成员路径待复验 | implemented | 模板成员/Project 绑定运行时复验 | 本地运行时 | P8 |
@@ -109,7 +109,7 @@
 | B13 | 默认管理员与保护 | `ensure_admin_user.go`、`no-default-admin` | 有内置 admin 保护 | partial | `no-default-admin` 语义 | 单测 | P7 |
 | B14 | 遗留绑定清理 | `legacy_grb_cleaner`、`legacy_rt_cleaner`、`legacy_prtb_cleaner` | 不适用 | not-applicable | — | — | — |
 | B15 | 校验规则：globalrole、globalrolebinding、roletemplate、crtb、prtb、project | rancher-webhook v0.7.0 对应包 | 业务层有部分校验 | partial | 按 webhook 规则补齐 | 单测 | P7 |
-| B16 | 未识别资源的默认授权 | Rancher 默认拒绝 | `knownAPIModules` 白名单 + `TestUnknownModuleDefaultsToDeny`（`kcloude-auth/internal/rbac/permission.go`），未登记模块默认拒绝 | implemented | — | 单测 | P5 |
+| B16 | 未识别资源的默认授权 | Rancher 默认拒绝 | `knownAPIModules` 白名单 + `TestUnknownModuleDefaultsToDeny`（`services/auth/internal/rbac/permission.go`），未登记模块默认拒绝 | implemented | — | 单测 | P5 |
 
 ### 5.3 C 租户、Project、Namespace 与配额
 
@@ -171,8 +171,8 @@
 | E06 | CronJob | 同 E01 | 已实现 | implemented | — | OrbStack | — |
 | E07 | ReplicaSet | 同 E01 | 已实现 | implemented | — | OrbStack | — |
 | E08 | 完整 PodTemplate 表单 | `norman/customization/workload` | 已实现 | implemented | — | OrbStack | — |
-| E09 | YAML Apply/Dry-run/Diff | `norman/customization/yaml` | 通用资源接口有 dry-run 与 diff（`kcloude-cluster/cmd/server/generic_resources.go:572-741`）；工作负载页的「YAML 导入」是立即生效的 apply（`kcloude-workload/cmd/server/k8s.go:1457-1617`）；diff 是朴素 JSON 比较，未经服务端合并 | partial | 工作负载入口补 dry-run/diff；diff 按服务端语义 | OrbStack | P7 |
-| E10 | Watch/Informer/事件推送 | `managementuser/healthsyncer`、`managementagent/workload` | Agent 监听 22 种资源（`kcloude-agent/cmd/agent/informers.go:25-48`）；resync 为 0，500ms 合并窗口；未监听 events、namespaces、serviceaccounts | partial | 按需扩展监听；断线重连验收 | OrbStack | P7 |
+| E09 | YAML Apply/Dry-run/Diff | `norman/customization/yaml` | 通用资源接口有 dry-run 与 diff（`services/cluster/cmd/server/generic_resources.go:572-741`）；工作负载页的「YAML 导入」是立即生效的 apply（`services/workload/cmd/server/k8s.go:1457-1617`）；diff 是朴素 JSON 比较，未经服务端合并 | partial | 工作负载入口补 dry-run/diff；diff 按服务端语义 | OrbStack | P7 |
+| E10 | Watch/Informer/事件推送 | `managementuser/healthsyncer`、`managementagent/workload` | Agent 监听 22 种资源（`services/agent/cmd/agent/informers.go:25-48`）；resync 为 0，500ms 合并窗口；未监听 events、namespaces、serviceaccounts | partial | 按需扩展监听；断线重连验收 | OrbStack | P7 |
 | E11 | Helm release 查看 | `catalog.cattle.io/v1` | 已实现（P4） | implemented | — | OrbStack | — |
 | E12 | Windows 工作负载支持 | `managementuser/windows`、`windows_types.go` | 可通过通用字段表达，无专属处理 | partial | 调度与污点处理 | 单测 | P7 |
 | E13 | 工作负载健康汇总 | `managementuser/healthsyncer` | 仅就绪副本数 | partial | 健康条件 | OrbStack | P7 |
@@ -182,18 +182,18 @@
 
 | ID | Rancher 能力 | v2.11.0 依据 | Kcloude 现状 | 分类 | 处置与目标 | 验收 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| F01 | Service 完整 spec | `managementagent/{endpoints,externalservice}` | 已实现；不支持 ExternalName，selector 只支持 k=v，Service 自身的 labels 被设成 pod selector（`kcloude-network/cmd/server/k8s.go:183`） | implemented | 修正 labels 行为 | OrbStack | P7 |
+| F01 | Service 完整 spec | `managementagent/{endpoints,externalservice}` | 已实现；不支持 ExternalName，selector 只支持 k=v，Service 自身的 labels 被设成 pod selector（`services/network/cmd/server/k8s.go:183`） | implemented | 修正 labels 行为 | OrbStack | P7 |
 | F02 | Ingress 完整规则/TLS | `managementagent/{ingress,ingresshostgen}` | 已实现 | implemented | 主机名生成见 F16 | OrbStack | — |
 | F03 | NetworkPolicy | `managementuser/networkpolicy` | 已实现 | implemented | — | OrbStack | — |
 | F04 | Endpoints/DNS 关联视图 | `managementagent/{endpoints,dnsrecord}` | 有 kubeEndpoint 类型，无独立视图 | missing | 端点与 DNS 记录页面 | OrbStack | P7 |
 | F05 | Ingress Controller 状态 | dashboard 集成 | 已实现 | implemented | — | OrbStack | — |
 | F06 | Istio / Service Mesh | rancher-istio chart、`istio-virtual-service-ui` | implemented | 已实现 Istio 集群工具安装与 VirtualService/DestinationRule 页面/CRUD、Feature 开关；OrbStack 与 Docker Desktop 已安装并验证资源 CRUD/kubectl/412；Kiali/真实网关流量未验收 | 单测 + 本地运行时 | P10 |
-| F07 | PVC 完整 spec 与扩容 | `norman/customization/persistentvolumeclaim` | 扩容已实现；创建不支持 volumeMode、dataSource（PVC 克隆）、selector（`kcloude-storage/cmd/server/k8s.go:80-148`） | partial | 创建 PVC 时可选 dataSource/volumeMode | OrbStack | P7 |
+| F07 | PVC 完整 spec 与扩容 | `norman/customization/persistentvolumeclaim` | 扩容已实现；创建不支持 volumeMode、dataSource（PVC 克隆）、selector（`services/storage/cmd/server/k8s.go:80-148`） | partial | 创建 PVC 时可选 dataSource/volumeMode | OrbStack | P7 |
 | F08 | PV | K8s 资源 | 已实现 | implemented | — | OrbStack | — |
-| F09 | StorageClass 与默认类 | `norman/store/storageclass` | 已实现，含默认类切换（`kcloude-storage/cmd/server/k8s.go:359-378,493-520`）；缺 mountOptions、allowedTopologies；切换默认类非原子 | implemented | 补字段；原子化 | OrbStack | P7 |
+| F09 | StorageClass 与默认类 | `norman/store/storageclass` | 已实现，含默认类切换（`services/storage/cmd/server/k8s.go:359-378,493-520`）；缺 mountOptions、allowedTopologies；切换默认类非原子 | implemented | 补字段；原子化 | OrbStack | P7 |
 | F10 | VolumeSnapshot | K8s snapshot CRD | 已实现 | implemented | — | OrbStack | — |
 | F11 | ConfigMap | `norman/store/secret` 同类 | 已实现 | implemented | — | OrbStack | — |
-| F12 | Secret 值查看与 immutable | `norman/customization/secret`、`norman/store/secret` | values 动作与 immutable 保护已实现；读明文与「config 模块写权限」绑定，靠角色名约定判断（`kcloude-gateway/cmd/server/authorize.go:113-150`） | implemented | 随 RBAC 对齐改为按资源权限 | OrbStack | P7 |
+| F12 | Secret 值查看与 immutable | `norman/customization/secret`、`norman/store/secret` | values 动作与 immutable 保护已实现；读明文与「config 模块写权限」绑定，靠角色名约定判断（`services/gateway/cmd/server/authorize.go:113-150`） | implemented | 随 RBAC 对齐改为按资源权限 | OrbStack | P7 |
 | F13 | HPA | `norman/store/hpa` | P4b 已下线本地评估循环与 `evaluate`；原生 HPA 支持完整 `autoscaling/v2` 指标与 `behavior`；OrbStack 验收通过（CPU 与自定义指标 HPA `ScalingActive=True`） | implemented | — | OrbStack | P4b |
 | F14 | PDB/LimitRange/ResourceQuota/CRD 动态资源 | Steve 通用资源 | 已实现 | implemented | — | OrbStack | — |
 | F15 | ServiceAccount、Certificate、Registry、BasicAuth/SSH | `project.cattle.io/v3` | 已实现 | implemented | — | OrbStack | — |
@@ -228,7 +228,7 @@
 | H04 | 告警规则 | PrometheusRule | 本地评估引擎已下线；PrometheusRule / ServiceMonitor / PodMonitor 为真实资源 CRUD（项目成员在自身命名空间、cluster-owner 在组件命名空间均实测） | implemented | — | OrbStack | — |
 | H05 | Receiver/Route/Silence/恢复 | AlertmanagerConfig、rancher-alerting-drivers | 全链路实测：告警 → 命名空间级 AlertmanagerConfig 路由 → 集群内 webhook 接收器 → 事件 → 静默（Alertmanager `suppressed`）→ 解除 → resolved。与 Rancher 一致的限制：告警默认不带 `namespace` 标签，规则需显式声明才能命中同命名空间路由（rancher/rancher#41585） | implemented | 限制写入文档 | OrbStack | — |
 | H06 | 告警事件查询/确认/静默 | Monitoring UI | 事件从集群 Alertmanager 同步（30s 轮询 + 手动 sync），ack / related-logs / silence 动作；resolve 每个事件只记一次 | implemented | — | OrbStack | — |
-| H07 | 通知渠道 | rancher-alerting-drivers | 告警通知经 Alertmanager 接收器；平台通知 `kcloude-system/notify.go`：Webhook / 短信 / 邮件真实投递实测，未配置渠道 501，审计脱敏；企业微信 / Slack / PagerDuty 未端到端验证 | implemented | 企微 / Slack / PagerDuty 端到端 | OrbStack | — |
+| H07 | 通知渠道 | rancher-alerting-drivers | 告警通知经 Alertmanager 接收器；平台通知 `services/system/notify.go`：Webhook / 短信 / 邮件真实投递实测，未配置渠道 501，审计脱敏；企业微信 / Slack / PagerDuty 未端到端验证 | implemented | 企微 / Slack / PagerDuty 端到端 | OrbStack | — |
 | H08 | Logging：Flow/ClusterFlow/Output/ClusterOutput | rancher-logging chart | `logging_resources.go`：Flow / Output（项目成员）与 ClusterFlow / ClusterOutput（cluster-owner，控制命名空间）增删改查实测通过；Flow 校验接受 operator 4 的 localOutputRefs / globalOutputRefs | implemented | — | OrbStack | — |
 | H09 | 日志采集与检索 | rancher-logging | Pod → Fluent Bit → fluentd → Kafka → ES / MySQL，约 40 秒可检索；ES 停机回退 MySQL；ES `kubernetes*` 字段改 flattened 映射 | implemented | — | OrbStack | — |
 | H10 | 事件中心 | K8s Events | `events_center.go`：admin 全量、项目成员只见自身命名空间、越权 403 实测通过 | implemented | — | OrbStack | — |
@@ -392,7 +392,7 @@ P9 已实现 `kcloude-provisioning` 托管集群（AKS/EKS/GKE）与 Kontainer �
 | 2 | 发布管理（`/delivery/releases`） | `releaseRollbackAction`、`releasePauseAction` 与创建发布时的镜像更新，改为调用工作负载模块的接口（回滚到版本、暂停）；`release_loop.go` 保留为只读状态同步 | 发布台账表 `delivery_releases`、页面、日志动作 | P4b |
 | 3 | HPA 本地评估 | 删除 `evaluate` 动作、`hpaAutoEvaluateLoop`、`collectHPAMetric`、`applyHPAScale`、`metrics` 策略字段与评估写入的状态字段；前端去掉「评估」与创建后自动评估 | 表 `config_hpas` 作为原生 HPA 的同步与 CRUD 保留（一表两用，不能整表删） | P4b |
 | 4 | 告警本地评估引擎 | `pipeline.go` 中 `engine=kcloude` 的评估与规则测试；规则只以 PrometheusRule 存在 | 告警事件历史（数据源 Alertmanager） | P5 |
-| 5 | 通知渠道与告警发送 | `kcloude-system/notify.go` 的告警发送改为 Alertmanager Receiver/Route | 非告警类平台通知；附加 Receiver 类型 | P5 |
+| 5 | 通知渠道与告警发送 | `services/system/notify.go` 的告警发送改为 Alertmanager Receiver/Route | 非告警类平台通知；附加 Receiver 类型 | P5 |
 | 6 | 巡检任务、自定义安全扫描 | 两者各 6 项硬编码检查（无规则 id），并入 ClusterScan 模型：调度、运行、报告、保留、告警按 Rancher；改用调用者身份（现用平台身份） | 检查规则作为「自定义 Benchmark」 | P6 |
 | 7 | 卷快照备份策略 | 只对齐流程层：按需执行、周期计划、保留份数（现为自由文本）、恢复的参数与状态语义向 Rancher 备份看齐 | PVC 快照备份本身（表 `ops_backups`、页面） | P6 |
 | 8 | 审计日志与审计转发 | 审计级别、格式、字段与脱敏、留存按 Rancher；补齐覆盖（§9） | 审计查询 API、ES 检索、转发 | P7 |
@@ -409,19 +409,19 @@ P9 已实现 `kcloude-provisioning` 托管集群（AKS/EKS/GKE）与 Kontainer �
 
 | 项 | 内容 |
 |---|---|
-| 后端文件 | `kcloude-delivery/cmd/server/gitops.go`（672 行）、`gitops_loop.go`（111 行）、`k8s.go`（共用 helper，242 行）、`main.go:17-34`（资源定义） |
+| 后端文件 | `services/delivery/cmd/server/gitops.go`（672 行）、`gitops_loop.go`（111 行）、`k8s.go`（共用 helper，242 行）、`main.go:17-34`（资源定义） |
 | 路由 | CRUD `/api/delivery/gitops-apps[...]`（`crud.go:414-422`）；动作 `POST /api/delivery/gitops-apps/:id/diff`、`/sync`、`/rollback`（`main.go:29-33`） |
 | 后台循环 | `startGitOpsAutoSync`（`gitops_loop.go:32-47`）：`GITOPS_SYNC_INTERVAL` 默认 5m、最小 1m、`0` 关闭（`:18-29`），启动后等 45s（`:40`）；`runAutoGitOpsSync`（`:50-111`）遍历 `autoSync != false` 的记录，整轮 15m、单应用 3m（`:51,88`），逐条 `performGitOpsSync` 后写回 |
 | 引擎做什么 | `materializeGit` 直接 `exec` 系统 `git` clone/checkout（`gitops.go:120-168`；`exec.CommandContext` `:134,150,162`）；本地路径需 `GITOPS_ALLOW_LOCAL=1`（`:30-45`）；`loadGitManifests` 解析 YAML（`:213`）；`applyManifest` 走 dynamic client（diff 时 dry-run）（`:367`）；`pruneGitOpsResources` 删除"上次应用过、本次 Git 已不存在"的资源（`:400-431`）；`performGitOpsSync`（`:433-549`）：逐个 apply → 健康度只看 Deployment 就绪（`:490-509`）→ 可选 prune（`:511-521`）→ 写回 `appliedResources/syncedCommit/previousRevision/sync/health/lastSyncAt/lastAppliedCount/lastSyncErrorCount`；回滚 = 用 `previousRevision` 重新同步（`:575-598`）；diff = dry-run 与 live 深比较（`:600-671`）；系统命名空间禁止写入（`:358,376`）。未见 Helm/Kustomize 处理 |
 | 表 / `data` 字段 | `delivery_gitops_apps`（`01_schema.sql:515-525`；identity `cluster/namespace/name`）：`name, cluster, namespace, repo, path, revision, autoSync(默认 true), prune(默认 true), untrusted(默认 !管理员), sync, health, appliedResources(Hidden), syncedCommit, previousRevision, lastSyncAt, lastAppliedCount, lastSyncErrorCount, updated` |
-| 前端 | 页面 `kcloude-web/src/pages/delivery.jsx` 的 `GitOps`（`:18-101`）：`ServerTable module="delivery" resource="gitops-apps"`（`:82-83`）；行操作 查看差异对比(diff)/编辑/同步(sync)/回滚到上一提交(rollback)/查看 YAML/删除（`:70-72`）；路由 `/delivery/gitops`（`App.jsx:112`）；菜单「Kcloude GitOps（自有）」（`menu.jsx:126`）。API 仅用通用 `api/client.js`（`createResource/updateResource/removeResource/runResourceAction`，无专用 client 函数） |
-| 副作用 / 其他引用 | 同步后 `TriggerClusterSync`（`gitops.go:561`）；Redis 失效键 `kcloudde:crud:delivery_gitops_apps:ver`（`gitops_loop.go:108-109`）；网关通用审计（非 GET）；RBAC 别名 `gitops-apps → gitrepos`（`kcloude-auth/internal/rbac/permission.go:43`），内置角色规则含 `"gitrepos"`（`builtin.go:14,322`；`:164,178,196` 的 gitrepos 属 Fleet API 组，勿误删）；`developerWritePrefixes` 含 `/api/delivery/`（`kcloude-gateway/cmd/server/authorize.go:50`）；作用域 `delivery → project`（`permission.go` `resourceScope`）；通用集群清理（`main.go:24` ClusterScoped）；`invalidateResourceCache` 表清单（`kcloude-cluster/cmd/server/main.go:1947`）。Agent informer：无专用 |
+| 前端 | 页面 `apps/web/src/pages/delivery.jsx` 的 `GitOps`（`:18-101`）：`ServerTable module="delivery" resource="gitops-apps"`（`:82-83`）；行操作 查看差异对比(diff)/编辑/同步(sync)/回滚到上一提交(rollback)/查看 YAML/删除（`:70-72`）；路由 `/delivery/gitops`（`App.jsx:112`）；菜单「Kcloude GitOps（自有）」（`menu.jsx:126`）。API 仅用通用 `api/client.js`（`createResource/updateResource/removeResource/runResourceAction`，无专用 client 函数） |
+| 副作用 / 其他引用 | 同步后 `TriggerClusterSync`（`gitops.go:561`）；Redis 失效键 `kcloudde:crud:delivery_gitops_apps:ver`（`gitops_loop.go:108-109`）；网关通用审计（非 GET）；RBAC 别名 `gitops-apps → gitrepos`（`services/auth/internal/rbac/permission.go:43`），内置角色规则含 `"gitrepos"`（`builtin.go:14,322`；`:164,178,196` 的 gitrepos 属 Fleet API 组，勿误删）；`developerWritePrefixes` 含 `/api/delivery/`（`services/gateway/cmd/server/authorize.go:50`）；作用域 `delivery → project`（`permission.go` `resourceScope`）；通用集群清理（`main.go:24` ClusterScoped）；`invalidateResourceCache` 表清单（`services/cluster/cmd/server/main.go:1947`）。Agent informer：无专用 |
 
 #### 发布管理（kcloude-delivery）
 
 | 项 | 内容 |
 |---|---|
-| 后端文件 | `kcloude-delivery/cmd/server/release_loop.go`（146 行）；发布逻辑在 `k8s.go`：`releaseScope :30`、`releaseRevision :41`、`releaseValidateCreate :48`、`releaseBeforeCreate :67`、`releaseRollbackAction :106`、`releasePauseAction :154`、`releaseLogsAction :197`；`main.go:35-53` 资源、`migrateReleaseIdentity :57-89`（启动时改 `identity_key` 生成表达式） |
+| 后端文件 | `services/delivery/cmd/server/release_loop.go`（146 行）；发布逻辑在 `k8s.go`：`releaseScope :30`、`releaseRevision :41`、`releaseValidateCreate :48`、`releaseBeforeCreate :67`、`releaseRollbackAction :106`、`releasePauseAction :154`、`releaseLogsAction :197`；`main.go:35-53` 资源、`migrateReleaseIdentity :57-89`（启动时改 `identity_key` 生成表达式） |
 | 路由 | CRUD `/api/delivery/releases[...]`（`BeforeUpdate` 一律拒绝「发布记录是历史存档」`main.go:49-51`）；动作 `POST /api/delivery/releases/:id/logs`、`/rollback`、`/pause`（`:52-56`） |
 | 后台循环 | `startReleaseReconcileLoop`（`release_loop.go:22-38`）：默认 30s（`RELEASE_RECONCILE_INTERVAL`，最小 10s），启动后等 30s；`reconcileReleases`（`:40-135`）：读 Deployment 镜像与状态；live 镜像 ≠ 记录镜像 → 标「已被取代」（`:94-101`）；「发布中/已回滚到此版本」就绪 → 「已发布」并写 `progress/finishedAt`（`:118-127`）。**只读** K8s |
 | K8s 操作 | 创建发布 = 改 Deployment `containers[0].image` 并 Update（`k8s.go:87-88`）；回滚 = 把镜像改回记录值 + Update（`:126-127`）；暂停 = 翻转 `deployment.spec.paused` + Update（`:173-174`）；日志 = 读 Pod 日志（`:197`）。**没有 scale、没有 rollout restart**；`strategy` 只是记录/筛选字段（仅出现在 `main.go:40` 的 Filter），未见按策略执行的不同代码路径 |
@@ -433,46 +433,46 @@ P9 已实现 `kcloude-provisioning` 托管集群（AKS/EKS/GKE）与 Kontainer �
 
 | 项 | 内容 |
 |---|---|
-| 后端文件 | `kcloude-config/cmd/server/main.go`：`evaluateHPA :155`、`evaluateAllHPAs :274`、`hpaAutoEvaluateLoop :334`、`start()` 中 `go hpaAutoEvaluateLoop(conn)` `:364`、`hpas` 资源 `:406-423`；`k8s.go`：`collectHPAMetric :49`、`applyHPAScale :157`、`hpaBeforeUpdate :590`、`applyNativeHPA :647`、`liveTargetReplicas :764`、`deleteKubeHPA :785` |
+| 后端文件 | `services/config/cmd/server/main.go`：`evaluateHPA :155`、`evaluateAllHPAs :274`、`hpaAutoEvaluateLoop :334`、`start()` 中 `go hpaAutoEvaluateLoop(conn)` `:364`、`hpas` 资源 `:406-423`；`k8s.go`：`collectHPAMetric :49`、`applyHPAScale :157`、`hpaBeforeUpdate :590`、`applyNativeHPA :647`、`liveTargetReplicas :764`、`deleteKubeHPA :785` |
 | 路由 / 动作 | CRUD `/api/config/hpas[...]`；动作 `POST /api/config/hpas/:id/evaluate`（`main.go:421`） |
 | 后台循环 | `hpaAutoEvaluateLoop`：每 30s（`HPA_EVAL_INTERVAL`，最小 1s，`main.go:335-339`）调 `evaluateAllHPAs`（全表，整轮 2m、单条 15s，`:274-331`） |
 | 语义 | 平台侧按 `data.metrics[]`（`type/threshold/targetReplicas`）读真实指标做阈值判断；超阈值 → 目标副本 = 命中规则最大值，夹在 `[min,max]` → `applyHPAScale` **直接改 `Deployment.spec.replicas`**（`k8s.go:157-183`）；无真实数据的指标跳过。同时又创建/更新原生 `autoscaling/v2` HPA（`applyNativeHPA`，注释自述"不替代 Kubernetes 控制器状态"），两套机制可能互相拉扯 |
 | 写入的 DB 字段 | `evaluatedAt`、`current`、`status`(Scaling/Stable)、`lastScaleAt`、`lastScaleFrom`、`lastScaleTo`、`lastScaleReason`（`main.go:226-247,258`）。表 `config_hpas`（`01_schema.sql:251-261`；identity `cluster/namespace/name`）；其余字段：`name, namespace, cluster, target, min, max, metrics[], type` |
-| 前端 | `kcloude-web/src/pages/config.jsx` 的 `Autoscaling`（`:319-589`）：`evaluateHpa → runResourceAction('config','hpas',row,'evaluate')`（`:377-379`）；创建/更新后自动评估（`:424-430`）；`ServerTable module="config" resource="hpas"`（`:524`）；路由 `/config/autoscaling`（`App.jsx:85`）；菜单「弹性伸缩」（`menu.jsx:75`） |
-| Agent informer | 监听 `autoscaling/v2 horizontalpodautoscalers`（`kcloude-agent/cmd/agent/informers.go:45`），能力名 `"hpa"` |
-| 保留 vs 退役 | `config_hpas` 同时是集群同步表（cluster 服务同步时写入，`kubeHPA` 结构 `kcloude-cluster/cmd/server/main.go:450`；删除记录会删集群对象 `kcloude-config/cmd/server/main.go:418-419`）。**只应退役** `evaluate` 动作 + 循环 + `metrics` 策略字段 + 原生 HPA 双写里与 Rancher 冲突的部分；同步与 CRUD 保留 |
+| 前端 | `apps/web/src/pages/config.jsx` 的 `Autoscaling`（`:319-589`）：`evaluateHpa → runResourceAction('config','hpas',row,'evaluate')`（`:377-379`）；创建/更新后自动评估（`:424-430`）；`ServerTable module="config" resource="hpas"`（`:524`）；路由 `/config/autoscaling`（`App.jsx:85`）；菜单「弹性伸缩」（`menu.jsx:75`） |
+| Agent informer | 监听 `autoscaling/v2 horizontalpodautoscalers`（`services/agent/cmd/agent/informers.go:45`），能力名 `"hpa"` |
+| 保留 vs 退役 | `config_hpas` 同时是集群同步表（cluster 服务同步时写入，`kubeHPA` 结构 `services/cluster/cmd/server/main.go:450`；删除记录会删集群对象 `services/config/cmd/server/main.go:418-419`）。**只应退役** `evaluate` 动作 + 循环 + `metrics` 策略字段 + 原生 HPA 双写里与 Rancher 冲突的部分；同步与 CRUD 保留 |
 | 其他引用 | RBAC 别名 `hpas → horizontalpodautoscalers`（`permission.go:30`），内置规则（`builtin.go:12,320`）；Redis 键 `kcloudde:crud:config_hpas:ver`（`main.go:352`）；通用集群清理 |
 
 #### 巡检任务（kcloude-ops）
 
 | 项 | 内容 |
 |---|---|
-| 后端文件 | `kcloude-ops/cmd/server/inspect.go`（249 行）、`scheduler.go`（147 行）、`main.go:46-61`（资源）、`:120-122`（启动调度器） |
+| 后端文件 | `services/ops/cmd/server/inspect.go`（249 行）、`scheduler.go`（147 行）、`main.go:46-61`（资源）、`:120-122`（启动调度器） |
 | 表 / `data` 字段 | `ops_inspections`（`01_schema.sql:504-514`；identity `cluster/name`）：`name, cluster, schedule(5 段 cron), status(完成/有警告/需关注), lastRun, duration, passed, warnings, failed, lastDetails[], lastItems` |
 | 规则集结构 | **没有规则 id / 分类**：6 项检查硬编码在 `collectInspectionItems`（`inspect.go:59-165`）——节点就绪、节点资源压力、异常 Pod、重启超过 10 次的 Pod、未就绪 Deployment、未绑定 PVC；每项产出 `inspectionItem{scope, status(passed/warning/failed), detail}` |
 | 如何执行 | `performInspection`（`:166-229`）用 `ClientsForCluster`（**平台身份**，非调用者身份，`:61`）列资源 → 汇总 → 写回字段。触发：动作 `POST /api/ops/inspections/:id/run`（`runInspectionAction :231`；注册 `main.go:95`）；`report` 动作返回文本行（`main.go:61-94`）；调度器 `runDueInspections`（`scheduler.go:75-114`，60s 超时） |
 | 调度器 | `startInspectionScheduler`：30s tick（`scheduler.go:18-35`），`cron.ParseStandard` 判断 `(since, now]` 内是否到期（`:66-73`） |
 | 路由 | CRUD `/api/ops/inspections[...]` + `run`、`report` |
-| 前端 | `kcloude-web/src/pages/ops.jsx` 的 `Inspection`（`:75-155`）：`ServerTable module="ops" resource="inspections"`（`:144`）；「创建巡检任务」Modal（`:146`）；路由 `/ops/inspection`（`App.jsx:110`）；菜单「巡检任务」（`menu.jsx:118`） |
-| 其他引用 | RBAC 别名 `inspections → inspections`（`permission.go:42`），内置规则（`builtin.go:17,325`）；网关与 RBAC 的 `readOnlyPostActions` 含 `report`（`kcloude-gateway/cmd/server/authorize.go:34`；`permission.go:10`）；Redis 键 `kcloudde:crud:ops_inspections:ver`（`scheduler.go:110`）；通用集群清理；`invalidateResourceCache`（`main.go:1946`） |
+| 前端 | `apps/web/src/pages/ops.jsx` 的 `Inspection`（`:75-155`）：`ServerTable module="ops" resource="inspections"`（`:144`）；「创建巡检任务」Modal（`:146`）；路由 `/ops/inspection`（`App.jsx:110`）；菜单「巡检任务」（`menu.jsx:118`） |
+| 其他引用 | RBAC 别名 `inspections → inspections`（`permission.go:42`），内置规则（`builtin.go:17,325`）；网关与 RBAC 的 `readOnlyPostActions` 含 `report`（`services/gateway/cmd/server/authorize.go:34`；`permission.go:10`）；Redis 键 `kcloudde:crud:ops_inspections:ver`（`scheduler.go:110`）；通用集群清理；`invalidateResourceCache`（`main.go:1946`） |
 
 #### 自研安全扫描（kcloude-auth）
 
 | 项 | 内容 |
 |---|---|
-| 后端文件 | `kcloude-auth/cmd/server/scan.go`（323 行）：`scanCheck :21`、`listScanClusters :30`、`scanSystemNamespace :64`、`replaceScanChecks :69`、`scanClusterChecks :97`、`runSecurityScan :265`；资源 `checks` `main.go:399-409` |
+| 后端文件 | `services/auth/cmd/server/scan.go`（323 行）：`scanCheck :21`、`listScanClusters :30`、`scanSystemNamespace :64`、`replaceScanChecks :69`、`scanClusterChecks :97`、`runSecurityScan :265`；资源 `checks` `main.go:399-409` |
 | 路由 | `POST /api/security/scan`（`main.go:994-995`）；CRUD `/api/security/checks[...]`（无动作） |
 | 后台循环 | **不存在**（`runSecurityScan` 只被 HTTP handler 调用） |
 | 表 / `data` 字段 | `security_checks`（`01_schema.sql:449-459`；identity `target/item`）：`category, item, target(集群), severity(高危/中危/低危), status(Fail/Warn/Pass), finding, suggestion, scannedAt` |
 | 规则 | **无规则 id**：每集群 6 项硬编码于 `scanClusterChecks`——集群连通性检查(集群安全/高危, `:98-115`)、特权容器与宿主机命名空间检查(Pod 安全/高危)、容器镜像标签检查(镜像安全/中危)、容器 Root 用户检查(Pod 安全/中危, `:200-213`)、容器资源限制检查(资源配置/中危)、命名空间网络策略检查(网络安全/低危, `:232-260`)。每次扫描整体替换该集群的行（`:69-95`），并删掉已移除集群的残留（`:282`） |
-| 前端 | `kcloude-web/src/pages/security.jsx` 的 `SecurityChecks`（`:410-465`）：`postJson('/security/scan')`（`:425`）；`ServerTable module="security" resource="checks"`（`:461`）；路由 `/security/checks`（`App.jsx:100`）；菜单「安全检查」（`menu.jsx:96`）；非管理员隐藏（`layout/AppLayout.jsx:192`） |
-| 其他引用 | 网关 `adminOnlyReadPrefixes` 含 `/api/security/checks`（`kcloude-gateway/cmd/server/authorize.go:59`）；RBAC 特例 `/api/security/scan → securitychecks create, ScopeCluster`（`permission.go:114-115`）；别名 `checks → securitychecks`（`:32`），内置规则 `"securitychecks"`（`builtin.go:33`）；集群清理时随集群删除（`cluster_cleanup.go:60`）；集群列表来源 `GET /api/cluster/clusters`（`scan.go:30-60`） |
+| 前端 | `apps/web/src/pages/security.jsx` 的 `SecurityChecks`（`:410-465`）：`postJson('/security/scan')`（`:425`）；`ServerTable module="security" resource="checks"`（`:461`）；路由 `/security/checks`（`App.jsx:100`）；菜单「安全检查」（`menu.jsx:96`）；非管理员隐藏（`layout/AppLayout.jsx:192`） |
+| 其他引用 | 网关 `adminOnlyReadPrefixes` 含 `/api/security/checks`（`services/gateway/cmd/server/authorize.go:59`）；RBAC 特例 `/api/security/scan → securitychecks create, ScopeCluster`（`permission.go:114-115`）；别名 `checks → securitychecks`（`:32`），内置规则 `"securitychecks"`（`builtin.go:33`）；集群清理时随集群删除（`cluster_cleanup.go:60`）；集群列表来源 `GET /api/cluster/clusters`（`scan.go:30-60`） |
 
 #### 卷快照备份策略（kcloude-ops）
 
 | 项 | 内容 |
 |---|---|
-| 后端文件 | `kcloude-ops/cmd/server/backup.go`（547 行）、`scheduler.go:116-147`（`runDueBackups`）、`main.go:26-45`（资源）、`:123-143`（`GET /api/ops/backup-repository`） |
+| 后端文件 | `services/ops/cmd/server/backup.go`（547 行）、`scheduler.go:116-147`（`runDueBackups`）、`main.go:26-45`（资源）、`:123-143`（`GET /api/ops/backup-repository`） |
 | 表 / `data` 字段 | `ops_backups`（`01_schema.sql:493-503`；identity `cluster/namespace/name`）：`name, cluster, namespace("全部"=所有命名空间, backupNamespaceScope :167-176), schedule(5 段 cron), retention(自由文本 "7 天/30d/2 周/永久", parseRetentionDays :82-100), status(含 Paused), lastBackup, nextBackup(nextBackupTime :63-73), lastRunAt, lastResult, lastSnapshots, lastBatch, lastPruned, size, lastRestore, lastRestoreResult, lastRestoreAt, lastRestoredPVCs` |
 | 路由 / 动作 | CRUD `/api/ops/backups[...]`；动作 `run`（`runBackupAction :396`）、`restore`（`restoreBackupAction :409`）、`toggle`（`toggleBackupAction :538`）（注册 `main.go:40-44`）；`GET /api/ops/backup-repository`（`main.go:123`） |
 | 调度 | 与巡检共用 `startInspectionScheduler` 的 30s tick（`scheduler.go:18-35`）；`runDueBackups` 跳过 `Paused`、cron 到期即 `startBackupJob`，上一轮未结束则跳过（`:116-147`） |
@@ -826,17 +826,17 @@ Kcloude 明确不实现的 feature：`rke1-ui`、`rke1-custom-node-cleanup`（RK
 
 | 缩写 | 目录 |
 |---|---|
-| WL | kcloude-workload/cmd/server |
-| NW | kcloude-network/cmd/server |
-| ST | kcloude-storage/cmd/server |
-| CF | kcloude-config/cmd/server |
-| FL | kcloude-fleet/cmd/server |
-| AG | kcloude-agent/cmd/agent |
-| CL | kcloude-cluster/cmd/server |
+| WL | services/workload/cmd/server |
+| NW | services/network/cmd/server |
+| ST | services/storage/cmd/server |
+| CF | services/config/cmd/server |
+| FL | services/fleet/cmd/server |
+| AG | services/agent/cmd/agent |
+| CL | services/cluster/cmd/server |
 | CM | kcloude-common |
-| GW | kcloude-gateway/cmd/server |
-| AU | kcloude-auth/cmd/server |
-| WEB | kcloude-web/src |
+| GW | services/gateway/cmd/server |
+| AU | services/auth/cmd/server |
+| WEB | apps/web/src |
 | RN | /Users/atap/Code/project/web/rancher |
 
 ### C.1 逐项结论
@@ -850,7 +850,7 @@ Kcloude 明确不实现的 feature：`rke1-ui`、`rke1-custom-node-cleanup`（RK
 | E3 | PARTIAL | 多文档 apply：WL k8s.go:1457-1617（`YAMLOrJSONDecoder` 循环解码 :1481-1549，SSA `ApplyPatchType`+Force :1592-1594）。dry-run 与 diff 不在 workload 服务，而在 kcloude-cluster 通用资源接口：CL generic_resources.go:572-586（`dryRun` 字段）、:647-665、:786-790（`metav1.DryRunAll`）；diff :693-741，比较函数 :161-199。前端 WEB k8s_resources.jsx:139,284 | ① workload 的 `/api/workload/yaml` 请求体只有 yaml 和 cluster（k8s.go:1459-1462），没有 dry-run 也没有 diff；工作负载页"YAML 导入"直接调用它（workloads.jsx:169），是立即生效的 apply。② diff 是朴素的递归 JSON 比较：数组整体比较（顺序敏感），没有经过服务端合并或默认值，不等于 Rancher 的 server-side dry-run 效果。③ 多文档非原子：中途失败时前面的已生效，接口会如实报告"已应用 N 个"（k8s.go:1596-1614）。④ FieldManager 拼写为 `kcloudde-yaml`（k8s.go:1567）。 |
 | E4 | CONFIRMED | 监听列表 AG informers.go:25-48；informer 创建 :166-196（`NewSharedIndexInformer(..., 0, ...)` :178）；事件合并 :88-123；错误限频 :71-81；心跳 AG main.go:116 | 共 22 种：nodes、pods、deployments、statefulsets、daemonsets、replicasets、jobs、cronjobs、services、ingresses、networkpolicies、configmaps、secrets、persistentvolumeclaims、persistentvolumes、storageclasses、volumesnapshots、volumesnapshotclasses、horizontalpodautoscalers、poddisruptionbudgets、limitranges、resourcequotas。一句话：所有 informer 的 resync 周期都是 0（不做周期性 relist），事件进入容量 256 的通道（满则丢弃），首个事件开启 500ms 合并窗口，窗口内事件全部并入后向控制面 `/__kcloude/event` 发一次 POST，另有每 15s 心跳。注意这是固定 500ms 节流，不是后续事件会顺延的 trailing debounce。没有监听 events、namespaces、serviceaccounts 等。 |
 | F1 | CONFIRMED | 请求是自由 map，无结构体。端口 NW network_spec.go:25-57（`portSpecs` 直接解码为 `[]corev1.ServicePort`，因此 name/protocol/port/targetPort/nodePort/appProtocol 都支持，nodePort 限定 30000-32767）；type/selector/clusterIP/Headless NW k8s.go:157-194、:224-237；externalTrafficPolicy/internalTrafficPolicy :60-80；sessionAffinity(+timeout) :81-103；externalIPs :104-114；loadBalancerSourceRanges :115-125；loadBalancerClass :126-133；另支持 publishNotReadyAddresses、allocateLoadBalancerNodePorts、ipFamilies、ipFamilyPolicy | 不支持 `ExternalName` 类型（k8s.go:224-237）。selector 只支持 `k=v` 字符串（仅 MatchLabels，k8s.go:86-95）。Service 自身的 metadata.labels 被直接设成 pod selector（k8s.go:183）。Headless 与非 Headless 之间不允许直接转换（k8s.go:286-299）。 |
-| F2 | CONFIRMED | NW network_spec.go:185-220（`rules` 为完整 `[]networkingv1.IngressRule`、`tlsSpec` 为 `[]networkingv1.IngressTLS`、`defaultBackend`）；ingressClassName 字段名 `class` NW k8s.go:404-406，更新 :605-612；简化模式 hosts/backend/tlsSecret k8s.go:388-443 | 无实质缺口。 |
+| F2 | CONFIRMED | NW network_spec.go:185-220（`rules` 为完整 `[]networkingv1.IngressRule`、`tlsSpec` 为 `[]networkingv1.IngressTLS`、`defaultBackend`）；ingressClassName 字段名 `class` NW k8s.go:404-406，更新 :605-612；简化模式 hosts/tlsSecret k8s.go:388-443 | 无实质缺口。 |
 | F3 | PARTIAL | PVC 创建 ST k8s.go:80-148：capacity、accessMode（可逗号多选，:54-77）、storageClass（:105-107）；扩容 `expandVolumeAction` :219-266（校验 StorageClass 的 allowVolumeExpansion :244-252），编辑 capacity 也可扩 :166-178；快照恢复 `restoreSnapshotAction` :644-723（新 PVC 的 DataSource 为 VolumeSnapshot :706） | PVC 创建不支持 `volumeMode`（只在快照恢复时从源 PVC 继承 :674-704）、不支持 `dataSource`（从 PVC 克隆不存在）、不支持 `selector`。"从快照恢复"只能通过快照页的 restore 动作，不能在创建 PVC 时选 dataSource。编辑接口会把 accessMode/storageClass 发给 API（:179-188），对已绑定 PVC 会被 K8s 拒绝。 |
 | F4 | CONFIRMED | 创建 ST k8s.go:269-343（provisioner 必填、reclaimPolicy Retain/Delete、bindingMode、allowExpansion、parameters JSON 字符串 :345-356、isDefault）；更新 :383-475（provisioner 不可改 :398-399）；`setDefault` 动作 :493-520；注册 ST main.go:43 | "设为默认"的做法：给本类加注解 `storageclass.kubernetes.io/is-default-class=true`，并把其它类的该注解改成 `"false"`（:359-378、:512-513），不是删除注解；取消默认时才删除本类注解（:448）。对 API Server 效果等价（只有 "true" 算默认）。缺口：不支持 mountOptions、allowedTopologies；创建时先清掉其它默认类再创建，创建失败会留下"无默认类"（:317-327）。Rancher 后端 Go 代码里没有对该注解的处理（RN/pkg 无命中），此项 Kcloude 是超集。 |
 | F5 | CONFIRMED | 明文接口 CF k8s.go:436-460（`values` 动作，解码 data 与 stringData），注册 CF main.go:401。权限：`values` 不在只读白名单 GW authorize.go:26-41、CM crud/actions.go:173-188，因此要求 config 模块的写权限：admin、developer，或角色名含 "config"/"配置" 且不含只读字样的自定义角色（GW authorize.go:113-150）；非管理员还会以用户身份 impersonate 访问集群，受 K8s RBAC 约束（CM k8s/kubeconfig.go:318-325）。immutable：`secretImmutableGuard` CF k8s.go:277-296（已 immutable 时禁止携带 data/stringData，且不能改回 false），创建/更新写入 immutable :500-505、:567-572 | 没有独立的"查看 Secret 明文"权限，写权限与读明文绑在一起，粒度比 Rancher 的 K8s RBAC（能 get secrets 即可看）粗；角色权限靠角色名约定判断。管理员不走 impersonation（kubeconfig.go:320-321），用平台凭据读取。`yaml` 只读动作已屏蔽 data（CM crud/yaml.go:230-233）。 |
@@ -955,22 +955,22 @@ atomic 与 dependency update 两边都没有暴露，不计入缺口。
 
 | 编号 | 结论 | 证据 | 缺口 |
 | --- | --- | --- | --- |
-| A1 用户 CRUD/启停/重置密码/管理员保护/bcrypt | CONFIRMED | `kcloude-auth/cmd/server/main.go:209,217,221`（disable/enable/resetPassword）；`:67,93,226` bcrypt；`:211,299` 内置管理员不可禁用/删除 | — |
-| A2 全部 Provider、加密、脱敏 | CONFIRMED | provider 类型串：local、github、googleoauth、activedirectory、openldap、freeipa、ping、adfs、keycloak、okta、shibboleth、oidc、keycloakoidc、genericoidc（azure 另处定义）；AES-GCM 在 `kcloude-common/k8s/crypto.go:17,33,37`（`enc:v1:`） | 生产真实 IdP 验收未做 |
-| A3 登出失效 | CONFIRMED | JWT claim `tv`（`kcloude-common/auth/jwt.go:21`）；逐请求比较 `kcloude-auth/internal/rpc/handler.go:218`；禁用/重置/改密时递增 `main.go:72,193,214,231,240` | — |
-| A4 API Token | PARTIAL（逻辑不同） | sha256 哈希 `kcloude-system/cmd/server/tokens.go:39`；过期检查 `:253-254`；网关校验 `kcloude-gateway/cmd/server/proxy.go:28` | `scope` 是角色名列表（默认 `developer`，`admin`/`*` 为管理员，`tokens.go:122-124,259-263`），不是 Rancher 的「继承用户权限 + 可选 clusterId 范围」 |
+| A1 用户 CRUD/启停/重置密码/管理员保护/bcrypt | CONFIRMED | `services/auth/cmd/server/main.go:209,217,221`（disable/enable/resetPassword）；`:67,93,226` bcrypt；`:211,299` 内置管理员不可禁用/删除 | — |
+| A2 全部 Provider、加密、脱敏 | CONFIRMED | provider 类型串：local、github、googleoauth、activedirectory、openldap、freeipa、ping、adfs、keycloak、okta、shibboleth、oidc、keycloakoidc、genericoidc（azure 另处定义）；AES-GCM 在 `packages/common/k8s/crypto.go:17,33,37`（`enc:v1:`） | 生产真实 IdP 验收未做 |
+| A3 登出失效 | CONFIRMED | JWT claim `tv`（`packages/common/auth/jwt.go:21`）；逐请求比较 `services/auth/internal/rpc/handler.go:218`；禁用/重置/改密时递增 `main.go:72,193,214,231,240` | — |
+| A4 API Token | PARTIAL（逻辑不同） | sha256 哈希 `services/system/cmd/server/tokens.go:39`；过期检查 `:253-254`；网关校验 `services/gateway/cmd/server/proxy.go:28` | `scope` 是角色名列表（默认 `developer`，`admin`/`*` 为管理员，`tokens.go:122-124,259-263`），不是 Rancher 的「继承用户权限 + 可选 clusterId 范围」 |
 | A5 过期 Token 清理 | OVERCLAIMED（缺失） | 全仓库无 purge/过期清理任务 | 需新增 |
 
 ### D.2 RBAC
 
 | 编号 | 结论 | 证据 | 缺口 |
 | --- | --- | --- | --- |
-| B1 RoleTemplate 模型 | PARTIAL | `kcloude-auth/internal/rbac/types.go:31-40`：name/displayName/context/rules/inheritedRoleTemplates/builtin/locked/description | 缺 administrative、hidden、labels（聚合）、projectCreatorDefault/clusterCreatorDefault |
+| B1 RoleTemplate 模型 | PARTIAL | `services/auth/internal/rbac/types.go:31-40`：name/displayName/context/rules/inheritedRoleTemplates/builtin/locked/description | 缺 administrative、hidden、labels（聚合）、projectCreatorDefault/clusterCreatorDefault |
 | B3 GlobalRole/Binding | PARTIAL | `types.go:42-66`：GlobalRole 含 rules/inheritedClusterRoles/inheritedFleetWorkspacePermissions/newUserDefault；Binding 主体支持 userName 与 groupPrincipalName | `newUserDefault` 只有字段和前端列（`rbac.jsx:68`），**没有代码在创建用户时应用** |
 | B4 CRTB | CONFIRMED | `types.go:78-84`；下游 ClusterRoleBinding `downstream_rbac.go:204-229`；不可达时 Pending `:96,126` | — |
 | B5 PRTB | PARTIAL | `types.go:86-93`；Pending `downstream_rbac.go:137` | 主体不支持 ServiceAccount（Rancher 支持） |
 | B6 下游 RBAC 同步 | PARTIAL | `downstream_reconcile.go` 含 21 处 reconcile | 自定义 RoleTemplate 的下游规则覆盖范围未能确定 |
-| B6 impersonation | CONFIRMED | `kcloude-common/k8s/kubeconfig.go:297-302` 按用户与组复制 ImpersonationConfig | — |
+| B6 impersonation | CONFIRMED | `packages/common/k8s/kubeconfig.go:297-302` 按用户与组复制 ImpersonationConfig | — |
 | B9 创建者成为 owner | CONFIRMED（Project） | `project_resources.go:1629` ensureProjectOwnerBinding；条件 `project_conditions.go:13,175` | — |
 
 #### 内置角色覆盖
@@ -992,11 +992,11 @@ Kcloude 已有 RoleTemplate：cluster-admin、cluster-owner、cluster-member、c
 
 | 编号 | 结论 | 证据 | 缺口 |
 | --- | --- | --- | --- |
-| D1 注册 Token | CONFIRMED | `kcloude-cluster/cmd/server/registration.go:29-31`（1 分钟–7 天，默认 1 小时）、`:63` sha256、`:135` 一次性消费 | — |
-| D2 kubeconfig Token | CONFIRMED | `kcloude-system/cmd/server/kubeconfig_tokens.go:24-25,61`（30 天/最长 90 天）；网关逐请求校验 `kcloude-gateway/cmd/server/kubeconfig_proxy.go:44,155`，注入可信身份 `:231-234` | — |
-| D3 删除清理 | CONFIRMED | `kcloude-cluster/cmd/server/cleanup_p2.go:23-47`（重试 3 次）、`:56-58` 删除 Agent CRB | — |
-| D4 drain | CONFIRMED | `kcloude-cluster/cmd/server/k8s.go:150-173`（blockedReasons、429/Conflict 退避） | — |
-| D5 K3s/RKE2 升级 | CONFIRMED | `kcloude-cluster/cmd/server/upgrade_actions.go:25-30,142,162,228`（未装 system-upgrade-controller 明确报错） | Rancher 在开启 managed-system-upgrade-controller 时会自动安装，Kcloude 只拒绝（见 D21） |
+| D1 注册 Token | CONFIRMED | `services/cluster/cmd/server/registration.go:29-31`（1 分钟–7 天，默认 1 小时）、`:63` sha256、`:135` 一次性消费 | — |
+| D2 kubeconfig Token | CONFIRMED | `services/system/cmd/server/kubeconfig_tokens.go:24-25,61`（30 天/最长 90 天）；网关逐请求校验 `services/gateway/cmd/server/kubeconfig_proxy.go:44,155`，注入可信身份 `:231-234` | — |
+| D3 删除清理 | CONFIRMED | `services/cluster/cmd/server/cleanup_p2.go:23-47`（重试 3 次）、`:56-58` 删除 Agent CRB | — |
+| D4 drain | CONFIRMED | `services/cluster/cmd/server/k8s.go:150-173`（blockedReasons、429/Conflict 退避） | — |
+| D5 K3s/RKE2 升级 | CONFIRMED | `services/cluster/cmd/server/upgrade_actions.go:25-30,142,162,228`（未装 system-upgrade-controller 明确报错） | Rancher 在开启 managed-system-upgrade-controller 时会自动安装，Kcloude 只拒绝（见 D21） |
 
 ## P7 进展摘要（2026-12-29）
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 一键启动 kcloude 全部服务：
 #   1. 检查并拉起基础设施容器（MySQL / Redis / ES / Kafka）
-#   2. 编译 14 个后端服务二进制
-#   3. 通过 screen 守护会话启动后端（网关 8080 + 各模块 9001-9012 + Kitex RPC 8881）
-#   4. 启动前端 Vite 开发服务器（5173）
+#   2. 编译 14 个后端服务二进制（services/*）
+#   3. 通过 screen 守护会话启动后端（网关 8080 + 各模块 9001-9013 + Kitex RPC 8881）
+#   4. 启动前端 Vite 开发服务器（apps/web，5173）
 #   5. 全量健康检查并输出结果
 set -euo pipefail
 
@@ -18,22 +18,22 @@ export REDIS_ADDR="127.0.0.1:16379"
 export ES_URL="http://127.0.0.1:19200"
 export KAFKA_BROKERS="127.0.0.1:19092"
 
-# 后端服务清单：模块名 = 二进制名
-MODULES=(
-  kcloude-auth
-  kcloude-cluster
-  kcloude-workload
-  kcloude-network
-  kcloude-storage
-  kcloude-config
-  kcloude-observability
-  kcloude-ops
-  kcloude-delivery
-  kcloude-operation
-  kcloude-system
-  kcloude-fleet
-  kcloude-provisioning
-  kcloude-gateway
+# 后端服务清单：services/<name> = 二进制名 <name>
+SERVICES=(
+  auth
+  cluster
+  workload
+  network
+  storage
+  config
+  observability
+  ops
+  delivery
+  operation
+  system
+  fleet
+  provisioning
+  gateway
 )
 
 # 健康检查目标：端口:名称
@@ -91,9 +91,9 @@ done
 # ============ 2. 编译后端 ============
 log "编译后端服务..."
 mkdir -p "$BIN_DIR" "$LOG_DIR"
-for m in "${MODULES[@]}"; do
-  log "  build $m"
-  (cd "$ROOT_DIR/$m" && go build -o "$BIN_DIR/$m" ./cmd/server) || fail "$m 编译失败"
+for svc in "${SERVICES[@]}"; do
+  log "  build services/$svc"
+  (cd "$ROOT_DIR/services/$svc" && go build -o "$BIN_DIR/$svc" ./cmd/server) || fail "services/$svc 编译失败"
 done
 
 # ============ 3. 清理旧进程并启动后端 ============
@@ -113,8 +113,8 @@ pgrep -f "$BIN_DIR/" >/dev/null 2>&1 && pkill -9 -f "$BIN_DIR/" 2>/dev/null || t
 sleep 1
 
 START_CMDS=""
-for m in "${MODULES[@]}"; do
-  START_CMDS+="$BIN_DIR/$m > $LOG_DIR/$m.log 2>&1 & "
+for svc in "${SERVICES[@]}"; do
+  START_CMDS+="$BIN_DIR/$svc > $LOG_DIR/$svc.log 2>&1 & "
 done
 
 log "启动 14 个后端服务（screen 会话: ${SCREEN_BACKEND}）..."
@@ -122,11 +122,11 @@ screen -dmS "$SCREEN_BACKEND" bash -c "$START_CMDS wait"
 
 # ============ 4. 启动前端 ============
 log "启动前端 Vite 开发服务器（screen 会话: ${SCREEN_WEB}）..."
-if [ ! -d "$ROOT_DIR/kcloude-web/node_modules" ]; then
+if [ ! -d "$ROOT_DIR/apps/web/node_modules" ]; then
   log "  node_modules 缺失，执行 npm install ..."
-  (cd "$ROOT_DIR/kcloude-web" && npm install) || fail "前端依赖安装失败"
+  (cd "$ROOT_DIR/apps/web" && npm install) || fail "前端依赖安装失败"
 fi
-screen -dmS "$SCREEN_WEB" bash -c "cd $ROOT_DIR/kcloude-web && npm run dev > $LOG_DIR/vite.log 2>&1"
+screen -dmS "$SCREEN_WEB" bash -c "cd $ROOT_DIR/apps/web && npm run dev > $LOG_DIR/vite.log 2>&1"
 
 # ============ 5. 健康检查 ============
 log "等待服务就绪并执行健康检查..."
@@ -179,7 +179,7 @@ fi
 
 log "全部服务启动完成 🎉"
 echo ""
-echo "  前端地址: http://127.0.0.1:5173   (首次启动请查看 kcloude-auth.log 中的一次性管理员密码)"
+echo "  前端地址: http://127.0.0.1:5173   (首次启动请查看 auth.log 中的一次性管理员密码)"
 echo "  网关地址: http://127.0.0.1:8080"
 echo "  服务日志: $LOG_DIR/<服务名>.log"
 echo "  停止服务: screen -S $SCREEN_BACKEND -X quit; screen -S $SCREEN_WEB -X quit"

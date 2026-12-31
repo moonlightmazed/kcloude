@@ -6,11 +6,11 @@
 
 ### 服务、数据与接入
 
-- 新增 `kcloude-provisioning`（端口 9013，`go.work` 已登记），实现 12 张 `provisioning_*` 表与自动建表；`gen-seed.mjs` 已更新并重新生成 `01_schema.sql`，新增 `backend/deploy/mysql/migrations/20261230_p8.sql` 并已在本地库应用。
+- 新增 `kcloude-provisioning`（端口 9013，`go.work` 已登记），实现 12 张 `provisioning_*` 表与自动建表；`gen-seed.mjs` 已更新并重新生成 `01_schema.sql`，新增 `deploy/mysql/migrations/20261230_p8.sql` 并已在本地库应用。
 - 网关新增 `provisioning` 服务映射与 `/v1/provisioning/*path` 公共代理；RBAC 新增 provisioning 权限映射、模块登记与角色规则（`clusters-create` 含凭据/机器配置写与驱动/模板读，`cluster-owner` 覆盖集群操作）；`provisioningv2`、`rke2` 默认 Feature 改为 true。
 - `kcloude-cluster` 新增 `/internal/provisioning/clusters` 创建/更新/删除与 Agent 注册 Token 签发接口，`fleet_integration.go` 补充 status/agentStatus/conditions/nodes 等元数据；`cleanup_p2.go` 支持 `importMode=provisioned` 容错清理并加入 `SVC_PROVISIONING`。
 - `kcloude-agent` 新增节点引导模式（`KCLOUDE_NODE_BOOTSTRAP_TOKEN` / `bootstrap` 参数）：注册节点、拉取并应用 Plan（写配置文件、执行安装命令）、上报状态，补充单测。
-- `scripts/start-all.sh`、`scripts/README.md`、`backend/README.md`、`backend/.env.example` 已补充 9013 服务、环境变量与 P8 启动/迁移说明。
+- `scripts/start-all.sh`、`scripts/README.md`、`docs/ARCHITECTURE.md`、`.env.example` 已补充 9013 服务、环境变量与 P8 启动/迁移说明。
 
 ### P8a 凭据、KDM、驱动、机器配置与模板
 
@@ -41,10 +41,10 @@
 
 ### P8 前端页面（2026-12-30 补齐）
 
-- `kcloude-web/src/pages/provisioning.jsx` 新增 RKE2/K3s 供给集群、机器配置、集群模板、机器、etcd 快照与轮换页面；保留 P9 托管集群、Kontainer 驱动、云凭据页面。
+- `apps/web/src/pages/provisioning.jsx` 新增 RKE2/K3s 供给集群、机器配置、集群模板、机器、etcd 快照与轮换页面；保留 P9 托管集群、Kontainer 驱动、云凭据页面。
 - 新增路由 `/provisioning/provisioned`、`/provisioning/machine-configs`、`/provisioning/templates`、`/provisioning/machines`、`/provisioning/snapshots` 与菜单入口；页面提供创建/编辑/暂停/恢复/同步/删除供给集群、注册命令与重置、KDM 版本选择、`enableNetworkPolicy` 开关、机器配置 CRUD、模板/修订/问答与 fromTemplate 创建、机器 cordon/uncordon/drain/forceDelete/SSH 密钥、快照创建/删除/恢复与证书/加密密钥轮换。
 - 本地运行时验证：KDM 版本、Custom 集群创建/注册命令/暂停/恢复/同步/更新/删除、`enableNetworkPolicy` 记录同步、机器配置创建/删除、模板/修订/listquestions/fromTemplate 创建与删除、快照/恢复/轮换意图与删除；测试数据清理后 `p8-*` 计数为 0。
-- `cd kcloude-web && npm run build` 通过（3070 modules）；无头浏览器登录后加载 P8 五个页面 smoke 通过（无页面/接口错误）。表单交互验收仍记录在 `docs/PENDING_ACCEPTANCE.md`。
+- `cd apps/web && npm run build` 通过（3070 modules）；无头浏览器登录后加载 P8 五个页面 smoke 通过（无页面/接口错误）。表单交互验收仍记录在 `docs/PENDING_ACCEPTANCE.md`。
 
 ## 验收环境处理
 
@@ -56,7 +56,7 @@
 
 - `bash scripts/build-all.sh` 通过（17 个模块）。
 - `bash scripts/test-all.sh` 通过（17 个模块；含新增 provisioning、agent bootstrap 与 RBAC provisioning 权限映射测试）。
-- `cd kcloude-web && npm run build` 通过。
+- `cd apps/web && npm run build` 通过。
 
 ## 未完成与未验收
 

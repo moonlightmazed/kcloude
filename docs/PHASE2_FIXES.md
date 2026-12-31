@@ -37,7 +37,7 @@
    - 新增密码策略单元测试。
 
 7. **Helm 发布同步与只读能力**
-   - 新增 `kcloude-common/k8s` 的 Helm Release Secret 解码（base64 → gzip → JSON）及单元测试。
+   - 新增 `packages/common/k8s` 的 Helm Release Secret 解码（base64 → gzip → JSON）及单元测试。
    - 集群同步新增从 `helm.sh/release.v1` Secret 提取每个发布的最新版本，写入 `workload_helm_apps`（chart/version/appVersion/status/updated），并纳入集群删除级联与缓存失效。
    - workload 的 Helm `values`/`history` 动作改为通过 client-go 读取集群内 Helm Release Secret 的真实配置与历史版本；`upgrade`/`rollback`/`uninstall` 与新建/删除明确返回暂不支持（需使用 Helm 客户端），不再伪造成功。
 
@@ -62,7 +62,7 @@
 
 12. **真实资源成本计量**
    - 运营服务新增 `POST /api/operation/metering/refresh` 与定时任务（`METERING_INTERVAL`，默认 5 分钟）：读取租户列表与集群列表，使用 client-go 按租户命名空间统计 Pod 容器 CPU/内存 requests（无 requests 时回退 limits）及 PVC 存储 requests，按环境单价（`PRICE_CPU_CORE_HOUR`/`PRICE_MEM_GIB_HOUR`/`PRICE_STORAGE_GIB_MONTH`）估算月度费用并幂等更新 `operation_cost_rows`，保留预算设置。
-   - 前端成本账单页新增“刷新计量”按钮，`backend/.env.example` 与 README 补充计量单价与周期配置。
+   - 前端成本账单页新增“刷新计量”按钮，`.env.example` 与 README 补充计量单价与周期配置。
 
 13. **GitOps 真实同步、差异对比与回滚**
    - GitOps `sync` 通过 git 浅克隆仓库到临时目录，读取路径下 YAML/YAML List 清单（限 200 个文件/5MB），使用 client-go discovery 解析 GVK → GVR，并通过 server-side apply（FieldManager `kcloude-gitops`，Force）应用到目标集群；记录实际提交号、上一版本、应用数量、健康状态（按 Deployment 就绪判断）与失败项。

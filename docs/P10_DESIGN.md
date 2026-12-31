@@ -8,7 +8,7 @@
 - 工具目录（7 个）：`monitoring`、`logging`、`alerting-drivers`、`istio`、`gatekeeper`、`neuvector`、`longhorn`。
   - 固定 Rancher v2.11 对齐版本：Monitoring `106.0.0+up66.7.1-rancher.2`（CRD `rancher-monitoring-crd`）、Logging `106.0.0+up4.10.0-rancher.1`（CRD `rancher-logging-crd`）、alerting-drivers `106.0.0`、Istio `106.0.0+up1.22.1`、Gatekeeper `104.0.1+up3.13.0`（Catalog 无 106.0.0，取 release-v2.11 Catalog 最新）、NeuVector `106.0.0+up2.8.5`、Longhorn `106.0.0+up1.6.4`（CRD `longhorn-crd`）。
 - 操作记录复用 `workload_helm_operations`：`action` 为 `cluster-tool-install|upgrade|configure|uninstall|remove-crds`，`payload` 保存 `tool/cluster/version/values`；后台队列 worker 分派到 `executeClusterToolOperation`，不触发 helm-app 刷新；审计 resource 为 `cluster-tools`，action 保持原值。
-- 不新增数据表；迁移脚本 `backend/deploy/mysql/migrations/20261231_p10.sql` 仅将 `system_features.istio-virtual-service-ui` 的 `value/default` 置为 `true`（与 Rancher v2.11 默认值一致），新库由 `kcloude-system` 启动 seed 默认 true。
+- 不新增数据表；迁移脚本 `deploy/mysql/migrations/20261231_p10.sql` 仅将 `system_features.istio-virtual-service-ui` 的 `value/default` 置为 `true`（与 Rancher v2.11 默认值一致），新库由 `kcloude-system` 启动 seed 默认 true。
 
 ## 2. 接口面
 

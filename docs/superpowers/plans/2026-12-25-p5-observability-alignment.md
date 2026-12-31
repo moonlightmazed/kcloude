@@ -21,7 +21,7 @@
 - 告警事件、日志和 Kubernetes Events 对 Project 受限用户只能返回其绑定命名空间中的数据；Prometheus 查询只返回带允许 `namespace` 标签的时间序列。
 - 保留 Kcloude 自有 `alert-rules`、`alert-events`、`logs` 表功能、`PROMETHEUS_URL` 外部接入模式及 ES 不可用时回退 MySQL 的行为。
 - 新功能按 TDD 先写失败测试再实现；每个任务完成后运行对应 Go 测试和模块全量测试。
-- 最终必须通过 `scripts/test-all.sh`、`scripts/build-all.sh`、前端 `npm run build`、`git diff --check`、`node --check backend/deploy/scripts/gen-seed.mjs` 和 OrbStack 真实 E2E。
+- 最终必须通过 `scripts/test-all.sh`、`scripts/build-all.sh`、前端 `npm run build`、`git diff --check`、`node --check deploy/scripts/gen-seed.mjs` 和 OrbStack 真实 E2E。
 - 所有临时 MySQL 库、Namespace、CRD、chart、Kafka/ES 测试进程、端口、Pod、服务和测试用户必须清理。
 
 ## Review Focus
@@ -37,15 +37,15 @@
 ### Task 1: 可观测性组件真实安装、状态与默认采集接线
 
 **Files:**
-- Create: `kcloude-observability/cmd/server/stack.go`
-- Create: `kcloude-observability/cmd/server/helm.go`
-- Create: `kcloude-observability/cmd/server/stack_test.go`
-- Modify: `kcloude-observability/cmd/server/main.go`
-- Modify: `kcloude-observability/go.mod`、`kcloude-observability/go.sum`
+- Create: `services/observability/cmd/server/stack.go`
+- Create: `services/observability/cmd/server/helm.go`
+- Create: `services/observability/cmd/server/stack_test.go`
+- Modify: `services/observability/cmd/server/main.go`
+- Modify: `services/observability/go.mod`、`services/observability/go.sum`
 - Modify: `go.work.sum`（仅依赖同步产生的必要变更）
 
 **Interfaces:**
-- Consumes: `kcloude-common/k8s.ClientsForClusterFromContext`；`kcloude-common/netguard.SafeHTTPClient`；`kcloude-common/config`；`kcloude-common/crud` 路由；`kcloude-common/response`；`kcloude-common/middleware`。
+- Consumes: `packages/common/k8s.ClientsForClusterFromContext`；`packages/common/netguard.SafeHTTPClient`；`packages/common/config`；`packages/common/crud` 路由；`packages/common/response`；`packages/common/middleware`。
 - Produces:
   - `const monitoringChartVersion = "106.0.0+up66.7.1-rancher.2"`、`loggingChartVersion = "106.0.0+up4.10.0-rancher.1"`。
   - `type chartSpec struct { Name, Version, URL, Namespace string }`。
@@ -79,13 +79,13 @@
 ### Task 2: Prometheus query/range API 与 Kcloude 自有监控 Dashboard 数据
 
 **Files:**
-- Create: `kcloude-observability/cmd/server/monitoring_query.go`
-- Create: `kcloude-observability/cmd/server/monitoring_query_test.go`
-- Modify: `kcloude-observability/cmd/server/pipeline.go`（仅抽出可复用 Prometheus HTTP/时间解析辅助，不破坏原评估器）
-- Modify: `kcloude-observability/cmd/server/main.go`
+- Create: `services/observability/cmd/server/monitoring_query.go`
+- Create: `services/observability/cmd/server/monitoring_query_test.go`
+- Modify: `services/observability/cmd/server/pipeline.go`（仅抽出可复用 Prometheus HTTP/时间解析辅助，不破坏原评估器）
+- Modify: `services/observability/cmd/server/main.go`
 
 **Interfaces:**
-- Consumes: Task 1 的 stack 状态和 `kcloude-common/k8s.Clients`；现有 `prometheusHTTPClient`、`PROMETHEUS_URL` 外部接入模式。
+- Consumes: Task 1 的 stack 状态和 `packages/common/k8s.Clients`；现有 `prometheusHTTPClient`、`PROMETHEUS_URL` 外部接入模式。
 - Produces:
   - `type promQLResult struct { ResultType string; Series []promSeries; RangeSeries []promRangeSeries; Scalar *float64 }`，`promRangeSeries` 含 `Labels map[string]string`、`Values [][2]any`。
   - `queryKubernetesPrometheus(ctx context.Context, clients *kubeclient.Clients, path string, params map[string]string) ([]byte, error)`：通过 core/v1 Service proxy 访问 `cattle-monitoring-system/rancher-monitoring-prometheus:9090`，保留 impersonation；当外部 `PROMETHEUS_URL` 配置时仅作为外部接入 fallback。
@@ -114,10 +114,10 @@
 ### Task 3: 监控 CRD 真实 API 与 Kcloude 自有告警规则同步
 
 **Files:**
-- Create: `kcloude-observability/cmd/server/monitoring_resources.go`
-- Create: `kcloude-observability/cmd/server/monitoring_resources_test.go`
-- Modify: `kcloude-observability/cmd/server/main.go`
-- Modify: `kcloude-observability/cmd/server/pipeline.go`（评估器跳过已同步到 Prometheus 的规则）
+- Create: `services/observability/cmd/server/monitoring_resources.go`
+- Create: `services/observability/cmd/server/monitoring_resources_test.go`
+- Modify: `services/observability/cmd/server/main.go`
+- Modify: `services/observability/cmd/server/pipeline.go`（评估器跳过已同步到 Prometheus 的规则）
 
 **Interfaces:**
 - Consumes: `k8s.RegisterLiveResource`、`k8s.LiveResourceConfig`、Task 1 stack 状态、Task 2 Prometheus 查询。
@@ -147,13 +147,13 @@
 ### Task 4: Alertmanager Alerts/Silence/Receiver 真实集成与恢复事件闭环
 
 **Files:**
-- Create: `kcloude-observability/cmd/server/alertmanager.go`
-- Create: `kcloude-observability/cmd/server/alertmanager_test.go`
-- Modify: `kcloude-observability/cmd/server/main.go`
-- Modify: `kcloude-observability/cmd/server/pipeline.go`（现有 alert-events 的 silence/ack/related-logs 与真实 Alertmanager 对接）
+- Create: `services/observability/cmd/server/alertmanager.go`
+- Create: `services/observability/cmd/server/alertmanager_test.go`
+- Modify: `services/observability/cmd/server/main.go`
+- Modify: `services/observability/cmd/server/pipeline.go`（现有 alert-events 的 silence/ack/related-logs 与真实 Alertmanager 对接）
 
 **Interfaces:**
-- Consumes: Task 1 stack 状态、Task 3 monitoring CRD；`kcloude-system` `/internal/notify`；`kcloude-common/mq` producer；MySQL `observability_alert_events`。
+- Consumes: Task 1 stack 状态、Task 3 monitoring CRD；`kcloude-system` `/internal/notify`；`packages/common/mq` producer；MySQL `observability_alert_events`。
 - Produces:
   - `type alertmanagerAlert`、`alertmanagerAlertToEvent(alert, cluster) map[string]any`。
   - `alertmanagerRequest(ctx, clients, method, path string, body []byte) ([]byte, error)`：通过 `cattle-monitoring-system` 中 `rancher-monitoring-alertmanager:9093` 的 Kubernetes service proxy 调用 `/api/v2/alerts`、`/api/v2/silences`。
@@ -186,10 +186,10 @@
 ### Task 5: 通知渠道扩展、真实测试、重试、脱敏与审计
 
 **Files:**
-- Modify: `kcloude-system/cmd/server/notify.go`
-- Modify: `kcloude-system/cmd/server/main.go`
-- Create: `kcloude-system/cmd/server/notify_test.go`
-- Modify: `kcloude-web/src/pages/Settings.jsx`
+- Modify: `services/system/cmd/server/notify.go`
+- Modify: `services/system/cmd/server/main.go`
+- Create: `services/system/cmd/server/notify_test.go`
+- Modify: `apps/web/src/pages/Settings.jsx`
 
 **Interfaces:**
 - Consumes: `notifyChannels` 设置；`SMTP_*`、`SMS_WEBHOOK_URL`、`SMS_WEBHOOK_TOKEN` 环境；`netguard.SafeHTTPClient`；`kcloude-auth` `/internal/audit`。
@@ -216,12 +216,12 @@
 ### Task 6: Logging Operator CRD、Fluentd/Fluent Bit 采集与日志检索时间范围/回退
 
 **Files:**
-- Create: `kcloude-observability/cmd/server/logging_resources.go`
-- Create: `kcloude-observability/cmd/server/logging_resources_test.go`
-- Modify: `kcloude-observability/cmd/server/main.go`
-- Modify: `kcloude-observability/cmd/server/pipeline.go`
-- Modify: `kcloude-common/crud/crud.go`（仅给 `ListQuery` 增加通用时间范围字段并在 SQL 列表应用）
-- Modify: `kcloude-common/search/search.go`（仅给日志检索增加时间范围与 namespace 精确过滤）
+- Create: `services/observability/cmd/server/logging_resources.go`
+- Create: `services/observability/cmd/server/logging_resources_test.go`
+- Modify: `services/observability/cmd/server/main.go`
+- Modify: `services/observability/cmd/server/pipeline.go`
+- Modify: `packages/common/crud/crud.go`（仅给 `ListQuery` 增加通用时间范围字段并在 SQL 列表应用）
+- Modify: `packages/common/search/search.go`（仅给日志检索增加时间范围与 namespace 精确过滤）
 
 **Interfaces:**
 - Consumes: Task 1 logging stack 与默认 Kafka pipeline；现有 `storeLogEntry`/`consumeLogMessage`/`obsES`/`obsProducer`；`k8s.RegisterLiveResource`。
@@ -249,12 +249,12 @@
 ### Task 7: Kubernetes Events 中心、资源关联与 Project/RBAC 范围
 
 **Files:**
-- Create: `kcloude-observability/cmd/server/events_center.go`
-- Create: `kcloude-observability/cmd/server/events_center_test.go`
-- Modify: `kcloude-observability/cmd/server/main.go`
+- Create: `services/observability/cmd/server/events_center.go`
+- Create: `services/observability/cmd/server/events_center_test.go`
+- Modify: `services/observability/cmd/server/main.go`
 
 **Interfaces:**
-- Consumes: `corev1.Events`、`kcloude-common/middleware.NamespaceScopeFromRequest`、`ClientsForClusterFromContext`、MySQL `observability_alert_events/observability_logs`。
+- Consumes: `corev1.Events`、`packages/common/middleware.NamespaceScopeFromRequest`、`ClientsForClusterFromContext`、MySQL `observability_alert_events/observability_logs`。
 - Produces:
   - `eventRowFromKube(event corev1.Event, cluster string) map[string]any`，字段 `id/type/reason/message/cluster/namespace/resourceKind/resourceName/resourceUid/object/count/firstTime/lastTime/source/relatedAlerts/relatedLogs`。
   - `listKubernetesEvents(ctx, conn, clients, cluster, filters, allowedNamespaces, restricted, page, pageSize) ([]map[string]any, int64, error)`：支持 `namespace/resourceKind/resourceName/keyword/type/start/end` 过滤、时间倒序、分页、最大 200 条；受限用户不得请求/返回范围外 namespace。
@@ -276,12 +276,12 @@
 ### Task 8: RBAC/Project 权限映射、下游 Kubernetes 聚合角色与告警规则范围
 
 **Files:**
-- Modify: `kcloude-auth/internal/rbac/permission.go`
-- Modify: `kcloude-auth/internal/rbac/builtin.go`
-- Modify: `kcloude-auth/internal/rbac/rbac_test.go`
-- Modify: `kcloude-auth/cmd/server/downstream_rbac.go`（仅必要聚合角色准备）
-- Modify: `kcloude-gateway/cmd/server/authorize.go`、`authorize_test.go`
-- Modify: `kcloude-auth/cmd/server/main.go`（仅内部权限同步挂钩，如需要）
+- Modify: `services/auth/internal/rbac/permission.go`
+- Modify: `services/auth/internal/rbac/builtin.go`
+- Modify: `services/auth/internal/rbac/rbac_test.go`
+- Modify: `services/auth/cmd/server/downstream_rbac.go`（仅必要聚合角色准备）
+- Modify: `services/gateway/cmd/server/authorize.go`、`authorize_test.go`
+- Modify: `services/auth/cmd/server/main.go`（仅内部权限同步挂钩，如需要）
 
 **Interfaces:**
 - Consumes: Task 1 的 `kcloude-monitoring-ui-access` ClusterRole；现有 `PermissionForRequest`、`resourceScope`、`Authorize`、`ensureRoleBinding`。
@@ -312,16 +312,16 @@
 ### Task 9: Kcloude 风格前端页面与 API 封装
 
 **Files:**
-- Create: `kcloude-web/src/api/observability.js`
-- Modify: `kcloude-web/src/pages/observability.jsx`
-- Modify: `kcloude-web/src/pages/Settings.jsx`
-- Modify: `kcloude-web/src/App.jsx`、`kcloude-web/src/menu.jsx`
-- Create/Modify: `kcloude-web/src/api/client.js`（仅必要导出 helper）
+- Create: `apps/web/src/api/observability.js`
+- Modify: `apps/web/src/pages/observability.jsx`
+- Modify: `apps/web/src/pages/Settings.jsx`
+- Modify: `apps/web/src/App.jsx`、`apps/web/src/menu.jsx`
+- Create/Modify: `apps/web/src/api/client.js`（仅必要导出 helper）
 
 **Interfaces:**
 - Consumes: Task 2/3/4/6/7 的 HTTP API；`postJson`、`updateLiveResource`、`removeLiveResource`、`listResource`、`request`。
 - Produces:
-  - `kcloude-web/src/api/observability.js`：
+  - `apps/web/src/api/observability.js`：
     - `fetchObservabilityStacks(cluster)`、`installObservabilityStack(cluster, component, version)`、`uninstallObservabilityStack(cluster, component)`；
     - `fetchMonitoringOverview(cluster, range)`、`queryPrometheus(cluster, query, time)`、`queryPrometheusRange(cluster, query, start, end, step)`；
     - `fetchAlertmanagerAlerts(cluster, namespace)`、`fetchAlertmanagerSilences(cluster)`、`createAlertmanagerSilence(payload)`、`deleteAlertmanagerSilence(cluster, id)`、`syncAlertmanager(cluster)`。
@@ -341,21 +341,21 @@
 **Files:**
 - Modify: `docs/RANCHER_BUSINESS_ALIGNMENT_PLAN.md`
 - Modify: `docs/RANCHER_FEATURE_GAP_ANALYSIS.md`
-- Modify: `backend/.env.example`、`backend/README.md`、`scripts/README.md`（仅新增 P5 配置说明）
-- Modify: `backend/deploy/mysql/init/01_schema.sql`（仅在新增表/字段时由生成器同步；P5 优先不新增表）
-- Modify: `kcloude-observability/Dockerfile`（仅在需要镜像依赖时调整）
+- Modify: `.env.example`、`docs/ARCHITECTURE.md`、`scripts/README.md`（仅新增 P5 配置说明）
+- Modify: `deploy/mysql/init/01_schema.sql`（仅在新增表/字段时由生成器同步；P5 优先不新增表）
+- Modify: `services/observability/Dockerfile`（仅在需要镜像依赖时调整）
 
 **Interfaces:**
 - Consumes: Tasks 1-9 的全部接口、前端页面和真实集群行为。
 - Produces: 可复现的环境变量示例（`PROMETHEUS_URL`、`OBSERVABILITY_CHART_BASE_URL`、`LOGGING_KAFKA_BROKERS`、`KCLOUDE_LOG_TOPIC`、`ES_URL`、`ALERTMANAGER_POLL_INTERVAL`、`SMS_WEBHOOK_URL`）和实际验收记录；文档明确“兼容外部 Prometheus/ES 接入”和“Kcloude 自有告警规则与 Rancher PrometheusRule 两种模式”的边界。
-- [ ] **Step 1: 运行 `node backend/deploy/scripts/gen-seed.mjs`，确认没有意外的表结构漂移并检查 `git diff --check`。**
+- [ ] **Step 1: 运行 `node deploy/scripts/gen-seed.mjs`，确认没有意外的表结构漂移并检查 `git diff --check`。**
 - [ ] **Step 2: 启动临时 MySQL 库、auth/cluster/observability/system/gateway 服务和临时 Kafka/ES（或真实可用目标），导入 OrbStack 集群。**
 - [ ] **Step 3: 通过 API 安装 Rancher v2.11 monitoring 与 logging chart；等待真实 CRD、Prometheus、Grafana、Alertmanager、Logging Operator、Fluent Bit、Fluentd Ready。**
 - [ ] **Step 4: 用 Prometheus API/overview 查询节点/namespace/workload 指标；创建真实 ServiceMonitor/PodMonitor/PrometheusRule/AlertmanagerConfig，修改测试 exporter 使规则触发，验证 Prometheus 评估 -> Alertmanager 告警 -> Kcloude AlertEvents -> 通知 -> silence -> 恢复全链路；同时验证 External `PROMETHEUS_URL` 模式。**
 - [ ] **Step 5: 配置邮件/Webhook/企业微信/WeCom/Slack/PagerDuty 的可达测试目标并调用真实测试接口；SMS 未配置时核对 501 与依赖提示；检查审计/错误中没有密钥明文。**
 - [ ] **Step 6: 用 Logging Operator 的 Flow/Output 真实采集测试 Pod 日志到 Kafka（Kcloude consumer 写入 MySQL+ES），验证按 cluster/namespace/Pod/关键字/时间范围检索；停止 ES 后重试查询确认 MySQL 回退，再恢复 ES。**
 - [ ] **Step 7: 创建真实 Pod/Deployment Event，验证 Events 中心过滤、分页、Project namespace 范围，以及告警/日志/工作负载关联。**
-- [ ] **Step 8: 运行 `bash scripts/test-all.sh`、`bash scripts/build-all.sh`、`npm run build`、`git diff --check`、`node --check backend/deploy/scripts/gen-seed.mjs`。**
+- [ ] **Step 8: 运行 `bash scripts/test-all.sh`、`bash scripts/build-all.sh`、`npm run build`、`git diff --check`、`node --check deploy/scripts/gen-seed.mjs`。**
 - [ ] **Step 9: 卸载 monitoring/logging chart、删除测试 CRD/Namespace/Pod/ServiceMonitor/AlertmanagerConfig/Silence/Flow/Output、停止并删除临时 Kafka/ES/服务、移除临时 MySQL 库与测试用户，确认集群恢复到测试前状态、相关端口无残留。**
 - [ ] **Step 10: 更新两份文档，记录真实测试结果、未覆盖边界和 P5 验收结论。**
 

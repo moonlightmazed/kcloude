@@ -12,7 +12,7 @@
 
 ## 2. 数据表（模块前缀 `provisioning_`）
 
-所有表沿用 `id / name / data JSON / created_at / updated_at` 结构，迁移脚本 `backend/deploy/mysql/migrations/20261230_p8.sql`，同时写入 `backend/deploy/scripts/gen-seed.mjs` 与 `01_schema.sql`。
+所有表沿用 `id / name / data JSON / created_at / updated_at` 结构，迁移脚本 `deploy/mysql/migrations/20261230_p8.sql`，同时写入 `deploy/scripts/gen-seed.mjs` 与 `01_schema.sql`。
 
 | 表 | 唯一键 | data 关键字段 | 说明 |
 | --- | --- | --- | --- |

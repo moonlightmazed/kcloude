@@ -8,7 +8,7 @@
 - 新增表 `provisioning_kontainer_drivers`（`id/name/data JSON/...`，唯一键 `name`）：`displayName, builtin, active, url, checksum, uiUrl, schema, configSchema, refreshedAt, lastError, createdAt, updatedAt`。内置 `aks`、`eks`、`gke` 由服务启动时幂等写入；内置可停用不可删除，动态驱动可刷新/删除。
 - 托管集群状态复用 `provisioning_clusters` 表，记录带 `hosted=true, provider=aks|eks|gke`、`config`（原始/归一化的 `aksConfig`/`eksConfig`/`gkeConfig`）、`nodePools`（统一期望节点池）、`cloudCredentialName`、`imported`、`operation`（落库任务状态）、`lastRefreshAt/lastRefreshError`、`refreshing/refreshStartedAt`、`conditions`、`observedGeneration/generation`、`endpoint/apiServer`、`currentVersion/kubernetesVersion`、`nodePoolStatus` 等字段。
 - 平台集群主记录仍在 `cluster_clusters`：新建托管集群写入 `importMode=hosted`，导入已有托管集群写入 `importMode=kubeconfig`；云 API 返回 kubeconfig 后由 provisioning 用共享 `k8s.EncryptSecret` 加密，通过集群内部接口写入 `kubeconfigEnc`，并回写端点/版本/状态/条件。`cluster` 服务对 `hosted` 模式在无 kubeconfig 时跳过同步、清理失败沿用容错语义。
-- 迁移脚本 `backend/deploy/mysql/migrations/20261231_p9.sql`，同步更新 `gen-seed.mjs` 与 `01_schema.sql`；`system_settings` 新增 `aks-refresh`、`eks-refresh`、`gke-refresh`（默认 300 秒，0 表示关闭周期刷新）。
+- 迁移脚本 `deploy/mysql/migrations/20261231_p9.sql`，同步更新 `gen-seed.mjs` 与 `01_schema.sql`；`system_settings` 新增 `aks-refresh`、`eks-refresh`、`gke-refresh`（默认 300 秒，0 表示关闭周期刷新）。
 
 ## 2. 接口面（模块 `provisioning`）
 

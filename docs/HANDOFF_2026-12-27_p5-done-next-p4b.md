@@ -74,7 +74,7 @@
 | fleet | 9012 | `kcloude-fleet` | Fleet CRD 资源、Workspace RBAC |
 | — | — | `kcloude-common` | 公共库（crud、k8s、search、middleware、netguard 等） |
 | — | — | `kcloude-agent` | 集群内 Agent |
-| 前端 | 5173（dev） | `kcloude-web` | React + Vite |
+| 前端 | 5173（dev） | `apps/web` | React + Vite |
 
 最近 5 次提交（新 → 旧）：
 
@@ -107,7 +107,7 @@ prometheus-operator 的源码不在本地；P5 是按 v0.79.0 从 GitHub 临时�
 2. `docs/superpowers/plans/2026-12-27-remaining-execution-plan.md` — 接口级计划 v2.1。重点读 §0 约定、§4（P4b）、§10 横切登记要求、§11 执行顺序、§12 决策记录、附录「与计划.md 的差异点」、§13 复核记录。
 3. `docs/RANCHER_BUSINESS_ALIGNMENT_PLAN.md` — 各阶段进度与证据；**§8.0 是 P5 的最新状态**。
 4. `docs/RANCHER_FEATURE_GAP_ANALYSIS.md` — 功能矩阵（每项的状态、处置、验收方式）。
-5. `backend/README.md`、`backend/.env.example`。
+5. `docs/ARCHITECTURE.md`、`.env.example`。
 6. 仅供追溯：`docs/superpowers/plans/2026-12-25-p4-fleet-alignment.md`、`2026-12-25-p5-observability-alignment.md`、`2026-12-26-p5-execution-plan.md`。
 
 ### 3.4 文档里已经过时的地方（别被误导）
@@ -143,9 +143,9 @@ prometheus-operator 的源码不在本地；P5 是按 v0.79.0 从 GitHub 临时�
 
 这些已经在代码里，后续阶段写代码时要知道：
 
-1. **`LiveResourceConfig.ProtectedNamespaceWritable`**（`kcloude-common/k8s/live_resources.go`）：允许 cluster-owner 在系统命名空间内写指定资源。目前只对 8 个监控 / 日志资源打开，原因是 ClusterFlow / ClusterOutput 必须落在 `cattle-logging-system`，集群级规则落在 `cattle-monitoring-system`。其他资源仍然「系统命名空间只允许管理员修改」。
-2. **crud 旧表补 `identity_key` 列的迁移现在真的会执行**（`kcloude-common/crud/crud.go`）。修复前所有旧表都因为 SQL 语法错误失败并打告警。影响：服务重启时会对缺 `identity_key` 列的表执行 `ALTER TABLE`，失败（例如已有重复值）只记日志并退回应用层唯一性校验。本机开发库的 `observability_logs` 有重复 `name`，唯一索引建不起来，属于已知情况。
-3. **Monitoring / Logging 命名空间在安装或升级时归入 System 项目**（`kcloude-observability/cmd/server/helm.go` 的 `ensureStackNamespace`）。
+1. **`LiveResourceConfig.ProtectedNamespaceWritable`**（`packages/common/k8s/live_resources.go`）：允许 cluster-owner 在系统命名空间内写指定资源。目前只对 8 个监控 / 日志资源打开，原因是 ClusterFlow / ClusterOutput 必须落在 `cattle-logging-system`，集群级规则落在 `cattle-monitoring-system`。其他资源仍然「系统命名空间只允许管理员修改」。
+2. **crud 旧表补 `identity_key` 列的迁移现在真的会执行**（`packages/common/crud/crud.go`）。修复前所有旧表都因为 SQL 语法错误失败并打告警。影响：服务重启时会对缺 `identity_key` 列的表执行 `ALTER TABLE`，失败（例如已有重复值）只记日志并退回应用层唯一性校验。本机开发库的 `observability_logs` 有重复 `name`，唯一索引建不起来，属于已知情况。
+3. **Monitoring / Logging 命名空间在安装或升级时归入 System 项目**（`services/observability/cmd/server/helm.go` 的 `ensureStackNamespace`）。
 4. **静默请求里的 `cluster` 只用于定位集群**，不再作为标签匹配条件（`alertmanager.go` 的 `buildAlertmanagerSilenceRequest`）。
 5. **写保护只在创建 / 更新时校验内容**，删除直接放行到 RBAC（`monitoringRuleWriteGuard`、`loggingResourceWriteGuard`）。
 
@@ -176,7 +176,7 @@ P4b 验收清单（原文，remaining plan §4.8）：
 
 ### 5.1 开工前必须知道的事
 
-1. **`delivery_gitops_apps` 现在仍在用**（`kcloude-delivery/cmd/server/main.go`、`gitops_loop.go` 等 5 处引用）。P5 清理时没有删它；要在 4.1 删完代码之后再 `DROP`。P5 实际删掉的旧表只有 `observability_alert_rules`。
+1. **`delivery_gitops_apps` 现在仍在用**（`services/delivery/cmd/server/main.go`、`gitops_loop.go` 等 5 处引用）。P5 清理时没有删它；要在 4.1 删完代码之后再 `DROP`。P5 实际删掉的旧表只有 `observability_alert_rules`。
 2. **HPA 验收需要 `metrics.k8s.io`**。OrbStack 当前没有 metrics-server（实测 `kubectl top` 不可用），Rancher Monitoring 的 prometheus-adapter 只提供 `custom.metrics.k8s.io`。安装 metrics-server 属于新增环境资源，按第 2 节先向用户说明。
 3. **Fleet 双集群验收需要第二个集群**。用 OrbStack 新建临时集群已获准，验收后删除。当前 OrbStack 没有安装 Fleet。
 4. **平台里有一条 `docker-desktop` 集群记录显示 Healthy，但那个集群并没有在运行**（Docker Desktop 的 Kubernetes 没启动）。它正好可以用作 4.6「删除集群后 Fleet 侧无残留」的验收对象，或直接清掉。
@@ -197,7 +197,7 @@ P4b 验收清单（原文，remaining plan §4.8）：
 
 - **后端**：13 个服务的二进制在 `/tmp/kcloude-bin/`，日志在 `/tmp/kcloude-logs/<服务名>.log`。全部 HTTP 端口 `healthz` 返回 200。
 - 只有 `kcloude-observability`（screen 会话 `kcloude-obs`，端口 9007）和 `kcloude-system`（screen 会话 `kcloude-system`，端口 9011）在 P5 期间重启过。其余 11 个是最初那个启动脚本拉起的孤儿进程，原来的 `kcloude-backend` screen 会话已经不存在；它们跑的是 19:23–19:24 构建的二进制，**不含之后对 `kcloude-common` 的改动**（第 4.2 节第 1、2 条）。
-- **前端**：Vite 开发服务器，端口 5173，screen 会话 `kcloude-web`，日志 `/tmp/kcloude-logs/vite.log`。
+- **前端**：Vite 开发服务器，端口 5173，screen 会话 `apps/web`，日志 `/tmp/kcloude-logs/vite.log`。
 - **入口**：网关 `http://127.0.0.1:8080`（监听 `0.0.0.0:8080`，供集群内 Agent 经 `host.docker.internal` 回连）。
 
 运行中的实例依赖下面这些环境变量。`scripts/start-all.sh` 默认只导出前三个，其余必须自己补上，否则 Agent 连不上、私有地址 Webhook 被拒、Monitoring 安装会卡在 hook：
@@ -213,9 +213,9 @@ P4b 验收清单（原文，remaining plan §4.8）：
 | `LOGGING_KAFKA_BROKERS` | `host.docker.internal:19094` | 集群内 fluentd 访问宿主机 Kafka；不设则不创建日志流水线 |
 | `OBSERVABILITY_KUBECTL_REPOSITORY` / `TAG` | `kcloude-kubectl-hook` / `v1.33.9` | chart 内 kubectl hook 镜像（本机已有该镜像）；默认 kuberlr 在 K8s 1.37 上找不到 kubectl |
 
-仓库里没有 `backend/.env` 文件，这些变量都是启动时在命令行给的。
+仓库里没有 `.env` 文件，这些变量都是启动时在命令行给的。
 
-### 6.2 中间件（Docker，`backend/deploy/docker-compose.yml`）
+### 6.2 中间件（Docker，`deploy/docker-compose.yml`）
 
 | 容器 | 宿主机端口 | 说明 |
 | --- | --- | --- |
@@ -282,7 +282,7 @@ bash /tmp/kcloude-logs/restart_obs.sh
 cd /Users/atap/Code/project/web/kcloude
 bash scripts/build-all.sh        # 各模块 go build ./...
 bash scripts/test-all.sh         # 各模块 go test ./...
-(cd kcloude-web && npm run build)
+(cd apps/web && npm run build)
 gofmt -l $(git diff --name-only | grep '\.go$')   # 应无输出
 ```
 

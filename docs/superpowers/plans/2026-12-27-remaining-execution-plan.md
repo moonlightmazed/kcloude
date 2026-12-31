@@ -78,7 +78,7 @@
 | --- | --- |
 | `bash scripts/build-all.sh` | 16 个模块全部通过 |
 | `bash scripts/test-all.sh` | 全部包 ok、0 失败（含 P5 新增的 uninstall_test、stack_test、monitoring_access_test、alertmanager_test） |
-| `cd kcloude-web && npm run build` | 通过（仅 chunk 体积提示） |
+| `cd apps/web && npm run build` | 通过（仅 chunk 体积提示） |
 
 ### 1.3 阶段状态
 
@@ -205,8 +205,8 @@ P5 执行计划 `docs/superpowers/plans/2026-12-26-p5-execution-plan.md` 的 A1�
 
 | # | 任务 | 内容 | 标准 |
 | --- | --- | --- | --- |
-| P5-R0 | 环境准备 | 启动 `backend/deploy/docker-compose.yml` 中的 MySQL / Redis / ES / Kafka；启动 13 个服务（`scripts/start-all.sh`）；管理员登录；用 Agent 方式导入 OrbStack 并等到 `Ready`。【已定 Q1】 | 集群列表出现 OrbStack，Agent `Connected`，`kubectl` 可见 `kcloude-system` |
-| P5-R1 | E2 文档 | `.env.example` 补 `OBSERVABILITY_CHART_BASE_URL`、`LOGGING_KAFKA_BROKERS`、`ALERTMANAGER_POLL_INTERVAL`、`SMS_WEBHOOK_URL`，删除 `KCLOUDE_ALERT_TOPIC` 与「告警规则自动评估」注释；更新 `backend/README.md`、`scripts/README.md`；`RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 增加「8.0 当前实施进度」；矩阵更新 B16、D26、E14、H01–H12（H04/H05/H07/H11 由 different 改为「代码对齐、待验收」） | 四个变量有说明与默认值；矩阵与代码一致 |
+| P5-R0 | 环境准备 | 启动 `deploy/docker-compose.yml` 中的 MySQL / Redis / ES / Kafka；启动 13 个服务（`scripts/start-all.sh`）；管理员登录；用 Agent 方式导入 OrbStack 并等到 `Ready`。【已定 Q1】 | 集群列表出现 OrbStack，Agent `Connected`，`kubectl` 可见 `kcloude-system` |
+| P5-R1 | E2 文档 | `.env.example` 补 `OBSERVABILITY_CHART_BASE_URL`、`LOGGING_KAFKA_BROKERS`、`ALERTMANAGER_POLL_INTERVAL`、`SMS_WEBHOOK_URL`，删除 `KCLOUDE_ALERT_TOPIC` 与「告警规则自动评估」注释；更新 `docs/ARCHITECTURE.md`、`scripts/README.md`；`RANCHER_BUSINESS_ALIGNMENT_PLAN.md` 增加「8.0 当前实施进度」；矩阵更新 B16、D26、E14、H01–H12（H04/H05/H07/H11 由 different 改为「代码对齐、待验收」） | 四个变量有说明与默认值；矩阵与代码一致 |
 | P5-R2 | Monitoring 升级到新 values | 现有 release 是旧一轮安装，不含 prometheus-adapter 与 Grafana `root_url`。调用 `stacks/install` 做一次升级 | `custom.metrics.k8s.io` 可用（APService Ready；`metrics.k8s.io` / `kubectl top` 由集群自身 metrics-server 提供，不属于 Rancher Monitoring）；Grafana `root_url` 指向网关 |
 | P5-R3 | F2 真实验收 | 逐条执行并记录（命令/接口、期望、实际）：①安装/升级/卸载 Monitoring、Logging、alerting-drivers，状态与集群一致；②管理员全量指标，Project 受限用户只见 Project 内数据、集群级指标为 `null` + 原因，越权 403；③告警链路：建规则 → 触发 → Alertmanager → 告警事件 → Receiver（集群内 webhook 接收器 / 邮件接收器）→ Silence 生效 → 恢复只记一次；④日志链路：测试 Pod 日志进日志中心，按集群/Pod/关键字/时间检索，停 ES 回退 MySQL；⑤非告警类平台通知真实发送，未配置渠道返回明确错误，审计无明文密钥；⑥卸载后命名空间保留、用户 CR 与 CRD 保留、Kcloude 自建对象已清；`remove-crds` 只删清单内 CRD；⑦Grafana 可打开；cluster-member 可读监控；非 cluster-owner 不能安装/卸载 | 9 条全部有记录；失败项必须修到通过或如实标注 |
 | P5-R4 | F3 清理 | 卸载行为复验后重新安装 Monitoring 并保留（已定 Q2：P6 的 CIS 失败告警与 P10 依赖它）；卸载 Logging、alerting-drivers；删除 `p5-obs-test` 及验收期间创建的辅助接收器 | 集群里只剩 Rancher 系统命名空间、Monitoring 组件与 `kcloude-system` |
@@ -229,14 +229,14 @@ P5 执行计划 `docs/superpowers/plans/2026-12-26-p5-execution-plan.md` 的 A1�
 
 | 项 | 处置 |
 | --- | --- |
-| 后端 | 删除 `kcloude-delivery/cmd/server/gitops.go`、`gitops_loop.go`、`main.go` 中 `gitops-apps` 资源与 `diff/sync/rollback` 动作；`k8s.go` 的 `fieldText` 被 releases 共用，只删 gitops 专用函数 |
+| 后端 | 删除 `services/delivery/cmd/server/gitops.go`、`gitops_loop.go`、`main.go` 中 `gitops-apps` 资源与 `diff/sync/rollback` 动作；`k8s.go` 的 `fieldText` 被 releases 共用，只删 gitops 专用函数 |
 | 数据 | 表 `delivery_gitops_apps` 从 `gen-seed.mjs` 与 `01_schema.sql` 移除；已有库手工 `DROP`（不迁移） |
 | RBAC | 删除别名 `gitops-apps → gitrepos`（`permission.go:43`）与内置规则中的 `"gitops"`；**保留** Fleet API 组的 `gitrepos` 规则（`builtin.go:164,178,196`） |
 | 网关 | `developerWritePrefixes` 去掉 `/api/delivery/`（releases 交给 RBAC） |
 | 前端 | 删除 `delivery.jsx` 的 `GitOps` 组件、路由 `/delivery/gitops`、菜单「Kcloude GitOps（自有）」 |
 | 其他 | `invalidateResourceCache` 表清单去掉该表；`knownAPIModules` 保留 `delivery` |
 
-**标准**：`grep -ri "gitops" kcloude-*/ kcloude-web/src backend/deploy` 只剩 Fleet 相关或文档；`POST /api/delivery/gitops-apps` 返回 404；Fleet 页面可用且不受影响。
+**标准**：`grep -ri "gitops" kcloude-*/ apps/web/src deploy` 只剩 Fleet 相关或文档；`POST /api/delivery/gitops-apps` 返回 404；Fleet 页面可用且不受影响。
 **边界**：本地 Git 仓库支持无法映射到 Fleet，随引擎一起下线（已确认）。
 
 ### 4.2 发布管理改用工作负载接口（处置表 2，G05）
@@ -342,7 +342,7 @@ P5 执行计划 `docs/superpowers/plans/2026-12-26-p5-execution-plan.md` 的 A1�
 - 4.6：Fleet `InternalOnly` 占位资源 + `ClusterCleanup` 钩子 + `fleet_cleanup_tasks` 表与 reconcile。
 - 新增环境变量：`FLEET_TARGET_TOKEN_TTL`、`FLEET_TARGET_TOKEN_RENEW_BEFORE`、`FLEET_TARGET_TOKEN_RENEW_INTERVAL`；删除 `GITOPS_SYNC_INTERVAL`、`GITOPS_ALLOW_LOCAL`、`HPA_EVAL_INTERVAL`。
 - 单测：新增 Catalog 启停/退避/到期、Fleet 字段校验/去重/清理/错误码/Token 配置、Helm 多 chart/自动 Release 名等覆盖；质量门禁通过。
-- 验收（2026-12-28，OrbStack 真实环境）：旧 GitOps/HPA evaluate 入口 404；发布单回滚/暂停/恢复与 Deployment revision 一致；CPU 与自定义指标 HPA `ScalingActive=True`；Fleet 双集群注册/409/force-sync/暂停恢复/correct-drift/Agent-only 自动注册/TokenRequest 续期/删除清理/不可达任务落库补删全部通过；Helm 仓库启停/退避恢复、16 项选项、多 chart、rollback 新语义、Project + 自动建 Namespace、Project 视图通过；权限矩阵通过。补充验收：Catalog 定时刷新自动到期（`lastSyncAt` 19:38:59 → 19:40:14）、Helm upgrade 不存在 release 自动安装、Agent-only 空状态重试补注册均实测通过。Agent-only 注册异常根因已定位为 `updateClusterRecordByName` 非事务读改写与心跳事务并发丢失更新，已将 `updateClusterRecordByName`、`registerAgent`、`resetClusterRegistration` 全部改为 `FOR UPDATE` 事务，并增加先落 Pending、成功重试、空状态重试与 Fleet 回调错误日志；新增已有库迁移脚本 `backend/deploy/mysql/migrations/20261228_p4b.sql`，fleet 启动幂等补建 `fleet_cleanup_tasks`。临时资源已清理；metrics-server 保留，Fleet 已卸载。用户已确认：告警默认不带 `namespace` 标签保持现状；`cluster-member` 已补齐 `logs`/`logginginstances` 只读权限。
+- 验收（2026-12-28，OrbStack 真实环境）：旧 GitOps/HPA evaluate 入口 404；发布单回滚/暂停/恢复与 Deployment revision 一致；CPU 与自定义指标 HPA `ScalingActive=True`；Fleet 双集群注册/409/force-sync/暂停恢复/correct-drift/Agent-only 自动注册/TokenRequest 续期/删除清理/不可达任务落库补删全部通过；Helm 仓库启停/退避恢复、16 项选项、多 chart、rollback 新语义、Project + 自动建 Namespace、Project 视图通过；权限矩阵通过。补充验收：Catalog 定时刷新自动到期（`lastSyncAt` 19:38:59 → 19:40:14）、Helm upgrade 不存在 release 自动安装、Agent-only 空状态重试补注册均实测通过。Agent-only 注册异常根因已定位为 `updateClusterRecordByName` 非事务读改写与心跳事务并发丢失更新，已将 `updateClusterRecordByName`、`registerAgent`、`resetClusterRegistration` 全部改为 `FOR UPDATE` 事务，并增加先落 Pending、成功重试、空状态重试与 Fleet 回调错误日志；新增已有库迁移脚本 `deploy/mysql/migrations/20261228_p4b.sql`，fleet 启动幂等补建 `fleet_cleanup_tasks`。临时资源已清理；metrics-server 保留，Fleet 已卸载。用户已确认：告警默认不带 `namespace` 标签保持现状；`cluster-member` 已补齐 `logs`/`logginginstances` 只读权限。
 
 ---
 
@@ -423,13 +423,13 @@ PVC 快照备份本身保留（Rancher 无此对象）。
 
 ### 5.7 P6 实施与验收记录（2026-12-28）
 
-**实现**：平台备份（`resource-sets`、`platform-backups`、`platform-restores`、本地/S3 存储、AES-256-GCM 加密、保留份数、任务表 worker、恢复维护模式 503）；CIS（`scan-profiles`、`cluster-scans`、`scan-reports`、`scan-benchmarks`、Helm 安装 `rancher-cis-benchmark`、标准 CR 同步、自定义 `kcloude-inspection`/`kcloude-security` 执行器、报告下载、失败告警）；PSA（模板 CRUD、内置 `kcloude-privileged`/`kcloude-restricted`、集群默认模板、Namespace 标签动作、自动补齐与 reconcile）；证书到期（集群/全局列表、6 小时巡检写 `CertificatesExpiring` 条件、条件变化时经 `SVC_SYSTEM` `/internal/notify` 发送用户通知）；卷备份（`retentionCount`、`ops_backup_jobs`、`batch`/`targetNamespace`、跨命名空间预置快照恢复）；旧入口 `/api/security/checks`、`/api/security/scan`、`/api/ops/inspections` 与旧表 `security_checks`/`ops_inspections` 下线。新增迁移 `backend/deploy/mysql/migrations/20261228_p6.sql`。
+**实现**：平台备份（`resource-sets`、`platform-backups`、`platform-restores`、本地/S3 存储、AES-256-GCM 加密、保留份数、任务表 worker、恢复维护模式 503）；CIS（`scan-profiles`、`cluster-scans`、`scan-reports`、`scan-benchmarks`、Helm 安装 `rancher-cis-benchmark`、标准 CR 同步、自定义 `kcloude-inspection`/`kcloude-security` 执行器、报告下载、失败告警）；PSA（模板 CRUD、内置 `kcloude-privileged`/`kcloude-restricted`、集群默认模板、Namespace 标签动作、自动补齐与 reconcile）；证书到期（集群/全局列表、6 小时巡检写 `CertificatesExpiring` 条件、条件变化时经 `SVC_SYSTEM` `/internal/notify` 发送用户通知）；卷备份（`retentionCount`、`ops_backup_jobs`、`batch`/`targetNamespace`、跨命名空间预置快照恢复）；旧入口 `/api/security/checks`、`/api/security/scan`、`/api/ops/inspections` 与旧表 `security_checks`/`ops_inspections` 下线。新增迁移 `deploy/mysql/migrations/20261228_p6.sql`。
 
 **验收证据（OrbStack + 真实 MinIO + k3d/k3s + CSI hostpath）**：
 - 平台备份（真实 MinIO）：用 Go 源码构建 MinIO 服务（`127.0.0.1:19000`，bucket `kcloude-backups`）；策略 `p6-minio` 使用 S3 endpoint、凭据 Secret 与加密 Secret，备份 `Ready` 并生成加密文件 `p6-minio-20261228T151105Z.json.enc`（343B）；`retentionCount=2` 后 MinIO 仅保留最新 2 份；从 MinIO 恢复 `Ready`，探针表 `p6_restore_probe` 恢复为备份前值 `minio-before`。本地加密备份、`runNow` 重复调用 409、`files`/`storage/browse` 一致、恢复维护期间非 GET 503、S3 不可达 `Stalled` 等原有验收继续通过。
 - 全量备份恢复：策略 `p6-full-restore` 使用内置 `kcloude-full`（本地、`retentionCount=1`），备份 `Ready`，文件 110,094,460 字节，58 表 / 49,089 行；将探针表改为 `full-after` 后创建恢复 `p6-full-restore-run`（`prune=true`），恢复 `Ready`，summary `{prune:true, rows:49089, skipped:[], tables:58}`，探针恢复为 `minio-before`，`/api/cluster/clusters` 返回 docker-desktop/orbstack/p6-k3s 均 Healthy。恢复完成后 API 缓存曾短暂显示 Reconciling，随后为 Ready。
 - CIS（真实 k3s）：k3d 5.9.0 创建 `p6-k3s`（`rancher/k3s:v1.32.5-k3s1`），导入 kubeconfig 并安装 CIS chart；operator 日志显示 `ClusterProvider detected k3s`、`KubernetesVersion detected v1.32.5+k3s1`；创建 profile `p6-k3s-profile`（`k3s-cis-1.11`）与扫描 `p6-k3s-scan`，扫描完成 `total=132, pass=0, fail=132`，生成报告 `scan-report-p6-k3s-scan-p6-k3s-profile-ccrbx` 并同步到 `cluster-scans?cluster=p6-k3s` 与 `scan-reports?cluster=p6-k3s`。OrbStack 上的标准 `cis-1.11` 扫描（133 项，pass 2 / fail 130 / warn 1）、周期/保留/告警、自定义 Benchmark 与报告下载继续通过。
-- 卷快照（真实 VolumeSnapshot）：OrbStack 安装 external-snapshotter v8.2.0（snapshot-controller）与 csi-driver-host-path v1.18.0，创建 StorageClass `csi-hostpath-sc` 与默认 VolumeSnapshotClass `csi-hostpath-snapclass`；策略 `p6-vol-real` 执行成功，VolumeSnapshot `p6-vol-test/bk-p6-vol-pvc-f1e4195a-1798470087` Ready。首次跨命名空间恢复因目标 PVC 引用源命名空间快照失败；修复 `kcloude-ops/cmd/server/backup.go`，在目标命名空间创建预置 VolumeSnapshot + VolumeSnapshotContent（`deletionPolicy=Retain`，复用源 `snapshotHandle`/driver/class）后，恢复成功：目标快照 Ready、PVC `p6-vol-restore/p6-vol-pvc-c550de99-r-1798470087` Bound，Pod 读取文件内容为 `p6`。
+- 卷快照（真实 VolumeSnapshot）：OrbStack 安装 external-snapshotter v8.2.0（snapshot-controller）与 csi-driver-host-path v1.18.0，创建 StorageClass `csi-hostpath-sc` 与默认 VolumeSnapshotClass `csi-hostpath-snapclass`；策略 `p6-vol-real` 执行成功，VolumeSnapshot `p6-vol-test/bk-p6-vol-pvc-f1e4195a-1798470087` Ready。首次跨命名空间恢复因目标 PVC 引用源命名空间快照失败；修复 `services/ops/cmd/server/backup.go`，在目标命名空间创建预置 VolumeSnapshot + VolumeSnapshotContent（`deletionPolicy=Retain`，复用源 `snapshotHandle`/driver/class）后，恢复成功：目标快照 Ready、PVC `p6-vol-restore/p6-vol-pvc-c550de99-r-1798470087` Bound，Pod 读取文件内容为 `p6`。
 - 证书到期通知：配置本地 Webhook 通知渠道，创建 10 天后到期 TLS Secret `default/p6-expiring-tls-2`；重启 cluster 服务后首次巡检写入 `CertificatesExpiring=True`（消息含 `default/p6-expiring-tls-2(9天)`），Webhook 收到 `title=集群证书即将到期`、`message=发现 1 张 90 天内到期的证书: default/p6-expiring-tls-2(9天)`；再次重启触发相同巡检，Webhook 未重复收到通知。证书列表、`daysRemaining=9` 与条件查询继续通过。
 - PSA：创建 `p6-restricted` 并设为集群默认后，新/已有命名空间自动补齐 restricted 标签；restricted 命名空间创建特权 Pod 被 K8s 拒绝；非 owner 用户调用 PSA 动作 403；被集群引用的模板删除 409；内置模板删除 400；手工标签不会被 reconcile 覆盖；系统命名空间（`kube-*`、`cattle-*`、`cis-*`、`kcloude-*`、`security-scan`）不自动打标签。
 - 旧入口：`/api/security/checks`、`/api/security/scan`、`/api/ops/inspections` 均 404；迁移后 `security_checks`/`ops_inspections` 已删除。
@@ -686,18 +686,18 @@ Rancher v2.11.0 的 `/v1/generateSUSERancherSupportConfig` 属于 SUSE CSP adapt
 
 | # | 登记 | 位置 |
 | --- | --- | --- |
-| 1 | `knownAPIModules` 登记模块；`resourceScope` 声明作用域（未登记默认拒绝，P5 A1） | `kcloude-auth/internal/rbac/permission.go` |
-| 2 | `resourceAlias`、`PermissionForRequest` 特例、`readOnlyPostActions` | 同上 + `kcloude-gateway/cmd/server/authorize.go` |
-| 3 | 内置 GlobalRole / RoleTemplate 规则 | `kcloude-auth/internal/rbac/builtin.go` |
-| 4 | 网关 `Services` 表、`isClusterScopedPath`、`developerWritePrefixes`、`adminOnlyReadPrefixes`、`proxyRequestTimeout` | `kcloude-gateway/cmd/server/{main,authorize,proxy}.go` |
-| 5 | 前端 `CLUSTER_SCOPED_MODULES` / `isClusterScoped`（与网关保持一致）、菜单、路由 | `kcloude-web/src/{api/client.js,menu.jsx,App.jsx}` |
-| 6 | 集群删除：加入 `cleanupServiceURLs()` 或实现 `ClusterCleanup` 钩子；`invalidateResourceCache` 表清单 | `kcloude-cluster/cmd/server/{cleanup_p2.go,main.go}` |
-| 7 | 表结构只改 `gen-seed.mjs`，不手改 `01_schema.sql`；下线的表在文档列出 | `backend/deploy/scripts/gen-seed.mjs` |
-| 8 | `.env.example`、`backend/README.md`、`scripts/README.md` 同步 | — |
+| 1 | `knownAPIModules` 登记模块；`resourceScope` 声明作用域（未登记默认拒绝，P5 A1） | `services/auth/internal/rbac/permission.go` |
+| 2 | `resourceAlias`、`PermissionForRequest` 特例、`readOnlyPostActions` | 同上 + `services/gateway/cmd/server/authorize.go` |
+| 3 | 内置 GlobalRole / RoleTemplate 规则 | `services/auth/internal/rbac/builtin.go` |
+| 4 | 网关 `Services` 表、`isClusterScopedPath`、`developerWritePrefixes`、`adminOnlyReadPrefixes`、`proxyRequestTimeout` | `services/gateway/cmd/server/{main,authorize,proxy}.go` |
+| 5 | 前端 `CLUSTER_SCOPED_MODULES` / `isClusterScoped`（与网关保持一致）、菜单、路由 | `apps/web/src/{api/client.js,menu.jsx,App.jsx}` |
+| 6 | 集群删除：加入 `cleanupServiceURLs()` 或实现 `ClusterCleanup` 钩子；`invalidateResourceCache` 表清单 | `services/cluster/cmd/server/{cleanup_p2.go,main.go}` |
+| 7 | 表结构只改 `gen-seed.mjs`，不手改 `01_schema.sql`；下线的表在文档列出 | `deploy/scripts/gen-seed.mjs` |
+| 8 | `.env.example`、`docs/ARCHITECTURE.md`、`scripts/README.md` 同步 | — |
 | 9 | 矩阵与阶段记录更新（状态、证据、验收方式） | `docs/RANCHER_*.md` |
 | 10 | 下线功能的旧数据：不迁移，文档给出手工清理语句 | 对应阶段文档 |
 
-每个阶段结束的门禁：`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd kcloude-web && npm run build`、新增 Go 单测、权限矩阵相关项、假成功检查、矩阵更新。
+每个阶段结束的门禁：`bash scripts/build-all.sh`、`bash scripts/test-all.sh`、`cd apps/web && npm run build`、新增 Go 单测、权限矩阵相关项、假成功检查、矩阵更新。
 
 ---
 
