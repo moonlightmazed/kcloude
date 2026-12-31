@@ -83,9 +83,3 @@ node deploy/scripts/gen-seed.mjs
 
 已有数据库的升级脚本在 `deploy/mysql/migrations/`。
 
-## 文档
-
-- 架构和后端说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 待验收清单：[docs/PENDING_ACCEPTANCE.md](docs/PENDING_ACCEPTANCE.md)
-- Rancher 能力差距分析：[docs/RANCHER_FEATURE_GAP_ANALYSIS.md](docs/RANCHER_FEATURE_GAP_ANALYSIS.md)
-- P7–P10 设计与实施记录：`docs/P7_*`、`docs/P8_*`、`docs/P9_*`、`docs/P10_*`
